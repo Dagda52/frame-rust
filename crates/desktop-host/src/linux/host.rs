@@ -11,7 +11,7 @@
 //! presenter that reads the same `wl_display`.
 //! Wallpaper clicks are ignored (design D10) and every monitor is always [`PauseReason::Active`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use crate::{
     MonitorTopologyDiff, PauseReason, Result,
 };
 
-/// How long startup (and window re-creation) waits for the first xdg configure of each window.
+/// How long startup (and window re-creation) waits for the first Wayland configure of each window.
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest sleep between non-blocking socket checks in [`DesktopHost::wait_for_events`].
 const EVENT_WAIT_SLICE: Duration = Duration::from_millis(8);
@@ -45,6 +45,8 @@ pub struct DesktopHost {
     retired: Vec<WallpaperWindow>,
     /// Monitors as last derived from the live outputs (the topology-diff baseline).
     monitors_cache: Vec<MonitorInfo>,
+    /// Layer surfaces closed by the compositor are retired until their output disappears.
+    closed_outputs: HashSet<isize>,
     /// The extension's monitor order paired with `monitors_cache`, for cursor reports.
     stage: Vec<Option<StageMonitor>>,
     last_cursor: Option<CursorSnapshot>,
@@ -102,9 +104,10 @@ impl DesktopHost {
                 &qh,
                 &conn,
                 monitor.clone(),
+                backend.kind(),
             )?);
         }
-        wait_configured(&conn, &mut queue, &mut state, &windows)?;
+        wait_configured(&conn, &mut queue, &mut state, &windows, false)?;
         for window in &mut windows {
             window.sync();
         }
@@ -124,6 +127,7 @@ impl DesktopHost {
             stage: stage_monitors(&layout, &monitors),
             pause_states: Arc::new(active_pause_states(&monitors)),
             monitors_cache: monitors,
+            closed_outputs: HashSet::new(),
             last_cursor: None,
             last_cursor_report: None,
             connection_dead: false,
@@ -257,8 +261,15 @@ impl DesktopHost {
         let mut out = HostFrameEvents::default();
         let outputs_changed = self.state.take_outputs_dirty();
         let layout_changed = self.backend.take_layout_changed();
-        if !self.connection_dead && (outputs_changed || layout_changed) {
+        let layer_closed = self.backend.kind() == BackendKind::WlrLayerShell
+            && self.windows.iter().any(WallpaperWindow::close_requested);
+        if !self.connection_dead && (outputs_changed || layout_changed || layer_closed) {
             out.topology_diff = self.reconcile(layout_changed)?;
+        }
+        // Waiting for a new layer surface can dispatch close events for other
+        // outputs. Retire those windows before exposing them to the renderer.
+        if self.backend.kind() == BackendKind::WlrLayerShell && !self.connection_dead {
+            self.retire_closed_layers(&mut out.topology_diff);
         }
         merge_resized(&mut out.topology_diff, resized);
         out.cursor = self.refresh_cursor();
@@ -276,6 +287,23 @@ impl DesktopHost {
         let layout = layout_or_empty(self.backend.as_ref());
         let mut current = monitors_from_state(&self.state);
         apply_primary(&mut current, &layout);
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            // A close can precede registry removal. Retire just that output, and do
+            // not recreate a surface the compositor closed while its global is live.
+            exclude_closed_outputs(
+                &mut self.closed_outputs,
+                self.windows
+                    .iter()
+                    .filter(|w| w.close_requested())
+                    .map(|w| w.monitor().handle),
+                &mut current,
+            );
+            // A layer role is bound to a wl_output, not just a connector name.
+            // Give renderers one poll to drop resources before replacing its surface.
+            if defer_replaced_outputs(&self.monitors_cache, &mut current) {
+                self.state.defer_outputs();
+            }
+        }
         let (current, diff) = topology_diff(
             &self.monitors_cache,
             current,
@@ -311,6 +339,7 @@ impl DesktopHost {
                     &qh,
                     &self.conn,
                     added.clone(),
+                    self.backend.kind(),
                 )?);
             }
             wait_configured(
@@ -318,6 +347,7 @@ impl DesktopHost {
                 &mut self.queue,
                 &mut self.state,
                 &self.windows[first_new..],
+                self.backend.kind() == BackendKind::WlrLayerShell,
             )?;
             for window in &mut self.windows {
                 window.sync();
@@ -330,6 +360,39 @@ impl DesktopHost {
         }
         self.monitors_cache = current;
         Ok(diff)
+    }
+
+    /// Retires any layers closed while waiting for new surfaces to configure.
+    fn retire_closed_layers(&mut self, diff: &mut MonitorTopologyDiff) {
+        let closed: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| w.close_requested())
+            .map(|w| (w.monitor().device_name.clone(), w.monitor().handle))
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        let names: Vec<_> = closed.iter().map(|(name, _)| name.clone()).collect();
+        self.closed_outputs
+            .extend(closed.iter().map(|(_, handle)| *handle));
+        let (kept, retired) = split_removed(std::mem::take(&mut self.windows), &names, |w| {
+            w.monitor().device_name.as_str()
+        });
+        self.windows = kept;
+        self.retired.extend(retired);
+        self.monitors_cache
+            .retain(|monitor| !names.contains(&monitor.device_name));
+        self.pause_states = Arc::new(active_pause_states(&self.monitors_cache));
+        for name in names {
+            let newly_added = diff.added.iter().any(|monitor| monitor.device_name == name);
+            diff.added.retain(|monitor| monitor.device_name != name);
+            diff.updated.retain(|monitor| monitor.device_name != name);
+            if !newly_added && !diff.removed.contains(&name) {
+                diff.removed.push(name);
+            }
+        }
+        self.state.defer_outputs();
     }
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
@@ -394,6 +457,29 @@ fn filter_target(mut monitors: Vec<MonitorInfo>, target: Option<&str>) -> Vec<Mo
         monitors.retain(|m| m.device_name.eq_ignore_ascii_case(target));
     }
     monitors
+}
+
+/// Excludes closed layer surfaces until their output global disappears, even if close
+/// and registry removal are delivered in separate polls.
+fn exclude_closed_outputs(
+    closed: &mut HashSet<isize>,
+    newly_closed: impl IntoIterator<Item = isize>,
+    current: &mut Vec<MonitorInfo>,
+) {
+    closed.extend(newly_closed);
+    closed.retain(|handle| current.iter().any(|monitor| monitor.handle == *handle));
+    current.retain(|monitor| !closed.contains(&monitor.handle));
+}
+
+/// Defers outputs whose connector survived but whose Wayland global was replaced.
+fn defer_replaced_outputs(previous: &[MonitorInfo], current: &mut Vec<MonitorInfo>) -> bool {
+    let count = current.len();
+    current.retain(|monitor| {
+        !previous
+            .iter()
+            .any(|old| old.device_name == monitor.device_name && old.handle != monitor.handle)
+    });
+    current.len() != count
 }
 
 /// Filters `current` to the target monitor and diffs it against `previous`, returning both the
@@ -544,16 +630,25 @@ fn wait_configured(
     queue: &mut EventQueue<WaylandState>,
     state: &mut WaylandState,
     windows: &[WallpaperWindow],
+    allow_closed: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + CONFIGURE_TIMEOUT;
     loop {
-        if windows.iter().all(WallpaperWindow::is_configured) {
+        if !allow_closed && windows.iter().any(WallpaperWindow::close_requested) {
+            return Err(DesktopHostError::Wayland(
+                "wallpaper surface closed during configuration".to_owned(),
+            ));
+        }
+        if windows
+            .iter()
+            .all(|window| window.is_configured() || (allow_closed && window.close_requested()))
+        {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(DesktopHostError::Wayland(
-                "timed out waiting for the first xdg configure".to_owned(),
+                "timed out waiting for the first Wayland configure".to_owned(),
             ));
         }
         pump(conn, queue, state, Some(remaining))?;
@@ -637,6 +732,53 @@ mod tests {
     }
 
     #[test]
+    fn close_before_global_remove_retires_only_the_closed_output() {
+        let mut first = monitor("DP-1", 0, 1920);
+        first.handle = 1;
+        let mut second = monitor("DP-2", 1920, 3840);
+        second.handle = 2;
+        let previous = vec![first.clone(), second.clone()];
+        let mut closed = HashSet::new();
+        let mut current = previous.clone();
+        exclude_closed_outputs(&mut closed, [first.handle], &mut current);
+        let (baseline, diff) = topology_diff(&previous, current, None);
+        assert_eq!(diff.removed, ["DP-1"]);
+        assert_eq!(baseline, [second.clone()]);
+
+        let mut still_advertised = previous;
+        exclude_closed_outputs(&mut closed, [], &mut still_advertised);
+        assert_eq!(still_advertised, baseline);
+
+        let mut removed = vec![second.clone()];
+        exclude_closed_outputs(&mut closed, [], &mut removed);
+        assert!(closed.is_empty());
+
+        first.handle = 3;
+        let mut reconnected = vec![first.clone(), second];
+        exclude_closed_outputs(&mut closed, [], &mut reconnected);
+        let (_, diff) = topology_diff(&baseline, reconnected, None);
+        assert_eq!(diff.added, [first]);
+    }
+
+    #[test]
+    fn replaced_layer_output_is_removed_before_it_is_added_again() {
+        let previous = [monitor("DP-1", 0, 1920), monitor("DP-2", 1920, 3840)];
+        let mut replacement = previous[0].clone();
+        replacement.handle = 42;
+        let current = vec![replacement.clone(), previous[1].clone()];
+        let mut first_poll = current.clone();
+        assert!(defer_replaced_outputs(&previous, &mut first_poll));
+        let (baseline, diff) = topology_diff(&previous, first_poll, None);
+        assert_eq!(diff.removed, ["DP-1"]);
+        assert!(diff.added.is_empty());
+        let mut next_poll = current;
+        assert!(!defer_replaced_outputs(&baseline, &mut next_poll));
+        let (_, diff) = topology_diff(&baseline, next_poll, None);
+        assert_eq!(diff.added, [replacement]);
+        assert!(diff.removed.is_empty());
+    }
+
+    #[test]
     fn removed_connectors_are_split_out_for_retirement() {
         let windows = vec!["DP-1", "DP-2", "HDMI-1"];
         let (kept, retired) =
@@ -689,6 +831,32 @@ mod tests {
         let states = active_pause_states(&[monitor("DP-1", 0, 1920), monitor("DP-2", 1920, 3840)]);
         assert_eq!(states.len(), 2);
         assert!(states.values().all(|reason| *reason == PauseReason::Active));
+    }
+
+    /// Protocol smoke test, without attaching a renderer or mapping the wallpaper.
+    #[test]
+    #[ignore = "needs a running wlr-layer-shell compositor (WAYLAND_DISPLAY)"]
+    fn layer_shell_host_configures_target_and_restarts() {
+        let monitors = crate::enumerate_monitors().expect("enumerate outputs");
+        assert!(!monitors.is_empty(), "no outputs");
+        for monitor in &monitors {
+            let config = DesktopHostConfig {
+                target_monitor: Some(monitor.device_name.clone()),
+                ..DesktopHostConfig::default()
+            };
+            for _ in 0..2 {
+                let mut host = DesktopHost::new(config.clone()).expect("host");
+                assert_eq!(host.embed_target().mode, EmbeddingMode::WlrLayerShell);
+                assert_eq!(host.windows().len(), 1);
+                let window = &host.windows()[0];
+                assert_eq!(window.monitor().device_name, monitor.device_name);
+                assert!(window.is_configured());
+                assert!(!window.close_requested());
+                let (width, height) = window.physical_size();
+                assert!(width > 0 && height > 0);
+                assert!(!host.poll_events(false).expect("poll").quit_requested);
+            }
+        }
     }
 
     /// Manual check against a live compositor with a mock D-Bus service; see the task 18 report.

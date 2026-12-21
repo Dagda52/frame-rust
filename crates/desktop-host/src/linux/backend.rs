@@ -2,9 +2,8 @@
 //!
 //! [`select_backend`] is a pure decision from what the compositor advertises and
 //! `XDG_CURRENT_DESKTOP`. [`ShellBackend`] hides the chosen mechanism from the desktop host.
-//! The `wlr-layer-shell` backend is a reserved slot that reports `Unsupported` for now.
 
-use super::gnome;
+use super::{gnome, layer_shell::LayerShellBackend};
 use crate::{DesktopHostError, Result};
 
 /// The compositor mechanism that places wallpaper windows behind everything else.
@@ -83,11 +82,11 @@ pub(crate) fn select_backend(
 /// # Errors
 ///
 /// [`DesktopHostError::GnomeExtensionMissing`] when the GNOME extension is absent or has a
-/// different protocol version, and `Unsupported` for the reserved layer-shell slot.
+/// different protocol version.
 pub(crate) fn create_backend(kind: BackendKind) -> Result<Box<dyn ShellBackend>> {
     match kind {
         BackendKind::GnomeShell => Ok(Box::new(gnome::connect_gnome_backend()?)),
-        BackendKind::WlrLayerShell => Err(DesktopHostError::Unsupported("wlr-layer-shell backend")),
+        BackendKind::WlrLayerShell => Ok(Box::new(LayerShellBackend)),
     }
 }
 
@@ -130,10 +129,11 @@ mod tests {
     }
 
     #[test]
-    fn wlr_layer_shell_backend_is_a_reserved_slot() {
-        assert!(matches!(
-            create_backend(BackendKind::WlrLayerShell),
-            Err(DesktopHostError::Unsupported("wlr-layer-shell backend"))
-        ));
+    fn wlr_layer_shell_backend_is_available() {
+        let backend = create_backend(BackendKind::WlrLayerShell).unwrap();
+        assert_eq!(backend.kind(), BackendKind::WlrLayerShell);
+        assert!(backend.monitor_layout().unwrap().is_empty());
+        assert!(!backend.take_layout_changed());
+        assert!(backend.latest_cursor().is_none());
     }
 }

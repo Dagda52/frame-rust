@@ -409,11 +409,15 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     println!("Model        : {}", rep.model_path.display());
     println!("DPI          : {dpi_status:?}");
     println!("Host Mode    : {:?}", host.embed_target().mode);
+    #[cfg(windows)]
+    let presentation = format!("{:?}", bundle.gpu.summary().dx12_presentation);
+    #[cfg(target_os = "linux")]
+    let presentation = "Wayland";
     println!(
-        "GPU          : {} ({:?}, present={:?}, format={:?})",
+        "GPU          : {} ({:?}, present={}, format={:?})",
         bundle.gpu.summary().name,
         bundle.gpu.summary().backend,
-        bundle.gpu.summary().dx12_presentation,
+        presentation,
         bundle
             .surfaces
             .values()

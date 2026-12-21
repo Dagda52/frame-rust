@@ -11,6 +11,7 @@ use std::sync::{Arc, Weak};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::{delegate_output, delegate_registry, registry_handlers};
 use wayland_client::backend::ObjectId;
@@ -28,13 +29,12 @@ pub(crate) struct WaylandState {
     registry_state: RegistryState,
     output_state: OutputState,
     pub(crate) compositor_state: CompositorState,
-    pub(crate) xdg_shell: XdgShell,
+    pub(crate) xdg_shell: Option<XdgShell>,
+    pub(crate) layer_shell: Option<LayerShell>,
     /// `wp_fractional_scale_manager_v1`, when the compositor offers it.
     pub(crate) fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     /// `wp_viewporter`, when the compositor offers it.
     pub(crate) viewporter: Option<WpViewporter>,
-    /// Whether the compositor advertises `zwlr_layer_shell_v1`.
-    has_layer_shell: bool,
     /// Set whenever an output appeared, changed or vanished; cleared by the host.
     outputs_dirty: bool,
     /// Per-window shared state keyed by `wl_surface` id; entries die with their window.
@@ -49,12 +49,17 @@ impl WaylandState {
 
     /// Returns `true` when the compositor advertises `zwlr_layer_shell_v1` (backend selection).
     pub(crate) fn has_layer_shell(&self) -> bool {
-        self.has_layer_shell
+        self.layer_shell.is_some()
     }
 
     /// Returns whether any output changed since the last call, and clears the flag.
     pub(crate) fn take_outputs_dirty(&mut self) -> bool {
         std::mem::take(&mut self.outputs_dirty)
+    }
+
+    /// Rechecks outputs on the next poll when an old surface must be retired first.
+    pub(crate) fn defer_outputs(&mut self) {
+        self.outputs_dirty = true;
     }
 
     /// Registers a window's shared state so surface-keyed events can find it.
@@ -89,14 +94,10 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
     let compositor_state = CompositorState::bind(&globals, &qh).map_err(|err| {
         DesktopHostError::Wayland(format!("compositor lacks wl_compositor: {err}"))
     })?;
-    let xdg_shell = XdgShell::bind(&globals, &qh)
-        .map_err(|err| DesktopHostError::Wayland(format!("compositor lacks xdg_wm_base: {err}")))?;
+    let xdg_shell = XdgShell::bind(&globals, &qh).ok();
+    let layer_shell = LayerShell::bind(&globals, &qh).ok();
     let fractional_scale_manager = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter = globals.bind(&qh, 1..=1, ()).ok();
-    let has_layer_shell = globals.contents().with_list(|list| {
-        list.iter()
-            .any(|global| global.interface == "zwlr_layer_shell_v1")
-    });
     let mut state = WaylandState {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -104,7 +105,7 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
         xdg_shell,
         fractional_scale_manager,
         viewporter,
-        has_layer_shell,
+        layer_shell,
         outputs_dirty: false,
         windows: HashMap::new(),
     };

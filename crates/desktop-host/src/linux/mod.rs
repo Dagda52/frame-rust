@@ -10,6 +10,7 @@
 mod backend;
 mod gnome;
 mod host;
+mod layer_shell;
 mod monitor;
 mod unsupported;
 mod wayland;
