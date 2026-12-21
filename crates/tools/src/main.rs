@@ -2,7 +2,7 @@
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
 mod live2d;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
 mod phase4b;
@@ -99,9 +99,9 @@ fn main() -> ExitCode {
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-web" => phase3::cmd_run_web(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         #[cfg(windows)]
         "probe-audio" => cmd_probe_audio(&args[1..]),
@@ -118,8 +118,8 @@ fn main() -> ExitCode {
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         #[cfg(target_os = "linux")]
-        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "run-web"
-        | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
+        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "probe-audio"
+        | "run-app" | "run-wallpaper" => Err(format!(
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         "help" | "--help" | "-h" => {
