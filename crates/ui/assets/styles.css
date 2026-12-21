@@ -30,9 +30,9 @@
   --status-paused: #fce100;
   --status-error: #ff99a4;
 
-  --font-display: "Segoe UI Variable Display", "Segoe UI", sans-serif;
-  --font-ui: "Segoe UI Variable Text", "Segoe UI", sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", monospace;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Ubuntu Sans", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", sans-serif;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Ubuntu Sans", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Ubuntu Sans Mono", "Ubuntu Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
