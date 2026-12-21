@@ -37,34 +37,37 @@ impl Drop for OwnedJobObject {
     }
 }
 
-/// Locates the `frame-tools` worker: next to this executable, in its `bin/` folder, in an
-/// enclosing Cargo `target/<profile>` directory, or under `target/` of the working directory.
+/// Locates the `frame-tools` worker next to this executable: `<dir>/bin/frame-tools`, then
+/// `<dir>/frame-tools`. The working directory and `PATH` are never searched, so a planted
+/// binary cannot be picked up. The result is always absolute; when nothing is installed it is
+/// the sibling path, so spawning it fails with a clear error.
 pub(crate) fn resolve_worker_executable() -> PathBuf {
+    let dir = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    // `current_exe` only fails without `/proc`; name a path that cannot exist.
+    find_worker(&dir.unwrap_or_else(|| PathBuf::from("/proc/self/no-executable-dir")))
+}
+
+/// [`resolve_worker_executable`] for the executable directory `dir`.
+fn find_worker(dir: &Path) -> PathBuf {
     const NAME: &str = "frame-tools";
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for candidate in [dir.join("bin").join(NAME), dir.join(NAME)] {
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        for ancestor in dir.ancestors().skip(1).take(5) {
-            let candidate = ancestor.join(NAME);
-            if candidate.is_file() {
-                return candidate;
-            }
+    let sibling = dir.join(NAME);
+    for candidate in [dir.join("bin").join(NAME), sibling.clone()] {
+        if candidate.is_file() {
+            return candidate;
         }
     }
-    let release = Path::new("target/release").join(NAME);
-    #[cfg(debug_assertions)]
-    {
-        let debug = Path::new("target/debug").join(NAME);
-        if debug.is_file() {
-            return debug;
+    // Cargo test binaries live below `target/<profile>/`; development builds only.
+    #[cfg(any(test, debug_assertions))]
+    for ancestor in dir.ancestors().skip(1).take(5) {
+        let candidate = ancestor.join(NAME);
+        if candidate.is_file() {
+            return candidate;
         }
     }
-    release
+    sibling
 }
 
 #[cfg(test)]
@@ -74,6 +77,20 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_is_only_looked_up_beside_the_executable() {
+        let root = std::env::temp_dir().join(format!("frame-ui-worker-{}", std::process::id()));
+        let dir = root.join("app");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        assert_eq!(find_worker(&dir), dir.join("frame-tools"));
+        std::fs::write(dir.join("frame-tools"), "").unwrap();
+        assert_eq!(find_worker(&dir), dir.join("frame-tools"));
+        std::fs::write(dir.join("bin/frame-tools"), "").unwrap();
+        assert_eq!(find_worker(&dir), dir.join("bin/frame-tools"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(resolve_worker_executable().is_absolute());
+    }
 
     #[test]
     fn dropping_the_guard_kills_grandchildren_holding_the_pipe() {
