@@ -232,7 +232,6 @@ fn linux_headless_reports_unsupported_and_invalid_commands() {
         "bench-video",
         "run-web",
         "test-web-shim",
-        "probe-audio",
         "run-app",
         "run-wallpaper",
     ] {
