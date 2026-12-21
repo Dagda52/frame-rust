@@ -864,6 +864,32 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serves_requests_addressed_to_the_webkit_origin() {
+        let registry = PreviewRegistry::default();
+        for (path, status) in [
+            ("index.html", StatusCode::OK),
+            ("app.js", StatusCode::OK),
+            ("preview/..%2F..%2Fetc%2Fpasswd", StatusCode::BAD_REQUEST),
+            ("preview/unknown?mode=thumb", StatusCode::NOT_FOUND),
+            ("../Cargo.toml", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .uri(format!("{UI_ORIGIN}/{path}"))
+                .body(Vec::new())
+                .unwrap();
+            assert_eq!(
+                serve_ui_request(&registry, "en", &request).status(),
+                status,
+                "{path}"
+            );
+        }
+        // Root-relative asset references work under both custom-protocol origins.
+        assert!(!INDEX_HTML.contains("frameui.localhost"));
+        assert!(!APP_JS.contains("frameui.localhost"));
+    }
+
     #[test]
     fn maps_image_mime_types_and_blocks_preview_traversal() {
         assert_eq!(mime_for_image(Path::new("preview.gif")), "image/gif");

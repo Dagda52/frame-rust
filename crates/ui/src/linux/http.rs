@@ -235,15 +235,18 @@ mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
 
-    /// Scripted transport: `(status, location, body)` per request, recording what was sent.
+    /// `(status, location, body)` of one scripted response.
+    type Scripted = (u16, Option<&'static str>, &'static [u8]);
+
+    /// Scripted transport, recording what was sent.
     #[derive(Default)]
     struct Fake {
-        replies: RefCell<Vec<(u16, Option<&'static str>, &'static [u8])>>,
+        replies: RefCell<Vec<Scripted>>,
         sent: RefCell<Vec<(String, Option<String>)>>,
     }
 
     impl Fake {
-        fn new(replies: &[(u16, Option<&'static str>, &'static [u8])]) -> Self {
+        fn new(replies: &[Scripted]) -> Self {
             Self {
                 replies: RefCell::new(replies.to_vec()),
                 sent: RefCell::default(),

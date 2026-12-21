@@ -70,9 +70,15 @@
 
   function t(key, fallback, vars) {
     const dict = i18n.translations;
-    const raw = dict && Object.prototype.hasOwnProperty.call(dict, key)
+    let raw = dict && Object.prototype.hasOwnProperty.call(dict, key)
       ? dict[key]
       : (fallback != null ? fallback : key);
+    if (document.documentElement.dataset.platform === "linux") {
+      const linux = dict
+        ? dict[`linux.${key}`]
+        : (Object.prototype.hasOwnProperty.call(LINUX_TEXT_EN, key) ? LINUX_TEXT_EN[key] : undefined);
+      if (linux !== undefined) raw = linux;
+    }
     let out = raw != null ? String(raw) : "";
     if (vars) {
       out = out.replace(/\{(\w+)\}/g, (match, name) => (
@@ -83,6 +89,38 @@
   }
 
   window.__frameT = t;
+
+  // English wording that differs on Linux. Other languages use `linux.<key>` catalog entries.
+  const LINUX_TEXT_EN = {
+    "inspector.openFolderTitle": "Open in File Manager",
+    "settings.startWindows": "Start at login",
+    "ob.startWindows": "Start at login",
+    "settings.pauseBatterySaver": "Pause in power saver mode",
+    "ob.pauseBatterySaver": "Pause in power saver mode",
+    "settings.appRulePlaceholder": "e.g. firefox, obs, vlc",
+    "settings.quickChrome": "chrome · Keep Running",
+    "settings.quickObs": "obs · Pause",
+    "settings.quickVlc": "vlc · Mute",
+    "settings.quickDiscord": "discord · Keep Running",
+    "yt.libmpvMissing": "libmpv not found (Download works; Direct Stream needs libmpv).",
+    "yt.libmpvNote": "Direct streaming requires <code>libmpv.so.2</code> (not found). Install your distribution's libmpv package, or use <strong>Download &amp; Save</strong> for shorter videos.",
+    "yt.toolMissingDetail": "Install yt-dlp with your package manager or pipx, put it on PATH or in ~/.local/bin, or set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp.",
+    "yt.downloadFromGithubTitle": "Open the official yt-dlp GitHub Releases page",
+  };
+
+  /** Applies Linux wording and defaults once the backend reports `platform: "linux"`. */
+  function applyPlatform(platform) {
+    const root = document.documentElement;
+    if (platform !== "linux" || root.dataset.platform === "linux") return;
+    root.dataset.platform = "linux";
+    for (const chip of document.querySelectorAll("#app-rule-chips .quick-chip")) {
+      chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase();
+    }
+    const cmd = document.querySelector(".yt-cmd-chip");
+    if (cmd) cmd.textContent = "pipx install yt-dlp";
+    captureI18nDefaults();
+    applyTranslations();
+  }
 
   function typeLabel(value) {
     const key = TYPE_KEYS[value];
@@ -179,7 +217,7 @@
       return Promise.resolve(i18n.catalogs[language]);
     }
     if (!i18n.loading[language]) {
-      i18n.loading[language] = fetch(`https://frameui.localhost/i18n/${language}.json`)
+      i18n.loading[language] = fetch(`i18n/${language}.json`)
         .then((res) => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
@@ -524,6 +562,7 @@
   }
 
   window.__frameReceiveState = function (snapshot) {
+    applyPlatform(snapshot.settings && snapshot.settings.platform);
     if (snapshot.accent) applyWindowsAccent(snapshot.accent);
     state.library = snapshot.library || [];
     state.scannedRoots = snapshot.scannedRoots || [];
@@ -2702,7 +2741,7 @@
     if (!exe) return;
     exe = exe.split(/[\\/]/).pop().trim().toLowerCase();
     if (!exe) return;
-    if (!exe.endsWith(".exe")) exe += ".exe";
+    if (document.documentElement.dataset.platform !== "linux" && !exe.endsWith(".exe")) exe += ".exe";
     const existing = state.appRulesDraft.find((r) => r.exe_name.toLowerCase() === exe);
     if (existing) {
       existing.action = action;
@@ -3345,14 +3384,17 @@
     });
     document.getElementById("btn-update-install").addEventListener("click", () => {
       if (!state.updateInfo) return;
-      state.updateProgress = {
-        stage: "connecting",
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: state.updateInfo.msiSizeBytes || 0,
-        message: t("update.stage.connecting", "Connecting to GitHub Releases…"),
-      };
-      renderUpdateBanner();
+      // Linux only opens the release page, so there is no download progress to show.
+      if (document.documentElement.dataset.platform !== "linux") {
+        state.updateProgress = {
+          stage: "connecting",
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: state.updateInfo.msiSizeBytes || 0,
+          message: t("update.stage.connecting", "Connecting to GitHub Releases…"),
+        };
+        renderUpdateBanner();
+      }
       post({
         cmd: "installUpdate",
         msi_url: state.updateInfo.msiUrl || null,
