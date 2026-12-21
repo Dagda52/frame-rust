@@ -27,6 +27,19 @@
     return document.getElementById(id);
   }
 
+  function t(key, fallback, vars) {
+    if (typeof window.__frameT === "function") {
+      return window.__frameT(key, fallback, vars);
+    }
+    let out = fallback != null ? String(fallback) : key;
+    if (vars) {
+      out = out.replace(/\{(\w+)\}/g, (m, name) => (
+        vars[name] != null ? String(vars[name]) : m
+      ));
+    }
+    return out;
+  }
+
   function formatDuration(secs) {
     if (!Number.isFinite(secs) || secs <= 0) return "";
     const total = Math.floor(secs);
@@ -90,10 +103,14 @@
 
     streamBtn.disabled = !canStream;
     streamBtn.textContent =
-      applyChk && applyChk.checked ? "Stream (Zero Disk)" : "Save Stream";
+      applyChk && applyChk.checked
+        ? t("yt.streamZeroDisk", "Stream (Zero Disk)")
+        : t("yt.saveStream", "Save Stream");
     dlBtn.disabled = !canDownload;
     dlBtn.textContent =
-      applyChk && applyChk.checked ? "Download & Apply" : "Download & Save";
+      applyChk && applyChk.checked
+        ? t("yt.downloadApply", "Download & Apply")
+        : t("yt.downloadSave", "Download & Save");
 
     if (libmpvNote) {
       libmpvNote.hidden = !(ytState.tools.ytdlpInstalled && !ytState.tools.libmpvAvailable && hasPreview);
@@ -125,20 +142,22 @@
     if (ytState.tools.ytdlpInstalled) {
       banner.classList.add("is-ok");
       const ver = ytState.tools.ytdlpVersion ? ` v${ytState.tools.ytdlpVersion}` : "";
-      title.textContent = `External yt-dlp detected${ver}`;
+      title.textContent = t("yt.toolDetected", "External yt-dlp detected{version}", { version: ver });
       const streamText = ytState.tools.libmpvAvailable
-        ? "Direct Stream ready (libmpv found)."
-        : "libmpv-2.dll not found (Download works; Direct Stream needs libmpv).";
+        ? t("yt.streamReady", "Direct Stream ready (libmpv found).")
+        : t("yt.libmpvMissing", "libmpv-2.dll not found (Download works; Direct Stream needs libmpv).");
       const ffText = ytState.tools.ffmpegInstalled
-        ? "ffmpeg found."
-        : "No ffmpeg (silent HD/4K works).";
+        ? t("yt.ffmpegFound", "ffmpeg found.")
+        : t("yt.ffmpegMissing", "No ffmpeg (silent HD/4K works).");
       detail.textContent = `${streamText} ${ffText}`;
       missingActions.hidden = true;
     } else {
       banner.classList.add("is-warn");
-      title.textContent = "yt-dlp is not installed";
-      detail.textContent =
-        "Install yt-dlp externally (via WinGet, Scoop, Chocolatey, or GitHub Releases), place it on PATH / next to bin\\ / set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp.";
+      title.textContent = t("yt.toolMissingTitle", "yt-dlp is not installed");
+      detail.textContent = t(
+        "yt.toolMissingDetail",
+        "Install yt-dlp externally (via WinGet, Scoop, Chocolatey, or GitHub Releases), place it on PATH / next to bin\\ / set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp."
+      );
       missingActions.hidden = false;
     }
 
@@ -160,7 +179,7 @@
     const thumb = el("yt-thumb");
     if (thumb) {
       thumb.src = preview.thumbnailUrl || "";
-      thumb.alt = preview.title || "YouTube thumbnail";
+      thumb.alt = preview.title || t("yt.thumbnailAlt", "YouTube thumbnail");
     }
 
     el("yt-preview-title").textContent = preview.title || preview.videoId;
@@ -175,7 +194,7 @@
 
     const resEl = el("yt-preview-res");
     if (preview.maxHeight > 0) {
-      resEl.textContent = `Up to ${preview.maxHeight}p`;
+      resEl.textContent = t("yt.upToRes", "Up to {height}p", { height: preview.maxHeight });
       resEl.hidden = false;
     } else {
       resEl.hidden = true;
@@ -191,7 +210,7 @@
 
     const durBadge = el("yt-duration-badge");
     if (preview.isLive) {
-      durBadge.textContent = "LIVE";
+      durBadge.textContent = t("yt.live", "LIVE");
       durBadge.hidden = false;
     } else if (preview.durationSecs > 0) {
       durBadge.textContent = formatDuration(preview.durationSecs);
@@ -209,13 +228,13 @@
     const input = el("yt-url-input");
     const url = input ? input.value.trim() : "";
     if (!url) {
-      setError("Paste a YouTube video URL first.");
+      setError(t("yt.errorEmptyUrl", "Paste a YouTube video URL first."));
       return;
     }
     setError("");
     ytState.probing = true;
     const probeBtn = el("yt-btn-probe");
-    if (probeBtn) probeBtn.textContent = "Fetching…";
+    if (probeBtn) probeBtn.textContent = t("yt.fetching", "Fetching…");
     updateDownloadButton();
     post({ cmd: "probeYouTubeUrl", url });
   }
@@ -230,10 +249,10 @@
     ytState.downloading = true;
     const card = el("yt-progress-card");
     if (card) card.hidden = false;
-    el("yt-prog-stage").textContent = "Starting…";
+    el("yt-prog-stage").textContent = t("yt.starting", "Starting…");
     el("yt-prog-pct").textContent = "0%";
     el("yt-prog-fill").style.width = "0%";
-    el("yt-prog-meta").textContent = "Launching external yt-dlp…";
+    el("yt-prog-meta").textContent = t("yt.launchingYtdlp", "Launching external yt-dlp…");
     updateDownloadButton();
 
     post({
@@ -255,10 +274,13 @@
     ytState.downloading = true;
     const card = el("yt-progress-card");
     if (card) card.hidden = false;
-    el("yt-prog-stage").textContent = "Preparing direct stream…";
+    el("yt-prog-stage").textContent = t("yt.preparingStream", "Preparing direct stream…");
     el("yt-prog-pct").textContent = "";
     el("yt-prog-fill").style.width = "100%";
-    el("yt-prog-meta").textContent = "Saving lightweight stream entry (0 video bytes on disk)…";
+    el("yt-prog-meta").textContent = t(
+      "yt.savingStreamEntry",
+      "Saving lightweight stream entry (0 video bytes on disk)…"
+    );
     updateDownloadButton();
 
     post({
@@ -283,14 +305,14 @@
   window.__frameYouTubePreview = function (payload) {
     ytState.probing = false;
     const probeBtn = el("yt-btn-probe");
-    if (probeBtn) probeBtn.textContent = "Fetch Preview";
+    if (probeBtn) probeBtn.textContent = t("yt.fetchPreview", "Fetch Preview");
 
     if (payload && payload.ok && payload.preview) {
       setError("");
       renderPreview(payload.preview);
     } else {
       renderPreview(null);
-      setError((payload && payload.error) || "Could not fetch video preview.");
+      setError((payload && payload.error) || t("yt.errorFetchPreview", "Could not fetch video preview."));
     }
     updateDownloadButton();
   };
@@ -304,7 +326,7 @@
     const card = el("yt-progress-card");
     if (card) card.hidden = false;
     const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
-    el("yt-prog-stage").textContent = prog.message || prog.stage || "Downloading…";
+    el("yt-prog-stage").textContent = prog.message || prog.stage || t("common.downloading", "Downloading…");
     el("yt-prog-pct").textContent = `${pct}%`;
     el("yt-prog-fill").style.width = `${pct}%`;
 
@@ -314,8 +336,8 @@
     if (dl && tot) bits.push(`${dl} / ${tot}`);
     else if (dl) bits.push(dl);
     if (prog.speed) bits.push(prog.speed);
-    if (prog.eta) bits.push(`ETA ${prog.eta}`);
-    el("yt-prog-meta").textContent = bits.join(" · ") || "Working…";
+    if (prog.eta) bits.push(t("yt.eta", "ETA {eta}", { eta: prog.eta }));
+    el("yt-prog-meta").textContent = bits.join(" · ") || t("yt.working", "Working…");
     if (typeof window.__frameRecordDownloadProgress === "function") {
       window.__frameRecordDownloadProgress(prog.downloadedBytes || 0, prog.speed || "", prog.message || "");
     }
@@ -349,8 +371,11 @@
           banner.classList.remove("is-ok", "is-warn");
           banner.classList.add("is-checking");
         }
-        el("yt-tool-title").textContent = "Checking external tools…";
-        el("yt-tool-detail").textContent = "Looking for yt-dlp on PATH or FRAME_YTDLP_PATH.";
+        el("yt-tool-title").textContent = t("yt.checkingTools", "Checking external tools…");
+        el("yt-tool-detail").textContent = t(
+          "yt.checkingToolsDetail",
+          "Looking for yt-dlp on PATH or FRAME_YTDLP_PATH."
+        );
         post({ cmd: "checkYtdlp" });
       });
     }
@@ -361,9 +386,9 @@
         const cmd = "winget install yt-dlp.yt-dlp";
         if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
           navigator.clipboard.writeText(cmd).then(() => {
-            copyBtn.textContent = "Copied!";
+            copyBtn.textContent = t("yt.copied", "Copied!");
             setTimeout(() => {
-              copyBtn.textContent = "Copy Command";
+              copyBtn.textContent = t("yt.copyCommand", "Copy Command");
             }, 1500);
           }).catch(() => {});
         }
@@ -416,11 +441,27 @@
     const cancelBtn = el("yt-btn-cancel");
     if (cancelBtn) {
       cancelBtn.addEventListener("click", () => {
-        el("yt-prog-stage").textContent = "Cancelling…";
+        el("yt-prog-stage").textContent = t("yt.cancelling", "Cancelling…");
         post({ cmd: "cancelYouTubeTask" });
       });
     }
   }
+
+  window.__frameYouTubeLanguageChanged = function () {
+    if (ytState.checkedTools) {
+      renderToolStatus(ytState.tools);
+    }
+    if (ytState.preview) {
+      renderPreview(ytState.preview);
+    }
+    updateDownloadButton();
+    const probeBtn = el("yt-btn-probe");
+    if (probeBtn) {
+      probeBtn.textContent = ytState.probing
+        ? t("yt.fetching", "Fetching…")
+        : t("yt.fetchPreview", "Fetch Preview");
+    }
+  };
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", wireYouTubeEvents);

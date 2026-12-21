@@ -48,6 +48,9 @@ const YOUTUBE_JS: &str = include_str!("../assets/youtube.js");
 /// Embedded Simplified Chinese translation catalog (served only when `zh-CN` is selected).
 pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
 
+/// Embedded Turkish translation catalog (served only when `tr` is selected).
+pub const TR_JSON: &str = include_str!("../assets/i18n/tr.json");
+
 /// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
@@ -105,6 +108,9 @@ pub fn serve_ui_request(
             "application/json; charset=utf-8",
             ZH_CN_JSON,
         ),
+        "i18n/tr.json" if language == "tr" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", TR_JSON)
+        }
         "logo.png" => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/png")
@@ -769,6 +775,32 @@ mod tests {
         assert_eq!(
             value.get("tray.exit").and_then(serde_json::Value::as_str),
             Some("退出")
+        );
+
+        let tr_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/tr.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "en", &tr_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            serve_ui_request(&registry, "zh-CN", &tr_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let tr_resp = serve_ui_request(&registry, "tr", &tr_req);
+        assert_eq!(tr_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tr_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let tr_value: serde_json::Value = serde_json::from_slice(tr_resp.body()).unwrap();
+        assert_eq!(
+            tr_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Çıkış")
         );
 
         let prev_req = Request::builder()
