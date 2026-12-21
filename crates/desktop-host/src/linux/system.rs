@@ -17,9 +17,11 @@ use zbus::blocking::connection::Builder;
 use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use super::signals::SystemState;
+use super::threads::join_bounded;
 
 /// Upper bound for one property read, including D-Bus activation of the service.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,7 +91,7 @@ impl SystemWatch {
     fn spawn(cache: Arc<Cache>) -> zbus::Result<(Vec<Connection>, JoinHandle<()>)> {
         // Signals and method calls use separate connections, so a burst of signals can never
         // block the reply a reader is waiting for.
-        let signals = Connection::system()?;
+        let signals = Builder::system()?.method_timeout(CALL_TIMEOUT).build()?;
         let queries = Builder::system()?.method_timeout(CALL_TIMEOUT).build()?;
         let connections = vec![signals.clone(), queries.clone()];
         let wakers = Source::ALL.map(|source| {
@@ -143,10 +145,8 @@ impl Drop for SystemWatch {
                 tracing::debug!(error = %err, "closing a system bus connection failed");
             }
         }
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            tracing::warn!("the system bus watcher thread panicked");
+        if let Some(worker) = self.worker.take() {
+            join_bounded(worker, "system bus signals");
         }
     }
 }
@@ -230,7 +230,9 @@ fn read_on_wake(source: Source, woken: &Receiver<()>, queries: &Connection, cach
 /// Subscribes and wakes the reader of whichever source a signal concerns.
 fn watch(signals: &Connection, wakers: &[Sender<()>; 3]) -> zbus::Result<()> {
     let messages = MessageIterator::from(signals);
-    let bus = DBusProxy::new(signals)?;
+    let bus = DBusProxy::builder(signals)
+        .cache_properties(CacheProperties::No)
+        .build()?;
     for source in Source::ALL {
         let changed = source.paths().into_iter().map(|path| {
             format!(
@@ -300,11 +302,10 @@ fn property(
         .ok()
 }
 
-/// Finds this user's logind session: `XDG_SESSION_ID`, else the user's display session (a
-/// worker started by the user service manager is in no session), else `session/auto`.
+/// Finds the logind session whose `LockedHint` the desktop sets; see [`choose_session`].
 fn session_path(connection: &Connection) -> String {
     let by_id = std::env::var("XDG_SESSION_ID").ok().and_then(|id| {
-        connection
+        let path = connection
             .call_method(
                 Some(LOGIN1),
                 "/org/freedesktop/login1",
@@ -315,7 +316,16 @@ fn session_path(connection: &Connection) -> String {
             .ok()?
             .body()
             .deserialize::<OwnedObjectPath>()
-            .ok()
+            .ok()?;
+        let kind = property(
+            connection,
+            LOGIN1,
+            path.as_str(),
+            "org.freedesktop.login1.Session",
+            "Type",
+        )
+        .and_then(|value| String::try_from(value).ok());
+        Some((path.to_string(), kind))
     });
     let display = || {
         let value = property(
@@ -326,12 +336,26 @@ fn session_path(connection: &Connection) -> String {
             "Display",
         )?;
         let (_, path) = <(String, OwnedObjectPath)>::try_from(value).ok()?;
-        (path.as_str() != "/").then_some(path)
+        (path.as_str() != "/").then(|| path.to_string())
     };
-    by_id.or_else(display).map_or_else(
-        || "/org/freedesktop/login1/session/auto".to_owned(),
-        |path| path.to_string(),
-    )
+    choose_session(by_id, display)
+}
+
+/// Picks the session: the one of `XDG_SESSION_ID` (`by_id`, with its `Type`) if it is graphical,
+/// else the user's display session (a worker started by the user service manager is in no
+/// session, and one started over SSH is in a `tty` session that never locks), else `by_id`,
+/// else `session/auto`.
+fn choose_session(
+    by_id: Option<(String, Option<String>)>,
+    display: impl FnOnce() -> Option<String>,
+) -> String {
+    let fallback = match by_id {
+        Some((path, Some(kind))) if kind == "wayland" || kind == "x11" => return path,
+        other => other.map(|(path, _)| path),
+    };
+    display()
+        .or(fallback)
+        .unwrap_or_else(|| "/org/freedesktop/login1/session/auto".to_owned())
 }
 
 #[cfg(test)]
@@ -361,6 +385,21 @@ mod tests {
                 source == Source::Profile
             );
         }
+    }
+
+    #[test]
+    fn only_a_graphical_session_of_the_environment_wins() {
+        let env = |kind: &str| Some(("/env".to_owned(), Some(kind.to_owned())));
+        let display = || Some("/display".to_owned());
+        assert_eq!(choose_session(env("wayland"), display), "/env");
+        assert_eq!(choose_session(env("x11"), display), "/env");
+        assert_eq!(choose_session(env("tty"), display), "/display");
+        assert_eq!(choose_session(None, display), "/display");
+        assert_eq!(choose_session(env("tty"), || None), "/env");
+        assert_eq!(
+            choose_session(None, || None),
+            "/org/freedesktop/login1/session/auto"
+        );
     }
 
     #[test]
