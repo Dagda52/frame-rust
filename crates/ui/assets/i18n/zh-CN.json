@@ -558,5 +558,7 @@
   "linux.yt.toolMissingDetail": "请使用软件包管理器或 pipx 安装 yt-dlp，放在 PATH 或 ~/.local/bin 中，或设置 FRAME_YTDLP_PATH，然后点击重新检查工具。frame-rust 不附带 yt-dlp。",
   "linux.yt.downloadFromGithubTitle": "打开 yt-dlp 官方 GitHub 发布页面",
   "linux.toast.autostartEnabled": "已开启登录时启动",
-  "linux.toast.autostartDisabled": "已关闭登录时启动"
+  "linux.toast.autostartDisabled": "已关闭登录时启动",
+  "settings.allowWebRedirects": "允许网页壁纸打开网站",
+  "settings.allowWebRedirectsDesc": "关闭更安全。仅当壁纸需要从 https 网站加载时才开启。"
 }

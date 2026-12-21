@@ -116,6 +116,7 @@
     for (const chip of document.querySelectorAll("#app-rule-chips .quick-chip")) {
       chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase();
     }
+    for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
     const cmd = document.querySelector(".yt-cmd-chip");
     if (cmd) cmd.textContent = "pipx install yt-dlp";
     captureI18nDefaults();
@@ -2649,6 +2650,7 @@
     updateSliderFill(volInp);
     document.getElementById("set-volume-val").textContent = `${state.settings.masterVolume}%`;
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
+    document.getElementById("set-allow-web-redirects").checked = Boolean(state.settings.allowWebRedirects);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
     document.getElementById("set-check-updates").checked = state.settings.checkForUpdates !== false;
@@ -3771,6 +3773,10 @@
         default_monitor: (document.getElementById("set-default-monitor") && document.getElementById("set-default-monitor").value) || "default",
         global_hotkeys_enabled: document.getElementById("set-global-hotkeys").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
+        // Linux-only setting; omitted elsewhere so the backend keeps its value.
+        allow_web_redirects: document.documentElement.dataset.platform === "linux"
+          ? document.getElementById("set-allow-web-redirects").checked
+          : undefined,
         close_to_tray: document.getElementById("set-close-tray").checked,
         start_with_windows: document.getElementById("set-start-windows").checked,
         check_for_updates: document.getElementById("set-check-updates").checked,
