@@ -1,13 +1,15 @@
 //! Developer CLI utilities (desktop embedding probes, GPU swapchain
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod live2d;
 #[cfg(windows)]
 mod phase3;
 mod phase4a;
 mod phase4b;
 mod phase5;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod stream;
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -69,6 +71,8 @@ fn main() -> ExitCode {
     let result = match cmd {
         #[cfg(windows)]
         "probe-desktop" => cmd_probe_desktop(),
+        #[cfg(target_os = "linux")]
+        "probe-desktop" => linux::cmd_probe_desktop(),
         #[cfg(windows)]
         "test-gdi-embed" => {
             let secs = parse_u64_flag(&args[1..], "--seconds", 2);
@@ -82,12 +86,14 @@ fn main() -> ExitCode {
         "run-video" => cmd_run_video(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "video-thumb" => cmd_video_thumb(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-stream" => stream::cmd_run_stream(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "probe-libmpv" => stream::cmd_probe_libmpv(&args[1..]),
         #[cfg(windows)]
         "bench-video" => cmd_bench_video(&args[1..]),
+        #[cfg(target_os = "linux")]
+        "bench-video" => linux::cmd_bench_video(&args[1..]),
         "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
         "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
         "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
@@ -109,7 +115,7 @@ fn main() -> ExitCode {
         "show-config" => phase5::cmd_show_config(&args[1..]),
         #[cfg(windows)]
         "run-app" => phase5::cmd_run_app(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
@@ -118,10 +124,24 @@ fn main() -> ExitCode {
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         #[cfg(target_os = "linux")]
-        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "run-web"
-        | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
-            "{cmd} is unsupported on this platform; only headless commands are available"
+        "test-gdi-embed" => Err(format!(
+            "{cmd} is unsupported on this platform: GDI is Windows-only (use `run-color` to test \
+             wallpaper placement)"
         )),
+        #[cfg(target_os = "linux")]
+        "bench-wgpu-24h2" => Err(format!(
+            "{cmd} is unsupported on this platform: it compares Windows 11 24H2 swapchain styles; \
+             Linux always renders with Vulkan on Wayland"
+        )),
+        #[cfg(target_os = "linux")]
+        "run-app" => Err(format!(
+            "{cmd} is unsupported on this platform. {}",
+            linux::APP_UNSUPPORTED
+        )),
+        #[cfg(target_os = "linux")]
+        "run-web" | "test-web-shim" | "probe-audio" => {
+            Err(format!("{cmd} is unsupported on this platform for now"))
+        }
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -194,6 +214,23 @@ pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
     })
     .map_err(|e| format!("failed to install Ctrl-C handler: {e}"))?;
     Ok(stop)
+}
+
+/// Formats a desktop host error for the terminal; `target` is the `--monitor` argument.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn host_error(
+    err: frame_desktop_host::DesktopHostError,
+    target: Option<&str>,
+) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        linux::host_error(&err, target)
+    }
+    #[cfg(windows)]
+    {
+        let _ = target;
+        err.to_string()
+    }
 }
 
 #[cfg(windows)]
@@ -594,7 +631,8 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
         ..DesktopHostConfig::default()
     };
-    let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+    let mut host =
+        DesktopHost::new(host_cfg).map_err(|e| host_error(e, parse_str_flag(args, "--monitor")))?;
 
     let gpu_cfg = GpuContextConfig {
         #[cfg(windows)]
@@ -812,17 +850,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case(frame_scene::STREAM_MANIFEST_FILE))
     {
-        #[cfg(windows)]
-        {
-            return stream::cmd_run_stream(args);
-        }
-        #[cfg(not(windows))]
-        {
-            return Err(
-                "YouTube stream wallpapers (`run-stream`) are currently supported on Windows only."
-                    .to_string(),
-            );
-        }
+        return stream::cmd_run_stream(args);
     }
     let flag_args = &args[1..];
 
@@ -929,7 +957,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         start_hidden: ready_event.is_some(),
         span_all_monitors: span_all,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| host_error(e, parse_str_flag(flag_args, "--monitor")))?;
 
     let player_cfg = VideoPlayerConfig {
         backend,
@@ -976,9 +1004,13 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     if ready_event.is_some() {
         host.reveal_windows();
     }
+    #[cfg(windows)]
     if let Some(ev) = ready_event.as_deref() {
         frame_desktop_host::signal_named_event(ev);
     }
+    // Linux windows map with their first frame, so the ready event waits for it.
+    #[cfg(target_os = "linux")]
+    let mut first_frame = linux::FirstFrameGate::new(ready_event.clone());
     frame_desktop_host::lower_process_priority_below_normal();
 
     let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
@@ -1043,6 +1075,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             .as_ref()
             .is_some_and(OtherAudioMonitor::is_other_app_playing);
         let eff_muted = muted || events.app_rule_mute || other_audio_active;
+        #[cfg(target_os = "linux")]
+        first_frame.poll(&players)?;
         for (name, player) in &mut players {
             let _ = player.drain_events();
             let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
@@ -1079,7 +1113,10 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
 
         // Video decoding/presentation runs on mpv's own GPU thread; host thread sleeps
         // cleanly in the OS kernel with ~0.0% CPU usage!
+        #[cfg(windows)]
         host.wait_for_events(500);
+        #[cfg(target_os = "linux")]
+        host.wait_for_events(if first_frame.pending() { 20 } else { 500 });
     }
 
     if let Some(ref mut mon) = other_audio_mon {
@@ -1601,14 +1638,19 @@ fn print_help() {
           compare <ref> <cand> [--diff-out <png>]
           list-library [--extra-dir <path>] [--type <kind>] [--we-assets <path>]
           show-config [--config <path>]
+          video-thumb <video> <out.jpg>
+          probe-libmpv [--mpv-dll <path>]
         Desktop commands (Wayland, see docs/linux.md):
+          run-wallpaper [id-or-title-or-path] [--monitor NAME] [--fps N] [--volume 0..100] [--mute|--unmute] [--high-perf] [--we-assets <path>] [--config <path>] [--save] [--seconds N]
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
-          run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
+          run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--scale fill|fit|stretch|center] [--backend software] [--unmute] [--volume 0..100] [--no-pause]
+          run-stream <stream-project-dir> [--monitor NAME] [--unmute] [--seconds N] (needs yt-dlp)
+          probe-desktop
+          bench-video <video> [--seconds N] [--monitor NAME]
         Unsupported commands:
-          probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, run-web,
-          test-web-shim, probe-audio, run-app, run-wallpaper"
+          test-gdi-embed, bench-wgpu-24h2, run-web, test-web-shim, probe-audio, run-app"
     );
 }
 
