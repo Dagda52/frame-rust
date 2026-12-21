@@ -308,7 +308,7 @@ fn run_worker(
         if let Some(request) = sync {
             video.set_paused(true);
             playing = false;
-            seek_and_wait(&video, wanted);
+            seek_and_wait(&mut video, wanted);
             let _ = video.update();
             let frame = grab(&mut video, shared);
             handled_sync = request;
@@ -360,12 +360,16 @@ fn run_worker(
 }
 
 /// Seeks while paused and waits until the new frame is available.
-fn seek_and_wait(video: &SoftwareVideo, seconds: f64) {
+fn seek_and_wait(video: &mut SoftwareVideo, seconds: f64) {
     video.seek(seconds);
     let deadline = Instant::now() + SYNC_TIMEOUT;
     let mut new_frame = false;
     while Instant::now() < deadline {
-        new_frame |= video.update();
+        if video.update() {
+            new_frame = true;
+            // mpv holds the next frame back until this one is taken, or a timeout passes.
+            let _ = video.render();
+        }
         if new_frame && !video.is_seeking() {
             break;
         }
@@ -632,7 +636,9 @@ mod tests {
         let at = |time: f32| {
             let (player, texture) =
                 VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "offline").unwrap();
+            let begin = Instant::now();
             frame(&gpu, &player, &texture, time);
+            eprintln!("offline seek to {time} took {:?}", begin.elapsed());
             let pixels = read_back(&gpu, &texture);
             save(&format!("at-{time}.png"), &texture, &pixels);
             pixels
