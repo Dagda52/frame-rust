@@ -316,10 +316,16 @@
     if (prog.speed) bits.push(prog.speed);
     if (prog.eta) bits.push(`ETA ${prog.eta}`);
     el("yt-prog-meta").textContent = bits.join(" · ") || "Working…";
+    if (typeof window.__frameRecordDownloadProgress === "function") {
+      window.__frameRecordDownloadProgress(prog.downloadedBytes || 0, prog.speed || "", prog.message || "");
+    }
   };
 
   window.__frameYouTubeDone = function (outcome) {
     ytState.downloading = false;
+    if (typeof window.__frameRecordDownloadDone === "function") {
+      window.__frameRecordDownloadDone();
+    }
     const card = el("yt-progress-card");
     if (card) card.hidden = true;
     if (outcome && outcome.ok) {

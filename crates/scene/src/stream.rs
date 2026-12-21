@@ -16,6 +16,58 @@ pub const STREAM_MANIFEST_FILE: &str = "stream.json";
 /// Current schema version for `stream.json`.
 pub const STREAM_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Stdout line prefix emitted by `frame-tools run-stream` for live network & decode telemetry.
+pub const STREAM_TELEMETRY_PREFIX: &str = "frame-net:";
+
+/// Live streaming & network usage telemetry snapshot emitted by a stream worker process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTelemetry {
+    /// Validated 11-character YouTube video ID.
+    pub video_id: String,
+    /// Active transport protocol label (`"HLS"` or `"HTTPS"`).
+    pub protocol: String,
+    /// Current download rate into `libmpv`'s demuxer cache in bytes/sec.
+    pub speed_bps: u64,
+    /// Peak download rate observed for this stream worker in bytes/sec.
+    pub peak_speed_bps: u64,
+    /// Estimated total bytes downloaded during this worker's lifetime.
+    pub session_bytes: u64,
+    /// Buffered media duration ahead of the playhead in seconds.
+    pub buffer_secs: f64,
+    /// Video stream bitrate in bits/sec (when reported by `libmpv`).
+    pub video_bitrate_bps: u64,
+    /// Audio stream bitrate in bits/sec (when reported by `libmpv`).
+    pub audio_bitrate_bps: u64,
+    /// Actual decoded video width in pixels (e.g. `3840`).
+    pub width: Option<u32>,
+    /// Actual decoded video height in pixels (e.g. `2160`).
+    pub height: Option<u32>,
+    /// Estimated displayed video frame rate.
+    pub fps: Option<f64>,
+    /// Short active video codec name (e.g. `"VP9"`, `"H.264"`, `"AV1"`).
+    pub codec: Option<String>,
+    /// Active hardware decoder name (e.g. `"d3d11va"`, `"no"`).
+    pub hwdec: Option<String>,
+    /// Dropped video frames since playback started.
+    pub dropped_frames: u64,
+    /// `true` when playing a livestream.
+    pub is_live: bool,
+    /// `true` when playback is auto-paused.
+    pub paused: bool,
+    /// Elapsed seconds since this stream worker started playing.
+    pub elapsed_secs: u64,
+}
+
+impl StreamTelemetry {
+    /// Parses a single stdout line starting with [`STREAM_TELEMETRY_PREFIX`].
+    #[must_use]
+    pub fn parse_line(line: &str) -> Option<Self> {
+        let json = line.trim().strip_prefix(STREAM_TELEMETRY_PREFIX)?;
+        serde_json::from_str(json).ok()
+    }
+}
+
 /// Persisted metadata for a zero-disk direct-stream YouTube wallpaper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamManifest {
@@ -156,26 +208,62 @@ pub fn validate_stream_media_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds a typed `yt-dlp -f` selector for direct streaming (prefers hardware-friendly codecs
-/// and single muxed HLS streams for livestreams to avoid two-stream A/V drift).
+/// Builds a typed `yt-dlp -f` selector for direct streaming.
+///
+/// Prefers `m3u8_native` HLS streams by default because YouTube's direct `https` DASH URLs
+/// from the `TVHTML5` client frequently return HTTP 403 Forbidden (`mpv` error `-13`) without
+/// a PO token, while `manifest.googlevideo.com` HLS playlists serve full 1080p/1440p/4K streams.
+/// Never puts `vcodec^=avc1` or pre-muxed `b[ext=mp4]` ahead of higher-resolution VP9 streams
+/// (YouTube caps H.264 at 1080p and pre-muxed MP4 at 360p/720p).
+///
+/// Set `prefer_hls = false` for the runtime HTTPS fallback when a video's HLS stream fails.
+#[must_use]
+pub fn youtube_stream_format_selector_with_protocol(
+    quality: YouTubeQuality,
+    include_audio: bool,
+    is_live: bool,
+    prefer_hls: bool,
+) -> String {
+    let h = quality.max_height();
+    if !include_audio {
+        return if prefer_hls {
+            format!(
+                "bv*[height<={h}][protocol^=m3u8][vcodec!^=av01]/bv*[height<={h}][protocol^=m3u8]/bv*[height<={h}][vcodec!^=av01]/bv*[height<={h}]/b[height<={h}]"
+            )
+        } else {
+            format!(
+                "bv*[height<={h}][protocol=https][vcodec!^=av01]/bv*[height<={h}][protocol=https]/bv*[height<={h}][vcodec!^=av01]/bv*[height<={h}]/b[height<={h}]"
+            )
+        };
+    }
+    if is_live {
+        return if prefer_hls {
+            format!(
+                "b[height<={h}][protocol^=m3u8]/b[height<={h}]/bv*[height<={h}][protocol^=m3u8]+ba[protocol^=m3u8]/bv*[height<={h}]+ba/b"
+            )
+        } else {
+            format!("b[height<={h}]/bv*[height<={h}]+ba/b")
+        };
+    }
+    if prefer_hls {
+        format!(
+            "bv*[height<={h}][protocol^=m3u8][vcodec!^=av01]+ba[protocol^=m3u8]/bv*[height<={h}][protocol^=m3u8]+ba[protocol^=m3u8]/bv*[height<={h}][protocol^=m3u8]+ba/bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]"
+        )
+    } else {
+        format!(
+            "bv*[height<={h}][protocol=https][vcodec!^=av01]+ba[protocol=https]/bv*[height<={h}][protocol=https]+ba/bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]"
+        )
+    }
+}
+
+/// Builds the default HLS-first typed `yt-dlp -f` selector for direct streaming.
 #[must_use]
 pub fn youtube_stream_format_selector(
     quality: YouTubeQuality,
     include_audio: bool,
     is_live: bool,
 ) -> String {
-    let h = quality.max_height();
-    if !include_audio {
-        return format!(
-            "bv*[height<={h}][ext=mp4][vcodec^=avc1]/bv*[height<={h}][vcodec^=vp9]/bv*[height<={h}][ext=mp4]/bv*[height<={h}]/b[height<={h}]"
-        );
-    }
-    if is_live {
-        return format!("b[height<={h}]/bv*[height<={h}]+ba/b");
-    }
-    format!(
-        "b[height<={h}][ext=mp4]/bv*[height<={h}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]"
-    )
+    youtube_stream_format_selector_with_protocol(quality, include_audio, is_live, true)
 }
 
 fn sanitize_manifest_text(raw: &str, max_chars: usize) -> String {
@@ -281,13 +369,52 @@ mod tests {
     #[test]
     fn stream_selectors_match_mode() {
         let silent = youtube_stream_format_selector(YouTubeQuality::P1080, false, false);
-        assert!(silent.contains("bv*[height<=1080]"));
+        assert!(silent.starts_with("bv*[height<=1080][protocol^=m3u8]"));
+        assert!(!silent.contains("[vcodec^=avc1]"));
         assert!(!silent.contains("+ba"));
 
+        let silent_https =
+            youtube_stream_format_selector_with_protocol(YouTubeQuality::P2160, false, false, false);
+        assert!(silent_https.starts_with("bv*[height<=2160][protocol=https]"));
+
         let live = youtube_stream_format_selector(YouTubeQuality::P1080, true, true);
-        assert!(live.starts_with("b[height<=1080]"));
+        assert!(live.starts_with("b[height<=1080][protocol^=m3u8]"));
 
         let vod_audio = youtube_stream_format_selector(YouTubeQuality::P2160, true, false);
-        assert!(vod_audio.contains("+ba"));
+        assert!(vod_audio.starts_with("bv*[height<=2160][protocol^=m3u8]"));
+        assert!(!vod_audio.starts_with("b[height<=2160]"));
+        assert!(vod_audio.contains("+ba[protocol^=m3u8]"));
+    }
+
+    #[test]
+    fn round_trips_stream_telemetry_line() {
+        let sample = StreamTelemetry {
+            video_id: "GKPMwFfWhIU".to_string(),
+            protocol: "HLS".to_string(),
+            speed_bps: 1_500_000,
+            peak_speed_bps: 4_200_000,
+            session_bytes: 24_000_000,
+            buffer_secs: 14.5,
+            video_bitrate_bps: 10_600_000,
+            audio_bitrate_bps: 0,
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60.0),
+            codec: Some("VP9".to_string()),
+            hwdec: Some("d3d11va".to_string()),
+            dropped_frames: 0,
+            is_live: false,
+            paused: false,
+            elapsed_secs: 18,
+        };
+        let line = format!(
+            "{STREAM_TELEMETRY_PREFIX}{}",
+            serde_json::to_string(&sample).expect("serialize")
+        );
+        let parsed = StreamTelemetry::parse_line(&line).expect("parse");
+        assert_eq!(parsed.width, Some(3840));
+        assert_eq!(parsed.height, Some(2160));
+        assert_eq!(parsed.protocol, "HLS");
+        assert!(StreamTelemetry::parse_line("unrelated stdout line").is_none());
     }
 }

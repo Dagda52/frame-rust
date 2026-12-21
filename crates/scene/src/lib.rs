@@ -47,8 +47,9 @@ pub use steam::{
     parse_steam_library_paths, resolve_we_assets_dir,
 };
 pub use stream::{
-    STREAM_MANIFEST_FILE, STREAM_MANIFEST_SCHEMA_VERSION, StreamManifest, is_stream_wallpaper_dir,
-    validate_stream_media_url, youtube_stream_format_selector,
+    STREAM_MANIFEST_FILE, STREAM_MANIFEST_SCHEMA_VERSION, STREAM_TELEMETRY_PREFIX, StreamManifest,
+    StreamTelemetry, is_stream_wallpaper_dir, validate_stream_media_url,
+    youtube_stream_format_selector, youtube_stream_format_selector_with_protocol,
 };
 pub use youtube::{
     ValidatedYouTubeUrl, YouTubeQuality, build_youtube_folder_slug, find_external_ffmpeg,

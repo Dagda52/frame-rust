@@ -11,7 +11,7 @@
 //!   (proactive 5h refresh), livestream resume refresh, and bounded exponential backoff.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -26,8 +26,8 @@ use frame_desktop_host::{
     SurfaceCompositionHint, enable_per_monitor_dpi_awareness,
 };
 use frame_scene::{
-    AppSettings, STREAM_MANIFEST_FILE, StreamManifest, find_external_ytdlp,
-    validate_stream_media_url, youtube_stream_format_selector,
+    AppSettings, STREAM_MANIFEST_FILE, STREAM_TELEMETRY_PREFIX, StreamManifest, StreamTelemetry,
+    find_external_ytdlp, validate_stream_media_url, youtube_stream_format_selector_with_protocol,
 };
 use frame_video::{
     MPV_END_FILE_REASON_ERROR, MpvEventKind, MpvLibrary, MpvRenderBackend, StreamLoadOptions,
@@ -47,6 +47,7 @@ const PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60 * 60);
 const LIVE_UNPAUSE_REFRESH_AFTER: Duration = Duration::from_secs(60);
 /// Re-resolve VODs when resuming from an auto-pause longer than this window.
 const VOD_UNPAUSE_REFRESH_AFTER: Duration = Duration::from_secs(4 * 60 * 60);
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Backoff delays for transient network/expiry errors (caps retry loop cleanly).
 const RETRY_BACKOFF_SECS: &[u64] = &[2, 5, 15, 30, 60];
 const MAX_CONSECUTIVE_FAILURES: usize = 6;
@@ -57,6 +58,7 @@ pub(crate) struct ResolvedStream {
     pub video_url: String,
     pub audio_url: Option<String>,
     pub user_agent: Option<String>,
+    pub protocol: String,
     pub is_live: bool,
 }
 
@@ -165,8 +167,19 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let stop = install_ctrlc_flag()?;
 
     // Resolve stream URLs ONCE before starting overlap hotswap / creating windows so the
-    // previous wallpaper stays visible during yt-dlp resolution.
-    let mut resolved = resolve_stream_url(&ytdlp_path, &manifest, &stop).map_err(|e| e.message)?;
+    // previous wallpaper stays visible during yt-dlp resolution. Prefer HLS (`m3u8_native`)
+    // to avoid YouTube's TVHTML5 HTTP 403 failures, falling back to HTTPS if needed.
+    let mut prefer_hls = true;
+    let mut resolved = match resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls) {
+        Ok(s) => s,
+        Err(err) if err.kind == ResolveErrorKind::Transient && !stop.load(Ordering::Acquire) => {
+            eprintln!("HLS resolve failed ({}); retrying with HTTPS fallback.", err.message);
+            prefer_hls = false;
+            resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls)
+                .map_err(|e| e.message)?
+        }
+        Err(err) => return Err(err.message),
+    };
     let mut resolved_at = Instant::now();
 
     let saved_settings =
@@ -238,8 +251,9 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "frame-rust YouTube direct stream active (id=yt-{}, live={}, quality={}, audio={}, monitors={}).",
+        "frame-rust YouTube direct stream active (id=yt-{}, proto={}, live={}, quality={}, audio={}, monitors={}).",
         manifest.video_id,
+        resolved.protocol,
         resolved.is_live,
         manifest.quality,
         effective_include_audio,
@@ -251,11 +265,17 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
+    let mut last_telemetry_emit = Instant::now();
+    let mut last_bytes_sample = Instant::now();
+    let mut session_bytes_acc: f64 = 0.0;
+    let mut peak_speed_bps: u64 = 0;
     let mut paused_since: Option<Instant> = None;
     let mut needs_refresh = false;
     let mut next_retry_at: Option<Instant> = None;
     let mut consecutive_failures: usize = 0;
     let mut last_refresh_trigger: Option<Instant> = None;
+    let mut loaded_once_on_protocol = false;
+    let mut tried_alternate_protocol = false;
     let mut logged_hwdec = false;
 
     while !stop.load(Ordering::Acquire) {
@@ -340,10 +360,16 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     MpvEventKind::FileLoaded => {
                         consecutive_failures = 0;
                         next_retry_at = None;
+                        loaded_once_on_protocol = true;
+                        tried_alternate_protocol = false;
                         if pending_audio.remove(name).unwrap_or(false)
                             && let Some(ref audio_url) = resolved.audio_url
+                            && let Err(err) = player.add_audio_track(audio_url)
                         {
-                            let _ = player.add_audio_track(audio_url);
+                            eprintln!(
+                                "Failed to attach audio stream on {name} (yt-{}): {err}",
+                                manifest.video_id
+                            );
                         }
                         if !revealed {
                             revealed = true;
@@ -357,16 +383,29 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     MpvEventKind::EndFile { reason, error }
                         if reason == MPV_END_FILE_REASON_ERROR =>
                     {
-                        eprintln!(
-                            "Stream ended with error on {name} (yt-{}, code={error}); scheduling refresh.",
-                            manifest.video_id
-                        );
-                        // Debounce simultaneous errors across multiple monitors.
-                        if last_refresh_trigger
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-                        {
+                        if !loaded_once_on_protocol && !tried_alternate_protocol {
+                            prefer_hls = !prefer_hls;
+                            tried_alternate_protocol = true;
+                            let next_proto = if prefer_hls { "HLS" } else { "HTTPS" };
+                            eprintln!(
+                                "Stream failed on {name} (yt-{}, proto={}, code={error}); switching to {next_proto} fallback.",
+                                manifest.video_id, resolved.protocol
+                            );
                             last_refresh_trigger = Some(Instant::now());
+                            next_retry_at = None;
                             needs_refresh = true;
+                        } else {
+                            eprintln!(
+                                "Stream ended with error on {name} (yt-{}, proto={}, code={error}); scheduling refresh.",
+                                manifest.video_id, resolved.protocol
+                            );
+                            // Debounce simultaneous errors across multiple monitors.
+                            if last_refresh_trigger
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                            {
+                                last_refresh_trigger = Some(Instant::now());
+                                needs_refresh = true;
+                            }
                         }
                     }
                     _ => {}
@@ -394,14 +433,82 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         }
 
         if !logged_hwdec && revealed && start.elapsed() >= Duration::from_secs(3) {
-            logged_hwdec = true;
             for (name, player) in &players {
                 let st = player.query_stats();
-                if st.active_hwdec.as_deref() == Some("no") {
+                if st.video_width.is_some() || start.elapsed() >= Duration::from_secs(8) {
+                    logged_hwdec = true;
                     eprintln!(
-                        "Note [{name}]: software decode active for yt-{} (try 1080p or check GPU drivers).",
-                        manifest.video_id
+                        "Stream playing [{name}] yt-{}: {}x{} @ {:.0}fps codec={} proto={} hwdec={} vo={}",
+                        manifest.video_id,
+                        st.video_width.unwrap_or(0),
+                        st.video_height.unwrap_or(0),
+                        st.estimated_fps.unwrap_or(0.0),
+                        st.video_codec.as_deref().unwrap_or("unknown"),
+                        resolved.protocol,
+                        st.active_hwdec.as_deref().unwrap_or("none"),
+                        st.active_vo.as_deref().unwrap_or("unknown"),
                     );
+                    if st.active_hwdec.as_deref() == Some("no") {
+                        eprintln!(
+                            "Note [{name}]: software decode active for yt-{} (try 1080p or check GPU drivers).",
+                            manifest.video_id
+                        );
+                    }
+                }
+            }
+        }
+
+        // Emit structured network/playback telemetry on stdout for `frame-ui`.
+        if last_telemetry_emit.elapsed() >= TELEMETRY_INTERVAL {
+            let dt = last_bytes_sample.elapsed().as_secs_f64().clamp(0.0, 10.0);
+            last_bytes_sample = Instant::now();
+            last_telemetry_emit = Instant::now();
+
+            let mut total_speed_bps: u64 = 0;
+            let mut primary_stats = None;
+            let mut total_dropped: u64 = 0;
+            for (name, player) in &players {
+                let st = player.query_stats();
+                total_speed_bps =
+                    total_speed_bps.saturating_add(st.cache_speed_bps.unwrap_or(0).max(0) as u64);
+                total_dropped =
+                    total_dropped.saturating_add(st.dropped_frames.unwrap_or(0).max(0) as u64);
+                if primary_dev.as_deref() == Some(name.as_str()) || primary_stats.is_none() {
+                    primary_stats = Some(st);
+                }
+            }
+
+            if !all_paused {
+                session_bytes_acc += (total_speed_bps as f64) * dt;
+            }
+            if total_speed_bps > peak_speed_bps {
+                peak_speed_bps = total_speed_bps;
+            }
+
+            if let Some(st) = primary_stats {
+                let telemetry = StreamTelemetry {
+                    video_id: manifest.video_id.clone(),
+                    protocol: resolved.protocol.clone(),
+                    speed_bps: total_speed_bps,
+                    peak_speed_bps,
+                    session_bytes: session_bytes_acc.max(0.0) as u64,
+                    buffer_secs: st.cache_duration_secs.unwrap_or(0.0).max(0.0),
+                    video_bitrate_bps: st.video_bitrate_bps.unwrap_or(0.0).max(0.0) as u64,
+                    audio_bitrate_bps: st.audio_bitrate_bps.unwrap_or(0.0).max(0.0) as u64,
+                    width: st.video_width.and_then(|v| u32::try_from(v).ok()),
+                    height: st.video_height.and_then(|v| u32::try_from(v).ok()),
+                    fps: st.estimated_fps.filter(|f| f.is_finite() && *f > 0.0),
+                    codec: st.video_codec.as_deref().map(format_short_codec),
+                    hwdec: st.active_hwdec.filter(|s| !s.is_empty()),
+                    dropped_frames: total_dropped,
+                    is_live: resolved.is_live,
+                    paused: all_paused,
+                    elapsed_secs: start.elapsed().as_secs(),
+                };
+                if let Ok(json) = serde_json::to_string(&telemetry) {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{STREAM_TELEMETRY_PREFIX}{json}");
+                    let _ = out.flush();
                 }
             }
         }
@@ -415,12 +522,14 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         let retry_ready = next_retry_at.is_none_or(|at| Instant::now() >= at);
         if needs_refresh && !all_paused && retry_ready {
             needs_refresh = false;
-            match resolve_stream_url(&ytdlp_path, &manifest, &stop) {
+            match resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls) {
                 Ok(fresh) => {
                     resolved = fresh;
                     resolved_at = Instant::now();
                     consecutive_failures = 0;
                     next_retry_at = None;
+                    loaded_once_on_protocol = false;
+                    logged_hwdec = false;
                     let opts = StreamLoadOptions {
                         is_live: resolved.is_live,
                         include_audio: effective_include_audio,
@@ -489,12 +598,16 @@ fn resolve_stream_url(
     ytdlp_path: &Path,
     manifest: &StreamManifest,
     stop: &Arc<AtomicBool>,
+    prefer_hls: bool,
 ) -> Result<ResolvedStream, ResolveError> {
-    let selector = youtube_stream_format_selector(
-        manifest.parsed_quality(),
+    let quality = manifest.parsed_quality();
+    let selector = youtube_stream_format_selector_with_protocol(
+        quality,
         manifest.include_audio,
         manifest.is_live,
+        prefer_hls,
     );
+    let format_sort = format!("res:{},fps", quality.max_height());
 
     let mut cmd = Command::new(ytdlp_path);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -521,8 +634,10 @@ fn resolve_stream_url(
             "2",
             "--dump-single-json",
             "--skip-download",
-            "-f",
+            "-S",
         ])
+        .arg(&format_sort)
+        .arg("-f")
         .arg(&selector)
         .arg("--")
         .arg(&manifest.source_url);
@@ -655,12 +770,45 @@ fn parse_resolved_stream_json(
         })
         .filter(|s| !s.is_empty());
 
+    let raw_proto = root
+        .get("requested_formats")
+        .and_then(Value::as_array)
+        .and_then(|reqs| reqs.first())
+        .and_then(|f| f.get("protocol"))
+        .or_else(|| root.get("protocol"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let protocol = if raw_proto.to_ascii_lowercase().contains("m3u8")
+        || video_url.contains("hls_variant")
+        || video_url.contains(".m3u8")
+    {
+        "HLS".to_string()
+    } else {
+        "HTTPS".to_string()
+    };
+
     Ok(ResolvedStream {
         video_url,
         audio_url,
         user_agent,
+        protocol,
         is_live,
     })
+}
+
+fn format_short_codec(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("vp9") || low.contains("vp09") {
+        "VP9".to_string()
+    } else if low.contains("av1") || low.contains("av01") {
+        "AV1".to_string()
+    } else if low.contains("h264") || low.contains("avc") {
+        "H.264".to_string()
+    } else if low.contains("hevc") || low.contains("h265") {
+        "HEVC".to_string()
+    } else {
+        raw.trim().chars().take(16).collect()
+    }
 }
 
 fn classify_ytdlp_error(stderr: &str) -> ResolveError {

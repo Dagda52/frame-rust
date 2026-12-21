@@ -1197,8 +1197,88 @@
       <!-- Subtle Native Status Strip -->
       <footer class="statusbar">
         <span id="footer-summary" data-i18n="status.loadingLibrary">Loading library…</span>
-        <span class="toast" id="toast" hidden></span>
+        <div class="statusbar-right">
+          <span class="toast" id="toast" hidden></span>
+          <button type="button" class="net-pill" id="btn-net-monitor" aria-expanded="false" aria-controls="net-popover" title="Toggle Network Usage Monitor">
+            <span class="net-dot" id="net-dot"></span>
+            <span id="net-pill-text">Net: Idle</span>
+          </button>
+        </div>
       </footer>
+
+      <!-- Live Network Usage Monitor Popover -->
+      <section class="net-popover" id="net-popover" hidden aria-label="Network Usage Monitor">
+        <div class="net-pop-head">
+          <div class="net-pop-title-wrap">
+            <span class="net-dot" id="net-pop-dot"></span>
+            <span class="net-pop-title">Network Usage</span>
+          </div>
+          <div class="net-pop-actions">
+            <button type="button" class="net-pop-btn" id="btn-net-reset" title="Reset session counters">Reset</button>
+            <button type="button" class="net-pop-btn" id="btn-net-close" title="Close">&times;</button>
+          </div>
+        </div>
+
+        <div class="net-stats-grid">
+          <div class="net-stat">
+            <span class="net-stat-label">Download Rate</span>
+            <span class="net-stat-value" id="net-rate-val">0 KB/s</span>
+            <span class="net-stat-sub" id="net-rate-mbps">0.0 Mbps</span>
+          </div>
+          <div class="net-stat">
+            <span class="net-stat-label">Peak Rate</span>
+            <span class="net-stat-value" id="net-peak-val">0 KB/s</span>
+            <span class="net-stat-sub" id="net-peak-mbps">0.0 Mbps</span>
+          </div>
+          <div class="net-stat">
+            <span class="net-stat-label">Active Stream</span>
+            <span class="net-stat-value" id="net-stream-total">0 MB</span>
+            <span class="net-stat-sub" id="net-stream-time">Idle</span>
+          </div>
+          <div class="net-stat">
+            <span class="net-stat-label">Session Total</span>
+            <span class="net-stat-value" id="net-session-total">0 MB</span>
+            <span class="net-stat-sub" id="net-dl-sub">Stream + downloads</span>
+          </div>
+        </div>
+
+        <div class="net-chart-wrap">
+          <div class="net-chart-head">
+            <span>Throughput (60s)</span>
+            <span class="net-chart-max" id="net-chart-max">0 KB/s</span>
+          </div>
+          <svg class="net-sparkline" id="net-sparkline" viewBox="0 0 280 56" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="netSparkFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="currentColor" stop-opacity="0.35"/>
+                <stop offset="100%" stop-color="currentColor" stop-opacity="0.02"/>
+              </linearGradient>
+            </defs>
+            <path class="net-spark-area" id="net-spark-area" d="" fill="url(#netSparkFill)"></path>
+            <polyline class="net-spark-line" id="net-spark-line" points="" fill="none"></polyline>
+          </svg>
+        </div>
+
+        <div class="net-stream-details" id="net-stream-details" hidden>
+          <div class="net-badges" id="net-badges">
+            <span class="meta-chip" id="net-badge-res">—</span>
+            <span class="meta-chip" id="net-badge-fps" hidden>—</span>
+            <span class="meta-chip" id="net-badge-codec" hidden>—</span>
+            <span class="meta-chip" id="net-badge-proto" hidden>—</span>
+            <span class="meta-chip" id="net-badge-hwdec" hidden>—</span>
+          </div>
+          <div class="net-buf-row">
+            <span id="net-buf-label">Buffer: 0.0s</span>
+            <span id="net-bitrate-label"></span>
+          </div>
+          <div class="net-buf-track">
+            <div class="net-buf-fill" id="net-buf-fill"></div>
+          </div>
+          <div class="net-meta-foot" id="net-meta-foot"></div>
+        </div>
+
+        <div class="net-dl-note" id="net-dl-note" hidden></div>
+      </section>
     </div>
   </div>
 

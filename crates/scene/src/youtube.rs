@@ -75,8 +75,18 @@ impl YouTubeQuality {
     pub fn ytdlp_format_selector(self, include_audio: bool, has_ffmpeg: bool) -> (String, bool) {
         let h = self.max_height();
         if !include_audio {
-            // Silent video-only background: prefers H.264/MP4 for universal hardware decoding
-            // and requires zero ffmpeg merging at any resolution.
+            if h > 1080 {
+                // YouTube does not encode H.264 (`avc1`) above 1080p; do not put `avc1` ahead
+                // of VP9/AV1 or 1440p/4K silently downgrades to 1080p.
+                return (
+                    format!(
+                        "bv*[height<={h}][vcodec!^=av01]/bv*[height<={h}]/b[height<={h}]"
+                    ),
+                    false,
+                );
+            }
+            // Silent video-only background at <=1080p: prefers H.264/MP4 for universal hardware
+            // decoding and requires zero ffmpeg merging.
             return (
                 format!(
                     "bv*[height<={h}][ext=mp4][vcodec^=avc1]/bv*[height<={h}][ext=mp4]/bv*[height<={h}]/b[height<={h}]"
@@ -85,6 +95,14 @@ impl YouTubeQuality {
             );
         }
         if has_ffmpeg {
+            if h > 1080 {
+                return (
+                    format!(
+                        "bv*[height<={h}][vcodec!^=av01]+ba[ext=m4a]/bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]"
+                    ),
+                    false,
+                );
+            }
             return (
                 format!(
                     "bv*[height<={h}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/bv*[height<={h}]+ba/b[height<={h}]"
@@ -448,8 +466,18 @@ mod tests {
         assert!(!fb_s);
 
         let (muxed, fb_m) = YouTubeQuality::P2160.ytdlp_format_selector(true, true);
-        assert!(muxed.contains("[vcodec^=avc1]+ba[ext=m4a]"));
+        assert!(muxed.starts_with("bv*[height<=2160][vcodec!^=av01]+ba[ext=m4a]"));
+        assert!(!muxed.contains("[vcodec^=avc1]"));
         assert!(!fb_m);
+
+        let (muxed_1080, fb_m1080) = YouTubeQuality::P1080.ytdlp_format_selector(true, true);
+        assert!(muxed_1080.contains("[vcodec^=avc1]+ba[ext=m4a]"));
+        assert!(!fb_m1080);
+
+        let (silent_4k, fb_s4k) = YouTubeQuality::P2160.ytdlp_format_selector(false, false);
+        assert!(silent_4k.starts_with("bv*[height<=2160][vcodec!^=av01]"));
+        assert!(!silent_4k.contains("[vcodec^=avc1]"));
+        assert!(!fb_s4k);
 
         let (nof, fb_n) = YouTubeQuality::P1080.ytdlp_format_selector(true, false);
         assert!(nof.starts_with("b[height<=1080]"));
