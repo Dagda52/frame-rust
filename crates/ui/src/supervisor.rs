@@ -557,6 +557,12 @@ impl WallpaperSupervisor {
         }
     }
 
+    /// Drops the slots of workers that exited, so a reload does not start them again.
+    #[cfg(target_os = "linux")]
+    pub fn forget_exited(&mut self) {
+        self.workers.retain(|_, slot| slot.child.is_some());
+    }
+
     fn poll_retiring(&mut self) {
         if self.retiring.is_empty() {
             return;

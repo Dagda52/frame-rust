@@ -33,6 +33,9 @@ pub enum UiRequest {
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
     RefreshLibrary,
+    /// The setup notice's **Enable** button (GNOME Shell extension).
+    #[cfg(target_os = "linux")]
+    EnableGnomeExtension,
     /// Apply and optionally persist a wallpaper selection.
     ApplyWallpaper {
         /// Library path to launch.
