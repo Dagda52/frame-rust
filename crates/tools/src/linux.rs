@@ -256,11 +256,14 @@ fn log_writer() -> Box<dyn io::Write> {
 /// Parses a `tracing` filter such as `debug` or `frame_video=trace`. Targets the filter does not
 /// name stay at `warn` unless it sets a default level itself; an unusable filter means `warn`.
 fn log_filter(spec: Option<&str>) -> Targets {
-    let filter: Targets = spec.and_then(|s| s.parse().ok()).unwrap_or_default();
-    if filter.default_level().is_some() {
-        filter
-    } else {
-        filter.with_default(LevelFilter::WARN)
+    let filter: Option<Targets> = spec.and_then(|s| s.parse().ok());
+    match filter {
+        Some(filter) if filter.default_level().is_some() => filter,
+        Some(filter) if filter.iter().next().is_some() => filter.with_default(LevelFilter::WARN),
+        // `zbus` warns about its own match rules whenever a worker disconnects at exit.
+        _ => Targets::new()
+            .with_default(LevelFilter::WARN)
+            .with_target("zbus", LevelFilter::ERROR),
     }
 }
 
