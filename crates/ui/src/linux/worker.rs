@@ -2,9 +2,9 @@
 //! signal and gentle `SIGTERM` shutdown, the worker job guard and `/proc` memory accounting.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -175,26 +175,72 @@ pub(crate) fn tree_memory_mb(roots: &[u32]) -> Option<f32> {
     (total > 0).then(|| total as f32 / 1024.0)
 }
 
-/// Last-resort guard: kills any worker (and its descendants) still alive when dropped.
-pub(crate) struct OwnedJobObject(Mutex<Vec<(u32, u64)>>);
+/// Time the watchdog leaves workers to exit on their `SIGTERM` after the UI died.
+const ORPHAN_GRACE_SECS: u32 = 3;
+
+/// Reads `pid starttime` lines until the UI closes the pipe (it exits or is killed), then kills
+/// whichever of those processes, and their children, are still alive after the grace period.
+const WATCHDOG: &str = r#"
+list=
+while read -r pid start; do list="$list $pid:$start"; done
+sleep "$1"
+for entry in $list; do
+    pid=${entry%:*}
+    [ "$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)" = "${entry#*:}" ] || continue
+    pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null
+done
+"#;
+
+fn spawn_watchdog(grace_secs: u32) -> io::Result<Child> {
+    Command::new("/bin/sh")
+        .args(["-c", WATCHDOG, "frame-watchdog", &grace_secs.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Outlives a signal sent to the UI's process group.
+        .process_group(0)
+        .spawn()
+}
+
+/// Last-resort guard: kills any worker (and its descendants) still alive when dropped, and, through
+/// a small watchdog process, when the UI dies without running destructors.
+pub(crate) struct OwnedJobObject {
+    members: Mutex<Vec<(u32, u64)>>,
+    watchdog: Option<Child>,
+}
 
 impl OwnedJobObject {
     pub(crate) fn new_kill_on_close() -> Result<Self, String> {
-        Ok(Self(Mutex::new(Vec::new())))
+        let watchdog = spawn_watchdog(ORPHAN_GRACE_SECS)
+            .map_err(|err| tracing::warn!("no watchdog for hung workers: {err}"))
+            .ok();
+        Ok(Self {
+            members: Mutex::new(Vec::new()),
+            watchdog,
+        })
     }
 
     pub(crate) fn assign(&self, child: &Child) {
-        let mut members = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         members.retain(|&(pid, start)| stat_of(pid).is_some_and(|s| s.1 == start));
         if let Some((_, start)) = stat_of(child.id()) {
             members.push((child.id(), start));
+            if let Some(mut pipe) = self.watchdog.as_ref().and_then(|w| w.stdin.as_ref())
+                && let Err(err) = writeln!(pipe, "{} {start}", child.id())
+            {
+                tracing::warn!("the worker watchdog is gone: {err}");
+            }
         }
     }
 }
 
 impl Drop for OwnedJobObject {
     fn drop(&mut self) {
-        let members = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let members = self
+            .members
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
         let live: Vec<u32> = members
             .iter()
             .filter(|&&(pid, start)| stat_of(pid).is_some_and(|s| s.1 == start))
@@ -205,17 +251,39 @@ impl Drop for OwnedJobObject {
                 send(pid, Signal::KILL);
             }
         }
+        // Everything is dead, so the watchdog has nothing left to do.
+        if let Some(mut watchdog) = self.watchdog.take() {
+            let _ = watchdog.kill();
+            let _ = watchdog.wait();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
     use super::*;
 
     #[test]
     fn parses_stat_with_odd_command_names() {
         let text = "7 (a ) b) S 3 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0";
         assert_eq!(parse_stat(text), Some((3, 12345)));
+    }
+
+    #[test]
+    fn watchdog_kills_what_survives_the_closed_pipe() {
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .spawn()
+            .unwrap();
+        let start = stat_of(stubborn.id()).unwrap().1;
+        let mut watchdog = spawn_watchdog(0).unwrap();
+        let mut pipe = watchdog.stdin.take().unwrap();
+        writeln!(pipe, "{} {start}", stubborn.id()).unwrap();
+        drop(pipe);
+        assert!(watchdog.wait().unwrap().code().is_some());
+        assert_eq!(stubborn.wait().unwrap().signal(), Some(9));
     }
 
     #[test]
