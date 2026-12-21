@@ -148,13 +148,47 @@ const TONE: &str = "av://lavfi:sine=frequency=1000:sample_rate=48000";
 /// Band of 1 kHz in the 64 logarithmic bands from 25 Hz to 16 kHz.
 const TONE_BANDS: std::ops::RangeInclusive<usize> = 34..=39;
 
+/// The state PipeWire reports for a node, e.g. `"suspended"` or `"running"`.
+fn node_state(name: &str) -> String {
+    let out = Command::new("pw-cli")
+        .args(["info", name])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            line.split_once("state: ")
+                .map(|(_, state)| state.to_string())
+        })
+        .unwrap_or_default()
+}
+
 fn checks() {
+    // Pausing and stopping while the capture is still connecting.
+    let mut early = WasapiLoopbackCapture::start();
+    early.set_paused(true);
+    assert!(early.snapshot().is_silent());
+    early.set_paused(false);
+    let begin = Instant::now();
+    early.stop();
+    assert!(begin.elapsed() < Duration::from_secs(1));
+
     let mut capture = WasapiLoopbackCapture::start();
     let mut other = OtherAudioMonitor::start();
     sleep(Duration::from_millis(1500));
     describe("idle", &capture.snapshot(), other.is_other_app_playing());
     assert!(capture.snapshot().is_silent());
     assert!(!other.is_other_app_playing());
+    // Listening alone lets an idle output suspend; the tone below is still captured.
+    assert!(
+        wait_for(15, || node_state("frame_null").contains("suspended")),
+        "the idle output stays {}",
+        node_state("frame_null")
+    );
+    println!(
+        "idle output with capture open: {}",
+        node_state("frame_null")
+    );
 
     // Our own child process is heard by the capture but is not "another app".
     let mut own = Command::new("mpv").args(mpv_args(TONE, 4)).spawn().unwrap();
