@@ -309,29 +309,7 @@ impl VideoPlayer {
         }
 
         if config.stream_mode {
-            for (opt, val) in [
-                ("terminal", "no"),
-                ("msg-level", "all=no"),
-                ("cache", "yes"),
-                ("demuxer-max-bytes", "64MiB"),
-                ("demuxer-max-back-bytes", "16MiB"),
-                ("demuxer-readahead-secs", "25"),
-                (
-                    "demuxer-lavf-o",
-                    "protocol_whitelist=https,tls,tcp,hls,crypto",
-                ),
-                (
-                    "stream-lavf-o",
-                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-                ),
-            ] {
-                if let Err(err) = handle.set_option_string(opt, val) {
-                    tracing::debug!(option = opt, error = %err, "optional stream mpv option skipped");
-                }
-            }
-            if !config.stream_include_audio {
-                let _ = handle.set_option_string("aid", "no");
-            }
+            crate::stream_options::apply(&handle, config.stream_include_audio)?;
         }
 
         // Apply selected D3D11 / hardware decoding backend options.

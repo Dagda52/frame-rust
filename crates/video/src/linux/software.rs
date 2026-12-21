@@ -1,0 +1,341 @@
+//! Windowless video decoding through libmpv's software render API
+//! (`MPV_RENDER_API_TYPE_SW`), used for MP4 textures embedded in scene packages.
+//!
+//! The MP4 bytes are handed to mpv through an anonymous `memfd_create` file, so nothing is
+//! written to disk. Frames come out as `rgb0` rows, top to bottom; no audio is decoded.
+
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::error::{Result, VideoError};
+use crate::mpv_ffi::{
+    MPV_RENDER_UPDATE_FRAME, MpvEventKind, MpvHandle, MpvLibrary, MpvRenderParam,
+    RENDER_API_TYPE_SW, RawRenderContext, RenderApi, render_param,
+};
+
+/// How long loading the file may take.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest frame edge; larger videos are scaled down, as the Windows decoder clamps.
+const MAX_EDGE: u32 = 4096;
+/// Row and buffer alignment recommended by `render.h` for the software renderer.
+const ALIGN: usize = 64;
+
+/// `MFD_CLOEXEC`.
+const MFD_CLOEXEC: c_uint = 1;
+
+unsafe extern "C" {
+    fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+}
+
+/// Options every software video is created with.
+const OPTIONS: [(&str, &str); 22] = [
+    ("config", "no"),
+    ("load-scripts", "no"),
+    ("ytdl", "no"),
+    ("terminal", "no"),
+    ("vo", "libmpv"),
+    ("hwdec", "auto-copy-safe"),
+    ("ao", "null"),
+    ("aid", "no"),
+    ("sid", "no"),
+    ("audio-display", "no"),
+    // The payload is untrusted: only the MP4/MOV demuxer may read it, so it can never be taken
+    // for a playlist or reference other files.
+    ("demuxer", "lavf"),
+    ("demuxer-lavf-format", "mov"),
+    ("access-references", "no"),
+    ("loop-file", "inf"),
+    ("pause", "yes"),
+    ("idle", "yes"),
+    ("cache", "no"),
+    ("demuxer-max-bytes", "8MiB"),
+    ("demuxer-max-back-bytes", "2MiB"),
+    ("video-timing-offset", "0"),
+    ("video-rotate", "no"),
+    ("keepaspect", "no"),
+];
+
+/// The callback run by mpv when a new frame may be ready.
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+unsafe extern "C" fn on_update(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the boxed `Wake` owned by the `RenderContext`, which clears the callback
+    // before the box is dropped.
+    let wake = unsafe { &*ctx.cast::<Wake>() };
+    wake();
+}
+
+/// An `mpv_render_context` of the software API.
+struct RenderContext {
+    api: RenderApi,
+    raw: *mut RawRenderContext,
+    _wake: Box<Wake>,
+}
+
+impl Drop for RenderContext {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is live and owned here; clearing the callback first guarantees `_wake`
+        // is no longer used when it is dropped.
+        unsafe {
+            (self.api.set_update_callback)(self.raw, None, std::ptr::null_mut());
+            (self.api.free)(self.raw);
+        }
+    }
+}
+
+/// A looping, initially paused video decoded into CPU memory.
+///
+/// Not `Send`: create and use it on one thread. The frame size is fixed when it is opened.
+pub struct SoftwareVideo {
+    // Field order matters: the render context must be freed before the core, and the core
+    // closes before the file it reads.
+    context: RenderContext,
+    handle: MpvHandle,
+    _file: File,
+    width: u32,
+    height: u32,
+    stride: usize,
+    buffer: Vec<u8>,
+}
+
+impl SoftwareVideo {
+    /// Loads `mp4_bytes`, paused on the first frame. `wake` is called from mpv's threads when
+    /// [`Self::update`] should be checked; it must only signal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the render API is missing or the bytes are not a decodable MP4 video.
+    pub fn open(
+        lib: &Arc<MpvLibrary>,
+        mp4_bytes: &[u8],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let api = *lib
+            .render_api()
+            .ok_or(VideoError::Unsupported("libmpv render API"))?;
+        let file = memory_file(mp4_bytes)?;
+        let handle = lib.create_handle()?;
+        for (name, value) in OPTIONS {
+            if let Err(error) = handle.set_option_string(name, value) {
+                if matches!(name, "vo" | "demuxer" | "demuxer-lavf-format" | "pause") {
+                    return Err(error);
+                }
+                tracing::debug!(option = name, %error, "optional mpv option skipped");
+            }
+        }
+        handle.initialize()?;
+
+        let mut params = [
+            MpvRenderParam {
+                kind: render_param::API_TYPE,
+                data: RENDER_API_TYPE_SW.as_ptr().cast_mut().cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `handle` is initialized and `params` is INVALID-terminated.
+        let code = unsafe { (api.create)(&mut raw, handle.as_raw(), params.as_mut_ptr()) };
+        if code < 0 || raw.is_null() {
+            return Err(VideoError::Render(format!(
+                "mpv software render context failed: {}",
+                lib.error_string(code)
+            )));
+        }
+        let wake: Box<Wake> = Box::new(Box::new(wake));
+        // SAFETY: the callback argument is the heap allocation kept alive by `RenderContext`.
+        unsafe {
+            (api.set_update_callback)(
+                raw,
+                Some(on_update),
+                std::ptr::from_ref::<Wake>(&wake).cast_mut().cast(),
+            );
+        }
+        let context = RenderContext {
+            api,
+            raw,
+            _wake: wake,
+        };
+
+        let mut video = Self {
+            context,
+            handle,
+            _file: file,
+            width: 0,
+            height: 0,
+            stride: 0,
+            buffer: Vec::new(),
+        };
+        let path = format!("/proc/self/fd/{}", video._file.as_raw_fd());
+        video.handle.command(&["loadfile", &path])?;
+        video.wait_loaded()?;
+        Ok(video)
+    }
+
+    /// Waits for the first frame and sizes the target buffer from it.
+    fn wait_loaded(&mut self) -> Result<()> {
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        let failed = || VideoError::Render("the video could not be decoded".to_string());
+        loop {
+            for event in self.handle.drain_events_detailed() {
+                if matches!(event, MpvEventKind::EndFile { .. } | MpvEventKind::Shutdown) {
+                    return Err(failed());
+                }
+            }
+            let size = self
+                .handle
+                .get_property_i64("video-params/w")
+                .zip(self.handle.get_property_i64("video-params/h"));
+            if let Some((width, height)) = size
+                && self.update()
+            {
+                let clamp = |v: i64| v.clamp(2, i64::from(MAX_EDGE)) as u32;
+                self.width = clamp(width);
+                self.height = clamp(height);
+                self.stride = (self.width as usize * 4).next_multiple_of(ALIGN);
+                self.buffer = vec![0; self.stride * self.height as usize + ALIGN];
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(failed());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Bytes per row of the slice returned by [`Self::render`].
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Duration in seconds, `0.0` when unknown.
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        self.handle.get_property_f64("duration").unwrap_or(0.0)
+    }
+
+    /// Current playback position in seconds.
+    #[must_use]
+    pub fn position(&self) -> Option<f64> {
+        self.handle.get_property_f64("time-pos")
+    }
+
+    /// Returns `true` while a seek is in progress.
+    #[must_use]
+    pub fn is_seeking(&self) -> bool {
+        self.handle.get_property_flag("seeking").unwrap_or(false)
+    }
+
+    /// Pauses or resumes playback.
+    pub fn set_paused(&self, paused: bool) {
+        if let Err(error) = self.handle.set_property_flag("pause", paused) {
+            tracing::debug!(%error, "cannot pause the video texture");
+        }
+    }
+
+    /// Sets the playback speed.
+    pub fn set_speed(&self, speed: f64) {
+        let _ = self.handle.set_property_f64("speed", speed);
+    }
+
+    /// Seeks to the frame at `seconds`.
+    pub fn seek(&self, seconds: f64) {
+        if let Err(error) =
+            self.handle
+                .command(&["seek", &format!("{seconds:.4}"), "absolute+exact"])
+        {
+            tracing::debug!(%error, "cannot seek the video texture");
+        }
+    }
+
+    /// Returns `true` when a new frame should be rendered. Also drains mpv's event queue.
+    pub fn update(&self) -> bool {
+        let _ = self.handle.drain_events_detailed();
+        // SAFETY: `raw` is a live render context used from its owning thread.
+        unsafe { (self.context.api.update)(self.context.raw) & MPV_RENDER_UPDATE_FRAME != 0 }
+    }
+
+    /// Renders the current frame and returns it: `height` rows of [`Self::stride`] bytes, each
+    /// starting with `width` RGBA pixels with opaque alpha. `None` if mpv fails to render.
+    pub fn render(&mut self) -> Option<&[u8]> {
+        let len = self.stride * self.height as usize;
+        let offset = self.buffer.as_ptr().align_offset(ALIGN);
+        let target = self.buffer.get_mut(offset..offset + len)?;
+        let mut size: [c_int; 2] = [self.width as c_int, self.height as c_int];
+        let mut stride = self.stride;
+        let mut block: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                kind: render_param::SW_SIZE,
+                data: size.as_mut_ptr().cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::SW_FORMAT,
+                data: c"rgb0".as_ptr().cast_mut().cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::SW_STRIDE,
+                data: std::ptr::from_mut(&mut stride).cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::SW_POINTER,
+                data: target.as_mut_ptr().cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::BLOCK_FOR_TARGET_TIME,
+                data: std::ptr::from_mut(&mut block).cast(),
+            },
+            MpvRenderParam {
+                kind: render_param::INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        // SAFETY: `params` is INVALID-terminated, its payloads live across the call, and
+        // `target` holds `height * stride` writable bytes.
+        let code = unsafe { (self.context.api.render)(self.context.raw, params.as_mut_ptr()) };
+        if code < 0 {
+            tracing::debug!(code, "mpv software render failed");
+            return None;
+        }
+        // The fourth byte of `rgb0` is undefined; make it opaque.
+        for row in target.chunks_exact_mut(self.stride) {
+            for pixel in row.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
+        Some(target)
+    }
+}
+
+/// Copies `bytes` into an anonymous memory file.
+fn memory_file(bytes: &[u8]) -> Result<File> {
+    let error = |e: std::io::Error| VideoError::Render(format!("cannot buffer the video: {e}"));
+    // SAFETY: the name is a NUL-terminated string and the flag is valid.
+    let fd = unsafe { memfd_create(c"frame-video-texture".as_ptr(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is a new descriptor owned by nothing else.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes).map_err(error)?;
+    Ok(file)
+}
