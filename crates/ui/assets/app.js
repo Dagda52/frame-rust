@@ -117,6 +117,8 @@
       chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase();
     }
     for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
+    // Spanning one wallpaper across monitors is not supported on Linux yet.
+    for (const el of document.querySelectorAll('[data-display-mode="span"]')) el.hidden = true;
     const cmd = document.querySelector(".yt-cmd-chip");
     if (cmd) cmd.textContent = "pipx install yt-dlp";
     captureI18nDefaults();

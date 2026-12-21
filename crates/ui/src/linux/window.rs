@@ -420,8 +420,11 @@ fn portal_accent_color() -> Option<(f32, f32, f32)> {
 /// The portal uses values outside `0..=1` for "no accent colour".
 fn accent_from_unit_rgb(r: f64, g: f64, b: f64) -> Option<(f32, f32, f32)> {
     let unit = 0.0..=1.0;
-    (unit.contains(&r) && unit.contains(&g) && unit.contains(&b))
-        .then_some(((r * 255.0) as f32, (g * 255.0) as f32, (b * 255.0) as f32))
+    (unit.contains(&r) && unit.contains(&g) && unit.contains(&b)).then_some((
+        (r * 255.0) as f32,
+        (g * 255.0) as f32,
+        (b * 255.0) as f32,
+    ))
 }
 
 /// Derives the dark-mode palette from the desktop accent colour, falling back to `#60cdff`.
