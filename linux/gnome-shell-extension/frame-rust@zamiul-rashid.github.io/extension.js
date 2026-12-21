@@ -38,9 +38,13 @@ const PROTOCOL_VERSION = 1;
 const STATE_VERSION = 1;
 const STATE_DELAY_MS = 100;
 // (locked, [(connector, fullscreen, maximized)], focused window:
-// (connector, fullscreen, maximized, x, y, width, height, monitor width, monitor height, pid))
-const STATE_SIGNATURE = '(ba(sbb)(sbbiiiiiiu))';
-const NO_FOCUS = ['', false, false, 0, 0, 0, 0, 0, 0, 0];
+// (connector, fullscreen, maximized, covers the whole monitor, pid))
+// Deliberately no title, application name or geometry: see docs/linux/GNOME.md.
+const STATE_SIGNATURE = '(ba(sbb)(sbbbu))';
+const NO_FOCUS = ['', false, false, false, 0];
+const COVER_TOLERANCE_PX = 2;
+const CONNECTOR_RETRIES = 5;
+const CONNECTOR_RETRY_MS = 1000;
 // Desktop icon windows cover the whole desktop and take focus when it is clicked.
 const DESKTOP_ICON_APPS = ['com.rastersoft.ding', 'com.desktop.ding'];
 const STATE_WINDOW_SIGNALS = ['notify::minimized', 'notify::fullscreen',
@@ -66,12 +70,12 @@ const DBUS_XML = `<node>
     <method name="GetState">
       <arg type="b" direction="out" name="locked"/>
       <arg type="a(sbb)" direction="out" name="monitors"/>
-      <arg type="(sbbiiiiiiu)" direction="out" name="focus"/>
+      <arg type="(sbbbu)" direction="out" name="focus"/>
     </method>
     <signal name="StateChanged">
       <arg type="b" name="locked"/>
       <arg type="a(sbb)" name="monitors"/>
-      <arg type="(sbbiiiiiiu)" name="focus"/>
+      <arg type="(sbbbu)" name="focus"/>
     </signal>
   </interface>
 </node>`;
@@ -113,6 +117,7 @@ export default class FrameRustWallpaper extends Extension {
         this._stateSource = 0;
         this._lastState = null;      // printed form of the last state sent
         this._connectors = null;     // Map monitor index -> connector
+        this._connectorSource = 0;   // pending retry of a failed connector read
 
         if (!this._useDesktopType)
             this._installFallbackPatches();
@@ -349,6 +354,8 @@ export default class FrameRustWallpaper extends Extension {
         };
         listen(global.display, 'notify::focus-window');
         listen(global.workspace_manager, 'active-workspace-changed');
+        // "Show Desktop" hides windows without minimizing them.
+        listen(global.workspace_manager, 'showing-desktop-changed');
         // These two are plain JS signal emitters, without GObject signal lookup.
         for (const [obj, signal] of [[Main.sessionMode, 'updated'],
             [Main.screenShield, 'locked-changed']]) {
@@ -356,8 +363,24 @@ export default class FrameRustWallpaper extends Extension {
                 this._stateHandlers.push([obj, obj.connect(signal, () => this._scheduleState())]);
         }
         this._lastState = null;
-        this._refreshConnectors().then(() => this._scheduleState())
-            .catch(e => console.warn(`frame-rust: reading connectors failed: ${e.message}`));
+        this._loadConnectors(CONNECTOR_RETRIES);
+    }
+
+    // Without connectors no window can be attributed to a monitor, so a failed read is retried.
+    _loadConnectors(retries) {
+        if (this._connectorSource)
+            GLib.source_remove(this._connectorSource);
+        this._connectorSource = 0;
+        this._refreshConnectors().then(() => this._scheduleState()).catch(e => {
+            console.warn(`frame-rust: reading connectors failed: ${e.message}`);
+            if (retries <= 0 || this._connectorSource || this._stateHandlers.length === 0)
+                return;
+            this._connectorSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CONNECTOR_RETRY_MS, () => {
+                this._connectorSource = 0;
+                this._loadConnectors(retries - 1);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
     }
 
     _disconnectState() {
@@ -367,6 +390,9 @@ export default class FrameRustWallpaper extends Extension {
         if (this._stateSource)
             GLib.source_remove(this._stateSource);
         this._stateSource = 0;
+        if (this._connectorSource)
+            GLib.source_remove(this._connectorSource);
+        this._connectorSource = 0;
         this._lastState = null;
     }
 
@@ -402,6 +428,7 @@ export default class FrameRustWallpaper extends Extension {
             !w.skip_taskbar &&
             !this._isRegisteredPid(w.get_pid()) &&
             !w.minimized &&
+            w.showing_on_its_workspace() &&
             w.located_on_workspace(global.workspace_manager.get_active_workspace());
     }
 
@@ -430,10 +457,11 @@ export default class FrameRustWallpaper extends Extension {
             const m = Main.layoutManager.monitors[index];
             const connector = connectors.get(index);
             if (m && connector) {
-                const r = f.get_frame_rect();
-                focus = [connector, f.is_fullscreen(), isMaximized(f),
-                    r.x - m.x, r.y - m.y, r.width, r.height, m.width, m.height,
-                    Math.max(0, f.get_pid())];
+                const fullscreen = f.is_fullscreen();
+                const maximized = isMaximized(f);
+                // A maximized window on a panel-less monitor is not "borderless fullscreen".
+                const covers = fullscreen || (!maximized && coversMonitor(f.get_frame_rect(), m));
+                focus = [connector, fullscreen, maximized, covers, Math.max(0, f.get_pid())];
             }
         }
         return [false, [...monitors.values()], focus];
@@ -751,7 +779,7 @@ export default class FrameRustWallpaper extends Extension {
     }
 
     _canRestoreFocusTo(w) {
-        return !w.minimized &&
+        return !w.minimized && w.showing_on_its_workspace() &&
             w.located_on_workspace(global.workspace_manager.get_active_workspace());
     }
 
@@ -761,10 +789,8 @@ export default class FrameRustWallpaper extends Extension {
         for (const st of this._adoptedStates())
             this._place(st);
         this._emit('MonitorsChanged', null, null);
-        if (this._stateHandlers.length > 0) {
-            this._refreshConnectors().then(() => this._scheduleState())
-                .catch(e => console.warn(`frame-rust: reading connectors failed: ${e.message}`));
-        }
+        if (this._stateHandlers.length > 0)
+            this._loadConnectors(CONNECTOR_RETRIES);
     }
 
     // ---------------------------------------------------------------- GNOME 46 fallback patches
@@ -780,6 +806,12 @@ export default class FrameRustWallpaper extends Extension {
                 return original.apply(this, args).filter(app => !isWallpaperApp(app));
             });
     }
+}
+
+function coversMonitor(r, m) {
+    const t = COVER_TOLERANCE_PX;
+    return r.x <= m.x + t && r.y <= m.y + t &&
+        r.x + r.width >= m.x + m.width - t && r.y + r.height >= m.y + m.height - t;
 }
 
 function isMaximized(w) {

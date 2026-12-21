@@ -1,8 +1,12 @@
 //! HTTPS GET over `ureq` 3 + rustls, verified against the system certificate store
 //! (`rustls-platform-verifier`). Replaces the WinHTTP helpers on Linux: HTTPS only, every
 //! redirect hop is re-validated by the caller's host policy, bodies are size-capped and
-//! streamed. Proxies come from the standard `HTTPS_PROXY` / `NO_PROXY` variables.
+//! streamed. Proxies come from the `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`
+//! variables (HTTP CONNECT and SOCKS). `socks5h` and `socks4a` leave name resolution to the
+//! proxy; plain `socks5` and `socks4` resolve locally, so DNS queries bypass the proxy.
+//! A proxy value that cannot be used fails the request instead of connecting directly.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
 use std::time::Duration;
@@ -14,6 +18,47 @@ const MAX_REDIRECTS: usize = 5;
 /// Longest wait for a single read, like the WinHTTP receive timeout. A slow but moving
 /// download is never cut off.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The variables `ureq` reads a proxy from, in its order of precedence.
+const PROXY_VARIABLES: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// `ureq` silently skips a proxy value it cannot use and may then connect directly; refuse
+/// instead. The value is not echoed, as it may hold a password.
+fn check_proxy_env(var: impl Fn(&str) -> Option<OsString>) -> Result<(), String> {
+    for name in PROXY_VARIABLES {
+        let Some(value) = var(name).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        return match value.to_str() {
+            Some(url) if ureq::Proxy::new(url).is_ok() && port_is_valid(url) => Ok(()),
+            _ => Err(format!(
+                "`{name}` is not a usable proxy URL (http, https, socks4, socks4a, socks5 or \
+                 socks5h); refusing to connect without it"
+            )),
+        };
+    }
+    Ok(())
+}
+
+/// `ureq` replaces a port it cannot parse with the scheme's default one.
+fn port_is_valid(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let after_address = host_port
+        .rsplit_once(']')
+        .map_or(host_port, |(_, port)| port);
+    after_address
+        .split_once(':')
+        .is_none_or(|(_, port)| port.parse::<u16>().is_ok())
+}
 
 /// Validates an absolute redirect target and splits it into `(host, path)`.
 pub(crate) type RedirectCheck = fn(&str) -> Result<(String, String), String>;
@@ -140,6 +185,7 @@ pub(crate) fn get<F>(
 where
     F: FnMut(&[u8], u64) -> Result<(), String>,
 {
+    check_proxy_env(|name| std::env::var_os(name)).map_err(HttpError::Transport)?;
     get_with(
         &UreqTransport::new(true, STALL_TIMEOUT),
         host,
@@ -399,5 +445,146 @@ mod tests {
             run(&Fake::default(), &options(1, None)),
             Err(HttpError::Transport(_))
         ));
+    }
+
+    /// Runs one real [`get`] when [`probe`] re-runs this binary with proxy variables set.
+    #[test]
+    fn proxy_probe_child() {
+        let Ok(host) = std::env::var("FRAME_UI_PROXY_PROBE") else {
+            return;
+        };
+        let err = get(&host, "/", &options(16, None), |_, _| Ok(())).unwrap_err();
+        println!("probe error: {err}");
+    }
+
+    /// Requests `https://{host}/` in a child process whose only proxy setting is `proxy`.
+    fn probe(proxy: &str, host: &str) -> String {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "linux::http::tests::proxy_probe_child",
+            "--nocapture",
+        ]);
+        for name in PROXY_VARIABLES.iter().chain(&["NO_PROXY", "no_proxy"]) {
+            child.env_remove(name);
+        }
+        let out = child
+            .env("ALL_PROXY", proxy)
+            .env("FRAME_UI_PROXY_PROBE", host)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("probe error: "), "{text}");
+        text
+    }
+
+    /// Loopback SOCKS4/5 stub: reports the requested target and refuses the connection.
+    fn socks_stub() -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut read = |n: usize| {
+                let mut buf = vec![0u8; n];
+                (&s).read_exact(&mut buf).unwrap();
+                buf
+            };
+            let cstring = |read: &mut dyn FnMut(usize) -> Vec<u8>| {
+                let mut out = Vec::new();
+                loop {
+                    match read(1)[0] {
+                        0 => return String::from_utf8(out).unwrap(),
+                        b => out.push(b),
+                    }
+                }
+            };
+            let version = read(1)[0];
+            let (target, refusal): (String, &[u8]) = if version == 5 {
+                let methods = read(1)[0];
+                read(methods.into());
+                (&s).write_all(&[5, 0]).unwrap();
+                let atyp = read(4)[3];
+                let target = match atyp {
+                    3 => {
+                        let len = read(1)[0];
+                        format!("name {}", String::from_utf8(read(len.into())).unwrap())
+                    }
+                    1 => {
+                        read(4);
+                        "address".to_string()
+                    }
+                    _ => {
+                        read(16);
+                        "address".to_string()
+                    }
+                };
+                read(2);
+                (target, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+            } else {
+                let head = read(7);
+                cstring(&mut read);
+                let target = if head[3..6] == [0, 0, 0] {
+                    format!("name {}", cstring(&mut read))
+                } else {
+                    "address".to_string()
+                };
+                (target, &[0, 91, 0, 0, 0, 0, 0, 0])
+            };
+            let _ = s.write_all(refusal);
+            let _ = tx.send(format!("socks{version} {target}"));
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn socks_proxies_receive_the_request() {
+        let wait = Duration::from_secs(20);
+        // `.invalid` never resolves locally, so the name can only be resolved by the proxy.
+        for (scheme, host, expected) in [
+            (
+                "socks5h",
+                "frame-proxy-test.invalid",
+                "socks5 name frame-proxy-test.invalid",
+            ),
+            (
+                "socks4a",
+                "frame-proxy-test.invalid",
+                "socks4 name frame-proxy-test.invalid",
+            ),
+            ("socks5", "localhost", "socks5 address"),
+        ] {
+            let (port, seen) = socks_stub();
+            probe(&format!("{scheme}://127.0.0.1:{port}"), host);
+            assert_eq!(seen.recv_timeout(wait).unwrap(), expected, "{scheme}");
+        }
+    }
+
+    #[test]
+    fn unusable_proxy_values_never_fall_back_to_a_direct_connection() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let host = target.local_addr().unwrap().to_string();
+        for proxy in ["socks6://127.0.0.1:1", "http://", "socks5://127.0.0.1:x"] {
+            let out = probe(proxy, &host);
+            assert!(out.contains("not a usable proxy URL"), "{proxy}: {out}");
+            let err = target.accept().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{proxy}");
+        }
+        // The first non-empty variable decides; unset and empty ones are skipped.
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        assert!(check_proxy_env(env(&[])).is_ok());
+        assert!(check_proxy_env(env(&[("ALL_PROXY", ""), ("http_proxy", "h:1")])).is_ok());
+        assert!(check_proxy_env(env(&[("HTTPS_PROXY", "ftp://h")])).is_err());
+        assert!(check_proxy_env(env(&[("ALL_PROXY", "socks5://u:p@[::1]:1080/")])).is_ok());
+        assert!(check_proxy_env(env(&[("ALL_PROXY", "http://h:70000")])).is_err());
     }
 }

@@ -50,10 +50,8 @@ pub(crate) struct FocusedWindow {
     pub fullscreen: bool,
     /// The window is maximized.
     pub maximized: bool,
-    /// Logical `(x, y, width, height)` relative to the monitor origin; all zero when unknown.
-    pub rect: (i32, i32, i32, i32),
-    /// Logical monitor size; zero when unknown.
-    pub monitor_size: (i32, i32),
+    /// The window covers the whole monitor (fullscreen, or an unmaximized window of that size).
+    pub covers: bool,
     /// Owning application.
     pub app: AppIdentity,
 }
@@ -69,30 +67,15 @@ pub(crate) struct ShellState {
     pub focus: Option<FocusedWindow>,
 }
 
-/// Returns the focused window's rectangle in the physical pixel space of `monitor`.
-///
-/// Fullscreen windows cover the monitor exactly. Maximized windows yield an empty rectangle so
-/// that a monitor without a panel does not report them as borderless fullscreen.
+/// Returns the rectangle the shared evaluator tests for borderless fullscreen: the monitor's
+/// bounds when the focused window covers it, else an empty one.
 fn focus_rect(focus: &FocusedWindow, monitor: &MonitorInfo) -> PixelRect {
     let bounds = monitor.bounds;
-    if focus.fullscreen {
-        return bounds;
+    if focus.fullscreen || focus.covers {
+        bounds
+    } else {
+        PixelRect::new(bounds.left, bounds.top, bounds.left, bounds.top)
     }
-    let (width, height) = focus.monitor_size;
-    if focus.maximized || width <= 0 || height <= 0 {
-        return PixelRect::new(bounds.left, bounds.top, bounds.left, bounds.top);
-    }
-    let scale = |value: i32, physical: u32, logical: i32| {
-        let scaled = i64::from(value) * i64::from(physical) / i64::from(logical);
-        i32::try_from(scaled).unwrap_or(0)
-    };
-    let (x, y, w, h) = focus.rect;
-    PixelRect::new(
-        bounds.left + scale(x, bounds.width(), width),
-        bounds.top + scale(y, bounds.height(), height),
-        bounds.left + scale(x.saturating_add(w), bounds.width(), width),
-        bounds.top + scale(y.saturating_add(h), bounds.height(), height),
-    )
 }
 
 /// Lowercases `name` and drops a `.exe` suffix.
@@ -226,8 +209,7 @@ mod tests {
                 connector: connector.to_owned(),
                 fullscreen,
                 maximized,
-                rect: (0, 0, 960, 540),
-                monitor_size: (960, 540),
+                covers: fullscreen || !maximized,
                 app: AppIdentity::Pid(0),
             }),
         }
@@ -264,7 +246,7 @@ mod tests {
             reasons(&shell("Meta-0", false, true), none, &no_maximized),
             [Active, Active]
         );
-        // An ordinary window that covers the whole (scaled) monitor is.
+        // An ordinary window that covers the whole monitor is.
         assert_eq!(
             reasons(&shell("Meta-0", false, false), none, &no_maximized),
             [BorderlessFullscreen, Active]

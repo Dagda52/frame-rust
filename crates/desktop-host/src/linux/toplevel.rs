@@ -100,8 +100,7 @@ fn summarize<'a>(windows: impl Iterator<Item = (&'a str, Vec<String>, &'a [u32])
             connector,
             fullscreen,
             maximized: states.contains(&MAXIMIZED),
-            rect: (0, 0, 0, 0),
-            monitor_size: (0, 0),
+            covers: fullscreen,
             app: AppIdentity::AppId(app_id.to_owned()),
         });
     }
