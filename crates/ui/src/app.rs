@@ -492,6 +492,8 @@ pub struct UiApp {
     settings: AppSettings,
     /// A message for the window's first state: what had to be done during startup.
     startup_toast: Option<UiToast>,
+    /// Start of the running rotation interval: the last wallpaper choice or interval change.
+    rotation_since: Instant,
     language: Arc<RwLock<String>>,
     library: Vec<UiWallpaperItem>,
     scanned_roots: Vec<String>,
@@ -677,6 +679,7 @@ impl UiApp {
             config_path,
             settings,
             startup_toast: None,
+            rotation_since: Instant::now(),
             language,
             library: Vec::new(),
             scanned_roots: Vec::new(),
@@ -804,7 +807,6 @@ impl UiApp {
         let started = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_workshop_watch = Instant::now();
-        let mut last_playlist_cycle = Instant::now();
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -921,6 +923,7 @@ impl UiApp {
                     Ok(dir) => {
                         self.rescan_library();
                         let toast = if outcome.apply {
+                            self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             if target_mon == "default" {
                                 self.settings.monitors.clear();
@@ -1023,6 +1026,7 @@ impl UiApp {
                             String::new()
                         };
                         if outcome.apply {
+                            self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             if target_mon == "default" {
                                 self.settings.monitors.clear();
@@ -1215,12 +1219,13 @@ impl UiApp {
             }
 
             // 6. Automatic Playlist rotation when enabled in Settings.
-            let cycle_mins = self.settings.playlist_interval_minutes;
-            if cycle_mins > 0
-                && !self.supervisor.is_paused()
-                && last_playlist_cycle.elapsed() >= Duration::from_secs(u64::from(cycle_mins) * 60)
+            if !self.supervisor.is_paused()
+                && rotation_due(
+                    self.settings.playlist_interval_minutes,
+                    self.rotation_since.elapsed(),
+                )
             {
-                last_playlist_cycle = Instant::now();
+                self.rotation_since = Instant::now();
                 self.advance_playlist();
             }
 
@@ -1679,6 +1684,7 @@ impl UiApp {
                 monitor_key,
                 save_default,
             } => {
+                self.rotation_since = Instant::now();
                 let wp_path = PathBuf::from(&path);
                 let target_mon = monitor_key
                     .map(|s| s.trim().to_string())
@@ -2341,7 +2347,12 @@ impl UiApp {
                     self.settings.check_for_updates = upd_chk;
                 }
                 if let Some(mins) = playlist_interval_minutes {
-                    self.settings.playlist_interval_minutes = mins.min(1440);
+                    let mins = mins.min(1440);
+                    // Saving the form resends the interval; only a change restarts it.
+                    if mins != self.settings.playlist_interval_minutes {
+                        self.rotation_since = Instant::now();
+                    }
+                    self.settings.playlist_interval_minutes = mins;
                 }
                 if let Some(fav_only) = playlist_favorites_only {
                     self.settings.playlist_favorites_only = fav_only;
@@ -3128,6 +3139,7 @@ impl UiApp {
         if picks.is_empty() {
             return;
         }
+        self.rotation_since = Instant::now();
 
         for (target, idx) in &picks {
             if target == "default" {
@@ -3165,6 +3177,11 @@ impl UiApp {
             }));
         }
     }
+}
+
+/// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
+fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
+    interval_mins > 0 && since_choice >= Duration::from_secs(u64::from(interval_mins) * 60)
 }
 
 /// Monitor keys a playlist rotation advances, each with its own wallpaper.
@@ -3289,6 +3306,13 @@ mod tests {
             let s = settings(mode, default_monitor, &assigned);
             assert_eq!(rotation_targets(&s, None), [expected]);
         }
+    }
+
+    #[test]
+    fn rotation_is_due_only_after_a_full_interval() {
+        assert!(!rotation_due(0, Duration::from_secs(3600)));
+        assert!(!rotation_due(5, Duration::from_secs(299)));
+        assert!(rotation_due(5, Duration::from_secs(300)));
     }
 
     #[test]
