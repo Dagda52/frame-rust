@@ -2,7 +2,7 @@
 //!
 //! [`DesktopHost`], [`WallpaperWindow`], [`DesktopEmbedTarget`] and [`enumerate_monitors`] are
 //! real (see `host.rs`, `window.rs`, `monitor.rs`). Windows-only pieces that have no Linux
-//! meaning (the system tray, application wallpapers, the synthetic 24H2 host) remain
+//! meaning (application wallpapers, the synthetic 24H2 host) remain
 //! **uninhabited** placeholders in `unsupported.rs`: a private `std::convert::Infallible` field,
 //! a constructor returning [`DesktopHostError::Unsupported`], and `match self.never {}` bodies.
 //! Free functions return a neutral value or `Unsupported`.
@@ -13,6 +13,7 @@ mod gnome;
 mod host;
 mod layer_shell;
 mod monitor;
+mod tray;
 mod unsupported;
 mod wayland;
 mod window;
@@ -25,7 +26,8 @@ use crate::{DesktopHostError, Result};
 pub use event::{NamedEvent, signal_named_event};
 pub use host::DesktopHost;
 pub use monitor::enumerate_monitors;
-pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host, SystemTrayIcon};
+pub use tray::{SystemTrayIcon, set_tray_wake_handler, take_tray_activation_token};
+pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host};
 pub use window::WallpaperWindow;
 
 /// Embedding strategy a Linux desktop host can use to place wallpaper windows behind the shell.
@@ -119,6 +121,9 @@ pub fn trim_process_working_set() {}
 /// No-op: working-set trimming is a Windows memory-manager hint.
 pub fn trim_process_tree_working_sets() {}
 
+/// No-op: working-set trimming is a Windows memory-manager hint.
+pub fn trim_webview_children_working_sets() {}
+
 /// No-op: priority lowering is decided in a later slice.
 pub fn lower_process_priority_below_normal() {}
 
@@ -149,7 +154,6 @@ mod tests {
             Err(DesktopHostError::Unsupported(_))
         ));
         assert!(Synthetic24h2Host::create(PixelRect::new(0, 0, 0, 0)).is_err());
-        assert!(SystemTrayIcon::new("frame-rust").is_err());
         assert_eq!(list_top_level_shell_windows(), (0, Vec::new()));
         assert_eq!(poll_left_mouse_button(), (false, false));
     }
