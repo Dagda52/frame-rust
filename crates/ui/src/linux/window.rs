@@ -251,10 +251,10 @@ pub fn wait_for_ui_messages_or_event(timeout_ms: u32, wake_event: Option<Activat
     }
     let fired = Rc::new(Cell::new(false));
     let fired_in_timeout = Rc::clone(&fired);
-    let timeout = glib::timeout_add_local_once(
-        Duration::from_millis(u64::from(timeout_ms)),
-        move || fired_in_timeout.set(true),
-    );
+    let timeout =
+        glib::timeout_add_local_once(Duration::from_millis(u64::from(timeout_ms)), move || {
+            fired_in_timeout.set(true)
+        });
     // Returns after any event or an explicit `wakeup()` from another thread.
     glib::MainContext::default().iteration(true);
     if !fired.get() {
@@ -421,7 +421,7 @@ fn portal_accent_color() -> Option<(f32, f32, f32)> {
 fn accent_from_unit_rgb(r: f64, g: f64, b: f64) -> Option<(f32, f32, f32)> {
     let unit = 0.0..=1.0;
     (unit.contains(&r) && unit.contains(&g) && unit.contains(&b))
-        .then(|| ((r * 255.0) as f32, (g * 255.0) as f32, (b * 255.0) as f32))
+        .then_some(((r * 255.0) as f32, (g * 255.0) as f32, (b * 255.0) as f32))
 }
 
 /// Derives the dark-mode palette from the desktop accent colour, falling back to `#60cdff`.
