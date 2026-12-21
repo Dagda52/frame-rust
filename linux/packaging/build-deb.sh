@@ -58,9 +58,11 @@ if command -v dpkg-shlibdeps >/dev/null; then
 else
     echo "packaging: dpkg-shlibdeps not found; listing only the fixed dependencies" >&2
 fi
-# Libraries loaded at run time (dlopen), which dpkg-shlibdeps cannot see.
+# Libraries loaded at run time (dlopen) and helper programs, which dpkg-shlibdeps cannot see.
+# Web wallpapers refuse to run without the WebKit sandbox helpers (bubblewrap, xdg-dbus-proxy).
 for dep in libc6 libmpv2 libwebkit2gtk-4.1-0 libasound2t64 libvulkan1 \
-    "mesa-vulkan-drivers | vulkan-icd" libegl1 libwayland-client0 libwayland-egl1 ca-certificates; do
+    "mesa-vulkan-drivers | vulkan-icd" libegl1 libwayland-client0 libwayland-egl1 ca-certificates \
+    bubblewrap xdg-dbus-proxy xdg-utils; do
     [[ ", $depends" == *", ${dep} "* || ", $depends," == *", ${dep},"* ]] && continue
     depends="${depends:+$depends, }$dep"
 done
@@ -74,12 +76,12 @@ Architecture: amd64
 Maintainer: $MAINTAINER
 Installed-Size: $(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)
 Depends: $depends
-Recommends: yt-dlp, gnome-shell-extension-appindicator, libgtk-layer-shell0, libpulse0
+Recommends: yt-dlp, ffmpeg, gnome-shell-extension-appindicator, libgtk-layer-shell0, libpulse0, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav
 Section: utils
 Priority: optional
 Homepage: https://github.com/aliumutidiz/frame-rust
 Description: animated desktop wallpapers for Wayland (experimental)
- Plays scene, video, GIF, image and Live2D wallpapers behind the desktop icons.
+ Plays scene, video, GIF, image, Live2D, stream and web wallpapers behind the desktop icons.
  Includes the GNOME Shell extension that GNOME sessions need. Enable it with
  "gnome-extensions enable $EXT_UUID" after logging in again.
 CONTROL
