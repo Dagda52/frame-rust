@@ -153,7 +153,8 @@ Known limits of stream wallpapers on Linux:
 
 - Stream playlists and their segments may only be named with HTTPS, but an HTTPS
   server that redirects to plain HTTP is followed.
-- TLS certificates are not verified.
+- TLS certificates are verified against the system CA bundle
+  (`ca-certificates`); without a bundle a stream does not start.
 - HLS streams do not play when `http_proxy` is set.
 - `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
   that moves itself to another process group or session is not covered.
