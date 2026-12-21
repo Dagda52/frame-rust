@@ -3,10 +3,16 @@
 
 use std::borrow::Cow;
 #[cfg(target_os = "linux")]
+use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 #[cfg(windows)]
 use std::mem::size_of;
 #[cfg(windows)]
@@ -15,6 +21,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -180,6 +188,10 @@ fn thumbnail_cache_dir() -> PathBuf {
 /// Linux sibling: the XDG base directory.
 #[cfg(target_os = "linux")]
 fn thumbnail_cache_dir() -> PathBuf {
+    // Tests must never touch the user's cache: they inject a private folder.
+    #[cfg(test)]
+    return test_env::cache_dir();
+    #[cfg_attr(test, allow(unreachable_code))]
     let base = frame_scene::linux_paths::cache_home().unwrap_or_else(std::env::temp_dir);
     base.join("frame-rust").join("thumbs")
 }
@@ -590,7 +602,10 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
     #[cfg(windows)]
     let worker = crate::supervisor::resolve_worker_executable();
     #[cfg(target_os = "linux")]
-    let worker = crate::linux::process::resolve_worker_executable();
+    let worker = {
+        WORKER_REJECTED_FILE.set(false);
+        thumbnail_worker()
+    };
     if !worker.is_file() {
         return None;
     }
@@ -619,15 +634,27 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
     let mut command = Command::new(&worker);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
-    let mut child = command
+    command
         .arg("video-thumb")
         .arg(path)
         .arg(&tmp.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    // Linux reads the worker's error to tell a bad file from a broken setup.
+    #[cfg(target_os = "linux")]
+    command.stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    let started = Instant::now();
+    let mut child = command.spawn().ok()?;
+    #[cfg(target_os = "linux")]
+    let report = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
 
     let deadline = Instant::now() + Duration::from_secs(6);
     let succeeded = loop {
@@ -648,6 +675,15 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    {
+        let report = report.and_then(|r| r.join().ok()).unwrap_or_default();
+        WORKER_REJECTED_FILE.set(
+            !succeeded
+                && started.elapsed() < WORKER_DECODE_DEADLINE
+                && DECODE_FAILURES.iter().any(|m| report.contains(m)),
+        );
+    }
     if !succeeded {
         return None;
     }
@@ -738,25 +774,80 @@ fn unique_tmp_path(cache_file: &Path) -> PathBuf {
     cache_file.with_extension(format!("{}.{seq}.tmp", std::process::id()))
 }
 
-/// [`build_static_thumbnail_jpeg`] that remembers failures (until the file changes and so
-/// gets a new `cache_file` name, or the UI restarts): a broken video costs the worker
-/// timeout only once.
+/// Errors of `frame-tools video-thumb` that mean the video itself could not be decoded.
+#[cfg(target_os = "linux")]
+const DECODE_FAILURES: [&str; 2] = [
+    "libmpv produced no cover image frame",
+    "generated cover frame is not a valid JPEG",
+];
+
+/// The worker gives up decoding after this long and then reports the same errors, so a
+/// later failure says nothing about the file.
+#[cfg(target_os = "linux")]
+const WORKER_DECODE_DEADLINE: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Whether this thread's last worker run rejected the video itself.
+    static WORKER_REJECTED_FILE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+fn thumbnail_worker() -> PathBuf {
+    #[cfg(test)]
+    if let Some(fake) = test_env::worker() {
+        return fake;
+    }
+    crate::linux::process::resolve_worker_executable()
+}
+
+/// Builds and caches the thumbnail `cache_file`. Videos are built one at a time, and whoever
+/// waited for a build takes over its result, success or failure, instead of repeating it.
+///
+/// A file that cannot be decoded is remembered until it changes (and so gets a new
+/// `cache_file` name) or the UI restarts. Other failures (no worker, no libmpv, timeout)
+/// are retried by the next request.
 #[cfg(target_os = "linux")]
 fn build_unless_known_broken(cache_file: &Path, path: &Path) -> Option<Vec<u8>> {
     static BROKEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    if BROKEN.lock().is_ok_and(|set| set.contains(cache_file)) {
+    static FAILED_AT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+    static VIDEO_TURN: Mutex<()> = Mutex::new(());
+
+    let is_video = is_video_preview_path(path);
+    let asked = Instant::now();
+    let _turn = is_video.then(|| VIDEO_TURN.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Ok(cached) = fs::read(cache_file)
+        && !cached.is_empty()
+    {
+        return Some(cached);
+    }
+    if BROKEN.lock().is_ok_and(|set| set.contains(cache_file))
+        || FAILED_AT
+            .lock()
+            .is_ok_and(|map| map.get(cache_file).is_some_and(|at| *at >= asked))
+    {
         return None;
     }
-    let jpeg = build_static_thumbnail_jpeg(path);
-    // A missing worker is not the file's fault; try again once it is installed.
-    if jpeg.is_none()
-        && (!is_video_preview_path(path)
-            || crate::linux::process::resolve_worker_executable().is_file())
-        && let Ok(mut set) = BROKEN.lock()
+    let Some(jpeg) = build_static_thumbnail_jpeg(path) else {
+        if !is_video || WORKER_REJECTED_FILE.get() {
+            if let Ok(mut set) = BROKEN.lock() {
+                set.insert(cache_file.to_path_buf());
+            }
+        } else if let Ok(mut map) = FAILED_AT.lock() {
+            map.insert(cache_file.to_path_buf(), Instant::now());
+        }
+        return None;
+    };
+    if cache_file
+        .parent()
+        .is_some_and(|dir| fs::create_dir_all(dir).is_ok())
     {
-        set.insert(cache_file.to_path_buf());
+        let tmp = unique_tmp_path(cache_file);
+        if fs::write(&tmp, &jpeg).is_ok() {
+            let _ = fs::rename(&tmp, cache_file);
+        }
     }
-    jpeg
+    Some(jpeg)
 }
 
 fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
@@ -768,20 +859,19 @@ fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
     {
         return Some(cached);
     }
-    #[cfg(windows)]
-    let jpeg = build_static_thumbnail_jpeg(path)?;
     #[cfg(target_os = "linux")]
-    let jpeg = build_unless_known_broken(&cache_file, path)?;
-    if fs::create_dir_all(&cache_dir).is_ok() {
-        #[cfg(windows)]
-        let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
-        #[cfg(target_os = "linux")]
-        let tmp = unique_tmp_path(&cache_file);
-        if fs::write(&tmp, &jpeg).is_ok() {
-            let _ = fs::rename(&tmp, &cache_file);
+    return build_unless_known_broken(&cache_file, path);
+    #[cfg(windows)]
+    {
+        let jpeg = build_static_thumbnail_jpeg(path)?;
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
+            if fs::write(&tmp, &jpeg).is_ok() {
+                let _ = fs::rename(&tmp, &cache_file);
+            }
         }
+        Some(jpeg)
     }
-    Some(jpeg)
 }
 
 fn serve_preview(
@@ -908,9 +998,180 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Per-thread test stand-ins for the user's thumbnail cache and the installed worker.
+#[cfg(all(test, target_os = "linux"))]
+mod test_env {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static CACHE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static WORKER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn cache_dir() -> PathBuf {
+        CACHE
+            .with_borrow(Clone::clone)
+            .expect("tests that build thumbnails must hold a `TempCache`")
+    }
+
+    pub(super) fn worker() -> Option<PathBuf> {
+        WORKER.with_borrow(Clone::clone)
+    }
+
+    /// Points the current thread at `cache` and `worker`.
+    pub(super) fn inject(cache: &Path, worker: Option<&Path>) {
+        CACHE.set(Some(cache.to_path_buf()));
+        WORKER.set(worker.map(Path::to_path_buf));
+    }
+
+    /// A private cache folder for the current thread, removed on drop.
+    pub(super) struct TempCache(pub PathBuf);
+
+    impl TempCache {
+        pub(super) fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("frame-ui-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            inject(&dir, None);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempCache {
+        fn drop(&mut self) {
+            CACHE.set(None);
+            WORKER.set(None);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes an executable `/bin/sh` script standing in for `frame-tools`; `$3` is the
+    /// output path and every run is counted in `runs`.
+    #[cfg(target_os = "linux")]
+    fn fake_worker(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        // Written by a child, so no thread of this process ever holds it open for writing
+        // (which would make `exec` fail with `ETXTBSY`).
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\necho >> "$0.runs"\n%s\n' "$2" > "$1" && chmod +x "$1""#,
+                "-",
+            ])
+            .arg(&script)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        script
+    }
+
+    #[cfg(target_os = "linux")]
+    fn runs(worker: &Path) -> usize {
+        let mut log = worker.as_os_str().to_os_string();
+        log.push(".runs");
+        fs::read_to_string(log).map_or(0, |s| s.lines().count())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_files_that_fail_to_decode_are_remembered_as_broken() {
+        let cache = test_env::TempCache::new("broken");
+        let dir = cache.0.clone();
+        let video = dir.join("clip.mp4");
+        fs::write(&video, b"x").unwrap();
+        let cache_file = dir.join("clip.jpg");
+        let attempt = |worker: &Path| {
+            test_env::inject(&dir, Some(worker));
+            assert!(build_unless_known_broken(&cache_file, &video).is_none());
+        };
+
+        // Retried: no worker, a worker that cannot start, no libmpv, a crash.
+        attempt(&dir.join("absent"));
+        let no_start = dir.join("no-start");
+        fs::write(&no_start, b"not executable").unwrap();
+        attempt(&no_start);
+        let no_mpv = fake_worker(
+            &dir,
+            "no-mpv",
+            "echo 'Error: failed to load libmpv: missing' >&2; exit 1",
+        );
+        attempt(&no_mpv);
+        attempt(&no_mpv);
+        assert_eq!(runs(&no_mpv), 2);
+        let crash = fake_worker(&dir, "crash", "kill -SEGV $$");
+        attempt(&crash);
+        attempt(&crash);
+        assert_eq!(runs(&crash), 2);
+
+        // Remembered: the decoder rejected the file.
+        let bad_file = fake_worker(
+            &dir,
+            "bad-file",
+            "echo 'Error: libmpv produced no cover image frame' >&2; exit 1",
+        );
+        attempt(&bad_file);
+        attempt(&bad_file);
+        attempt(&no_mpv);
+        assert_eq!((runs(&bad_file), runs(&no_mpv)), (1, 2));
+
+        // The markers must stay in step with the worker's messages.
+        let tools = include_str!("../../tools/src/main.rs");
+        assert!(DECODE_FAILURES.iter().all(|m| tools.contains(m)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simultaneous_requests_share_one_build_even_when_it_hangs() {
+        let cache = test_env::TempCache::new("turns");
+        let dir = cache.0.clone();
+        let video = dir.join("clip.mp4");
+        fs::write(&video, b"x").unwrap();
+        let jpeg = dir.join("frame.src");
+        RgbImage::new(8, 8)
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        // Hangs the first time, delivers a frame afterwards.
+        let worker = fake_worker(
+            &dir,
+            "hang-once",
+            &format!(
+                r#"if [ -e "$0.hung" ]; then sleep 0.3; cp '{}' "$3"; else : > "$0.hung"; exec sleep 30; fi"#,
+                jpeg.display()
+            ),
+        );
+        let request = |cache_file: &Path| {
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..3)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            test_env::inject(&dir, Some(&worker));
+                            build_unless_known_broken(cache_file, &video).is_some()
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let cache_file = dir.join("clip.jpg");
+        let started = Instant::now();
+        assert_eq!(request(&cache_file), [false; 3]);
+        assert!(started.elapsed() < Duration::from_secs(11));
+        assert_eq!(runs(&worker), 1);
+        // A timeout is not remembered, and a success is shared through the cache.
+        assert_eq!(request(&cache_file), [true; 3]);
+        assert_eq!(runs(&worker), 2);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1007,6 +1268,8 @@ mod tests {
 
     #[test]
     fn serves_embedded_ui_assets_and_registered_preview() {
+        #[cfg(target_os = "linux")]
+        let _cache = test_env::TempCache::new("assets");
         let dir = std::env::temp_dir().join("frame_ui_proto_test");
         let _ = fs::create_dir_all(&dir);
         let gif = dir.join("preview.gif");
@@ -1143,6 +1406,8 @@ mod tests {
         if !sample.is_file() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        let _cache = test_env::TempCache::new("sample");
         let jpeg = build_static_thumbnail_jpeg(&sample)
             .unwrap_or_else(|| panic!("video cover extraction failed for {}", sample.display()));
         assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));

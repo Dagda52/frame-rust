@@ -383,6 +383,10 @@ where
         }
         title_out = preview.title.clone();
 
+        // Staging folders left by a quit or killed UI can hold hundreds of megabytes.
+        #[cfg(target_os = "linux")]
+        crate::linux::process::remove_stale_download_folders(&external_downloads_dir());
+
         let target_dir = external_downloads_dir().join(&parsed.folder_slug);
         let stage_dir = target_dir.join(format!("tmp-{}", std::process::id()));
         if stage_dir.exists() {

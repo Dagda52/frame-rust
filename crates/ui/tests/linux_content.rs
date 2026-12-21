@@ -50,6 +50,44 @@ fn run_isolated(name: &str) {
 }
 
 #[test]
+fn archives_differing_only_in_invalid_utf8_get_their_own_folders() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = scratch("non-utf8");
+    let downloads = root.join("downloads");
+    let mut folders = Vec::new();
+    for name in [&b"caf\xe9.zip"[..], b"caf\xe8.zip", "café.zip".as_bytes()] {
+        let path = root.join(std::ffi::OsStr::from_bytes(name));
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file("clip.gif", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"GIF89a").unwrap();
+        zip.finish().unwrap();
+        let done = extract_wallpaper_archive_into(&path, &downloads).unwrap();
+        folders.push(done.wallpaper_dir);
+    }
+    assert!(folders.iter().all(|dir| dir.join("clip.gif").is_file()));
+    folders.sort();
+    folders.dedup();
+    assert_eq!(folders.len(), 3, "{folders:?}");
+    // Valid UTF-8 names keep the folder they had: a hash of the path's bytes.
+    let utf8 = root.join("café.zip");
+    let hash = utf8
+        .to_str()
+        .unwrap()
+        .bytes()
+        .fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+    assert!(folders.iter().any(|d| {
+        d.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(&format!("-{hash:08x}"))
+    }));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn installs_and_imports_are_found_by_the_library_scanner() {
     run_isolated("isolated_install_and_scan");
 }

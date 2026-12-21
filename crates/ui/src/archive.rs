@@ -62,9 +62,10 @@ pub fn extract_wallpaper_archive_into(
     let slug = sanitize_slug(stem);
     #[cfg(windows)]
     let hash = fnv1a_hash_str(&archive_path.to_string_lossy().to_ascii_lowercase());
-    // Linux paths are case-sensitive: `A.zip` and `a.zip` are different imports.
+    // Linux paths are case-sensitive bytes: `A.zip` and `a.zip`, or two names that differ
+    // only in invalid UTF-8, are different imports.
     #[cfg(target_os = "linux")]
-    let hash = fnv1a_hash_str(&archive_path.to_string_lossy());
+    let hash = fnv1a_hash(archive_path.as_os_str().as_encoded_bytes());
     let dest_dir = downloads_root.join(format!("import-{slug}-{hash:08x}"));
 
     if dest_dir.exists() {
@@ -473,9 +474,14 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn fnv1a_hash_str(s: &str) -> u32 {
+    fnv1a_hash(s.as_bytes())
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for b in s.as_bytes() {
+    for b in bytes {
         h ^= u32::from(*b);
         h = h.wrapping_mul(0x0100_0193);
     }
