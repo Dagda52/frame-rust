@@ -426,6 +426,7 @@
   "toast.appliedWallpaper": "Duvar kağıdı uygulandı",
   "toast.audioMuted": "Ses kapatıldı",
   "toast.audioUnmuted": "Ses açıldı",
+  "toast.autostartBlockedByTaskManager": "frame-rust, Windows Görev Yöneticisi → Başlangıç uygulamaları içinde devre dışı bırakılmış; Windows ile başlatmak için oradan etkinleştirin",
   "toast.autostartDisabled": "Windows ile başlatma devre dışı bırakıldı",
   "toast.autostartEnabled": "Windows ile başlatma etkinleştirildi",
   "toast.checkingUpdates": "GitHub Releases güncellemeleri kontrol ediliyor…",
