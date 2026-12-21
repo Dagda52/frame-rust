@@ -771,11 +771,19 @@ pub fn resolve_worker_executable() -> PathBuf {
         if sibling.is_file() {
             return sibling;
         }
-        if let Some(parent) = dir.parent() {
-            let up = parent.join("frame-tools.exe");
-            if up.is_file() {
-                return up;
+        // Handle `target/<profile>/deps/` and `target/<profile>/build/<crate>/<hash>/out/` test binaries.
+        for ancestor in dir.ancestors().skip(1).take(5) {
+            let candidate = ancestor.join("frame-tools.exe");
+            if candidate.is_file() {
+                return candidate;
             }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let debug = PathBuf::from("target/debug/frame-tools.exe");
+        if debug.is_file() {
+            return debug;
         }
     }
     let release = PathBuf::from("target/release/frame-tools.exe");

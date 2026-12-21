@@ -297,6 +297,12 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
         paths.push(dir.join("mpv-2.dll"));
         paths.push(dir.join("bin").join("libmpv-2.dll"));
         paths.push(dir.join("bin").join("mpv-2.dll"));
+        // Also find `third_party/mpv/` when running dev/test binaries from any working directory.
+        #[cfg(windows)]
+        if let Some(workspace_root) = dir.parent().and_then(Path::parent) {
+            paths.push(workspace_root.join("third_party/mpv/libmpv-2.dll"));
+            paths.push(workspace_root.join("third_party/mpv/mpv-2.dll"));
+        }
     }
     // CWD-relative candidates stay Windows-only: on Linux `dlopen` resolves a path with a `/`
     // against the working directory, which would let a planted file be loaded.

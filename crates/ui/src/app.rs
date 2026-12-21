@@ -541,10 +541,9 @@ impl UiApp {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
         }
-        // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state,
-        // self-healing stale `.exe` paths if the user moved or upgraded frame-rust.
-        settings.start_with_windows =
-            crate::autostart::reconcile_autostart_on_launch(settings.start_with_windows);
+        // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state
+        // (read-only unless an existing Run entry points to a deleted moved/old `.exe`).
+        settings.start_with_windows = crate::autostart::reconcile_autostart_on_launch();
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
         let supervisor = WallpaperSupervisor::new();
@@ -2256,15 +2255,33 @@ impl UiApp {
             UiRequest::SetAutostart { enabled } => {
                 let toast = match crate::autostart::set_autostart_enabled(enabled) {
                     Ok(()) => {
-                        self.settings.start_with_windows = enabled;
+                        let tm_disabled =
+                            enabled && crate::autostart::is_task_manager_startup_disabled();
+                        self.settings.start_with_windows = enabled && !tm_disabled;
                         let _ = self.settings.save(&self.config_path);
-                        UiToast {
-                            kind: "ok".into(),
-                            message: if enabled {
-                                self.tr_ui("toast.autostartEnabled", "Start with Windows enabled")
-                            } else {
-                                self.tr_ui("toast.autostartDisabled", "Start with Windows disabled")
-                            },
+                        if tm_disabled {
+                            UiToast {
+                                kind: "info".into(),
+                                message: self.tr_ui(
+                                    "toast.autostartBlockedByTaskManager",
+                                    "frame-rust is disabled in Windows Task Manager → Startup apps — enable it there to start with Windows",
+                                ),
+                            }
+                        } else {
+                            UiToast {
+                                kind: "ok".into(),
+                                message: if enabled {
+                                    self.tr_ui(
+                                        "toast.autostartEnabled",
+                                        "Start with Windows enabled",
+                                    )
+                                } else {
+                                    self.tr_ui(
+                                        "toast.autostartDisabled",
+                                        "Start with Windows disabled",
+                                    )
+                                },
+                            }
                         }
                     }
                     Err(err) => UiToast {

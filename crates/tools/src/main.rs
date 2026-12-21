@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::thread;
 #[cfg(any(windows, target_os = "linux"))]
 use std::time::{Duration, Instant};
@@ -80,6 +80,8 @@ fn main() -> ExitCode {
         "run-color" => cmd_run_color(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-video" => cmd_run_video(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
+        "video-thumb" => cmd_video_thumb(&args[1..]),
         #[cfg(windows)]
         "run-stream" => stream::cmd_run_stream(&args[1..]),
         #[cfg(windows)]
@@ -111,8 +113,8 @@ fn main() -> ExitCode {
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
-        | "bench-video" | "run-scene" | "run-live2d" | "run-web" | "test-web-shim"
-        | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
+        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-web"
+        | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         #[cfg(target_os = "linux")]
@@ -1467,6 +1469,122 @@ fn print_help() {
           bench-video, run-scene, run-live2d, run-web, test-web-shim, probe-audio,
           run-app, run-wallpaper"
     );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
+    let output = args
+        .get(1)
+        .map(PathBuf::from)
+        .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
+    if !input.is_file() {
+        return Err(format!("video input not found: {}", input.display()));
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = TempDirGuard(
+        std::env::temp_dir().join(format!("frame_vthumb_{}_{nanos}", std::process::id())),
+    );
+    std::fs::create_dir_all(&tmp_dir.0).map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    let lib = MpvLibrary::load(None).map_err(|e| format!("failed to load libmpv: {e}"))?;
+    let handle = lib
+        .create_handle()
+        .map_err(|e| format!("failed to create mpv handle: {e}"))?;
+
+    for (opt, val) in [
+        ("config", "no"),
+        ("terminal", "no"),
+        ("msg-level", "all=no"),
+        ("audio", "no"),
+        ("sub", "no"),
+        ("ytdl", "no"),
+        ("osc", "no"),
+        ("osd-level", "0"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("hwdec", "no"),
+        ("vo", "image"),
+        ("vo-image-format", "jpg"),
+        ("vo-image-jpeg-quality", "84"),
+        ("frames", "1"),
+        ("start", "0"),
+    ] {
+        handle
+            .set_option_string(opt, val)
+            .map_err(|e| format!("mpv option {opt}={val} failed: {e}"))?;
+    }
+    let outdir_str = tmp_dir.0.to_string_lossy().into_owned();
+    handle
+        .set_option_string("vo-image-outdir", &outdir_str)
+        .map_err(|e| format!("mpv option vo-image-outdir failed: {e}"))?;
+    // Best-effort downscale inside FFmpeg swscale so 4K/1080p covers write a compact JPEG.
+    let _ = handle.set_option_string("vf", "scale=480:-2");
+
+    handle
+        .initialize()
+        .map_err(|e| format!("mpv_initialize failed: {e}"))?;
+    let input_str = input.to_string_lossy().into_owned();
+    handle
+        .command(&["loadfile", &input_str, "replace"])
+        .map_err(|e| format!("mpv loadfile failed: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut finished = false;
+    while Instant::now() < deadline {
+        for ev in handle.drain_events_detailed() {
+            match ev {
+                frame_video::MpvEventKind::EndFile { .. } | frame_video::MpvEventKind::Shutdown => {
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        if finished {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(handle);
+
+    let generated = std::fs::read_dir(&tmp_dir.0)
+        .map_err(|e| format!("failed to read temp dir: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        })
+        .ok_or_else(|| "libmpv produced no cover image frame".to_string())?;
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = std::fs::read(&generated)
+        .map_err(|e| format!("failed to read generated cover frame: {e}"))?;
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("generated cover frame is not a valid JPEG".to_string());
+    }
+    std::fs::write(&output, &bytes)
+        .map_err(|e| format!("failed to write output thumbnail {}: {e}", output.display()))?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
