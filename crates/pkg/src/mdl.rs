@@ -12,6 +12,7 @@ const MAX_PATH_LEN: usize = 4096;
 const MAX_JSON_LEN: usize = 64 * 1024;
 const MAX_SUBMESHES: u32 = 256;
 const MAX_BONES: u32 = 1024;
+const MAX_ATTACHMENTS: u16 = 512;
 const MAX_ANIMATIONS: u32 = 1024;
 const MAX_VERTEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
@@ -173,7 +174,21 @@ pub struct MdlAnimation {
     pub bone_alpha_tracks: Vec<Vec<f32>>,
 }
 
-/// Parsed Wallpaper Engine `.mdl` file (`MDLV` + optional `MDLS` + optional `MDLA`).
+/// Named bone attachment point from an `MDAT####` section.
+///
+/// Child objects in `scene.json` with `"parent": <id>` and `"attachment": "<name>"`
+/// inherit `W_pose[bone_index](t) * local_matrix` on top of the parent object's world transform.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlAttachment {
+    /// Index into `MdlSkeleton::bones` driving this attachment.
+    pub bone_index: u16,
+    /// Attachment point name matched against `scene.json` `objects[].attachment`.
+    pub name: String,
+    /// Column-major `4×4` transform in bone-local space.
+    pub local_matrix: [f32; 16],
+}
+
+/// Parsed Wallpaper Engine `.mdl` file (`MDLV` + optional `MDLS` + optional `MDAT` + optional `MDLA`).
 #[derive(Debug, Clone)]
 pub struct MdlFile {
     /// Numeric `MDLV` section version (e.g. `17`, `19`, `23`).
@@ -184,6 +199,8 @@ pub struct MdlFile {
     pub submeshes: Vec<MdlSubmesh>,
     /// Optional skeleton (`MDLS`).
     pub skeleton: Option<MdlSkeleton>,
+    /// Optional named bone attachment points (`MDAT`).
+    pub attachments: Vec<MdlAttachment>,
     /// Optional animation clips (`MDLA`).
     pub animations: Vec<MdlAnimation>,
 }
@@ -314,9 +331,10 @@ impl MdlFile {
         }
 
         let mut skeleton = None;
+        let mut attachments = Vec::new();
         let mut animations = Vec::new();
 
-        // Parse optional trailing tagged sections (`MDLS####`, `MDLA####`).
+        // Parse optional trailing tagged sections (`MDLS####`, `MDAT####`, `MDLA####`).
         // `MDLV0023` puppets with blend-shape / morph targets store a variable-length morph table
         // between the submesh index buffer and `MDLS####`; advance cleanly to the next section tag.
         while r.remaining() >= 9 {
@@ -325,6 +343,8 @@ impl MdlFile {
             };
             if peek == b"MDLS" {
                 skeleton = Some(parse_mdls_section(&mut r)?);
+            } else if peek == b"MDAT" {
+                attachments = parse_mdat_section(&mut r)?;
             } else if peek == b"MDLA" {
                 animations = parse_mdla_section(&mut r).unwrap_or_default();
             } else if let Some(rel) = find_next_mdl_section(&bytes[r.position()..]) {
@@ -340,6 +360,7 @@ impl MdlFile {
             model_flags,
             submeshes,
             skeleton,
+            attachments,
             animations,
         })
     }
@@ -374,14 +395,14 @@ fn parse_mdl_magic_version(magic: &str, expected: &'static str) -> Result<u32> {
         })
 }
 
-/// Scans `tail` for the next NUL-terminated `MDLS####\0` or `MDLA####\0` section header.
+/// Scans `tail` for the next NUL-terminated `MDLS####\0`, `MDAT####\0`, or `MDLA####\0` section header.
 fn find_next_mdl_section(tail: &[u8]) -> Option<usize> {
     if tail.len() < 9 {
         return None;
     }
     for i in 0..=(tail.len() - 9) {
         let s = &tail[i..i + 9];
-        if (s.starts_with(b"MDLS") || s.starts_with(b"MDLA"))
+        if (s.starts_with(b"MDLS") || s.starts_with(b"MDAT") || s.starts_with(b"MDLA"))
             && s[4..8].iter().all(u8::is_ascii_digit)
             && s[8] == 0
         {
@@ -569,6 +590,41 @@ fn parse_mdls_section(r: &mut BinReader<'_>) -> Result<MdlSkeleton> {
         bones,
         default_local_poses,
     })
+}
+
+fn parse_mdat_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAttachment>> {
+    let magic = r.read_nul_string(MAX_MAGIC_LEN, "MDAT magic")?;
+    let _mdat_version = parse_mdl_magic_version(&magic, "MDAT")?;
+    let section_end = r.read_u32("MDAT section_end_offset")? as usize;
+    let attachment_count = r.read_u16("MDAT attachment_count")?;
+    if attachment_count > MAX_ATTACHMENTS {
+        return Err(PkgError::OutOfBounds {
+            context: format!(
+                "MDAT attachment_count {attachment_count} exceeds cap {MAX_ATTACHMENTS}"
+            ),
+        });
+    }
+
+    let mut attachments = Vec::with_capacity(attachment_count as usize);
+    for _ in 0..attachment_count {
+        let bone_index = r.read_u16("MDAT attachment bone_index")?;
+        let name = r.read_nul_string(MAX_PATH_LEN, "MDAT attachment name")?;
+        let mut local_matrix = [0.0f32; 16];
+        for slot in &mut local_matrix {
+            *slot = r.read_f32("MDAT attachment local_matrix")?;
+        }
+        attachments.push(MdlAttachment {
+            bone_index,
+            name,
+            local_matrix,
+        });
+    }
+
+    if section_end >= r.position() {
+        r.seek(section_end, "MDAT section_end_offset")?;
+    }
+
+    Ok(attachments)
 }
 
 fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
@@ -1296,5 +1352,66 @@ mod tests {
         assert!((parsed.animations[0].bone_alpha_tracks[0][1] - 0.7).abs() < 1e-6);
         assert_eq!(parsed.animations[1].id, 2078);
         assert!((parsed.animations[1].bone_alpha_tracks[0][1] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_mdat0001_attachments_before_mdla() {
+        let mut out = build_synthetic_puppet_mdl(
+            "materials/test.json",
+            &[MdlVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                tex_coord: [0.0, 0.0],
+                tex_coord_extra: [0.0, 0.0],
+                blend_indices: [0; 4],
+                blend_weights: [1.0, 0.0, 0.0, 0.0],
+            }],
+            &[0, 0, 0],
+            &[
+                (
+                    -1,
+                    translation_mat4(0.0, 0.0, 0.0),
+                    translation_mat4(0.0, 0.0, 0.0),
+                ),
+                (
+                    0,
+                    translation_mat4(10.0, 200.0, 0.0),
+                    translation_mat4(10.0, 200.0, 0.0),
+                ),
+            ],
+            &[],
+        );
+        // Strip trailing NUL and append MDAT0001 with 2 attachments.
+        out.pop();
+        out.extend_from_slice(b"MDAT0001\0");
+        let end_patch = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+
+        for (bone_idx, name, tx, ty) in [
+            (0u16, "Attachment", -0.15f32, -0.10f32),
+            (1, "head", -32.5, 116.4),
+        ] {
+            out.extend_from_slice(&bone_idx.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            for f in translation_mat4(tx, ty, 0.0) {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let sec_end = out.len() as u32;
+        out[end_patch..end_patch + 4].copy_from_slice(&sec_end.to_le_bytes());
+        out.push(0);
+
+        let parsed = MdlFile::from_bytes(&out).expect("parse MDAT0001");
+        assert_eq!(parsed.attachments.len(), 2);
+        assert_eq!(parsed.attachments[0].bone_index, 0);
+        assert_eq!(parsed.attachments[0].name, "Attachment");
+        assert!((parsed.attachments[0].local_matrix[12] - (-0.15)).abs() < 1e-5);
+        assert_eq!(parsed.attachments[1].bone_index, 1);
+        assert_eq!(parsed.attachments[1].name, "head");
+        assert!((parsed.attachments[1].local_matrix[12] - (-32.5)).abs() < 1e-5);
+        assert!((parsed.attachments[1].local_matrix[13] - 116.4).abs() < 1e-5);
     }
 }

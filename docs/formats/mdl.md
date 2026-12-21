@@ -12,6 +12,7 @@ A `.mdl` file is a sequence of tagged sections, each starting with a 9-byte null
 |---|---|---|
 | `MDLV####` | Mesh header, submeshes, vertex buffers, index buffers | Required (always at byte offset 0) |
 | `MDLS####` | Skeleton hierarchy, bind-pose matrices, default assembled pose, bone metadata | Optional (present on rigged puppets) |
+| `MDAT####` | Named bone attachment points (bone index + local `4×4` transform) | Optional (present on puppets with child attachments) |
 | `MDLA####` | Skeletal animation clips (per-bone TRS keyframe tracks + extra float tracks) | Optional (present on animated puppets) |
 
 Files terminate with a trailing `0x00` byte after the final section's end offset.
@@ -106,6 +107,26 @@ Immediately following `bones`:
 - When `has_default_pose != 0`, `bone_count` column-major `4×4` `f32` matrices follow (`64 * bone_count` bytes).
 - **Critical Puppet Atlas Semantics**: On multi-part sprite-atlas puppets (where ears, eyes, eyelids, and whiskers are packed in separate regions of the texture), `bind_local_matrix` describes each bone's **atlas bind position** (matching the unskinned vertex coordinates), whereas `default_local_pose` describes the **assembled character pose** that moves detached parts onto the character's body!
 - Any trailing bytes up to `section_end_offset` (bone simulation/IK/attachment metadata) are skipped safely via `section_end_offset`.
+
+---
+
+## 3.5 `MDAT####` — Named Puppet Attachment Section
+
+Observed version: `MDAT0001`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `magic` | `[u8; 9]` | `"MDAT0001\0"` |
+| `section_end_offset` | `u32` | Absolute byte offset in the file where the next section (e.g. `MDLE####`, `MDLA####`, or trailing `0x00`) begins |
+| `attachment_count` | `u16` | Number of named attachment points |
+| `attachments` | `[AttachmentRecord; attachment_count]` | Named attachment definitions |
+
+### `AttachmentRecord`
+1. `bone_index: u16`: Index into `MDLS` `bones[]` that drives this attachment.
+2. `name`: Null-terminated UTF-8 attachment name (referenced by child objects' `scene.json` `"attachment"` field).
+3. `local_matrix: [f32; 16]`: Column-major `4×4` transform in bone-local space (translation in pixels at indices `12, 13, 14`).
+
+At animation time `t`, an attached child layer receives the attachment transform `M_att(t) = W_pose[bone_index](t) * local_matrix` concatenated onto the parent object's world transform before the child's own local transform (`T(origin) * R(angles) * S(scale)`).
 
 ---
 

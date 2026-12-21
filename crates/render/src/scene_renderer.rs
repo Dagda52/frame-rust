@@ -1309,6 +1309,7 @@ struct PreparedParticleNode {
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
     angles: Cell<[f32; 3]>,
+    parent_transform: Cell<Mat4>,
     color: Cell<[f32; 3]>,
     alpha: Cell<f32>,
     timelines: LayerTimelines,
@@ -1336,7 +1337,7 @@ struct PreparedTextLayer {
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
     angles: Cell<[f32; 3]>,
-    parent_transform: Mat4,
+    parent_transform: Cell<Mat4>,
     parallax_depth: [f32; 2],
     color: Cell<[f32; 3]>,
     brightness: f32,
@@ -1359,7 +1360,7 @@ struct PreparedLayer {
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
     angles: Cell<[f32; 3]>,
-    parent_transform: Mat4,
+    parent_transform: Cell<Mat4>,
     local_ortho: Mat4,
     parallax_depth: [f32; 2],
     color: Cell<[f32; 3]>,
@@ -1426,7 +1427,7 @@ struct PreparedModel3D {
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
     angles: Cell<[f32; 3]>,
-    parent_transform: Mat4,
+    parent_transform: Cell<Mat4>,
     parallax_depth: [f32; 2],
     color: Cell<[f32; 3]>,
     brightness: f32,
@@ -1536,6 +1537,21 @@ enum SceneNode {
     ScriptController(Box<PreparedScriptController>),
 }
 
+/// Transform hierarchy entry for a scene object with an `id`, enabling live per-frame
+/// parent-child and `.mdl` `MDAT` puppet-attachment transform resolution.
+struct SceneTransformEntry {
+    parent_id: Option<u64>,
+    attachment: Option<String>,
+    node_index: Option<usize>,
+    static_local: Mat4,
+}
+
+struct TransformEvalScratch {
+    world_mats: Vec<Mat4>,
+    visit_state: Vec<u8>,
+    blend_overrides: Vec<Option<f32>>,
+}
+
 /// Multi-layer, multi-pass, 3D mesh, particle, puppet, text, light, sound, and SceneScript Wallpaper Engine scene renderer.
 pub struct SceneRenderer {
     ortho_width: f32,
@@ -1568,6 +1584,11 @@ pub struct SceneRenderer {
     scene_bloom: Option<SceneBloomPass>,
     nodes: Vec<SceneNode>,
     node_doc_indices: Vec<usize>,
+    transform_entries: Vec<SceneTransformEntry>,
+    transform_by_id: HashMap<u64, usize>,
+    node_parents: Vec<Option<(u64, Option<String>)>>,
+    has_parented_nodes: bool,
+    transform_scratch: RefCell<TransformEvalScratch>,
     dynamic_templates: HashMap<String, DynamicAssetTemplate>,
     dynamic_nodes: RefCell<Vec<DynamicSceneNode>>,
     pending_layer_ops: RefCell<Vec<ScriptLayerOp>>,
@@ -2293,7 +2314,7 @@ impl SceneRenderer {
                     .submeshes
                     .iter()
                     .any(|s| s.submesh_kind == 0 && s.is_skinned());
-                let rig = if any_skinned {
+                let rig = if any_skinned || !mdl.attachments.is_empty() {
                     PuppetRig::from_mdl(&mdl, &obj.animationlayers, &user_props)
                 } else {
                     None
@@ -2487,7 +2508,7 @@ impl SceneRenderer {
                     origin: Cell::new(origin),
                     scale: Cell::new(scale),
                     angles: Cell::new(angles),
-                    parent_transform,
+                    parent_transform: Cell::new(parent_transform),
                     parallax_depth,
                     color: Cell::new(color),
                     brightness,
@@ -2510,7 +2531,7 @@ impl SceneRenderer {
                     .origin
                     .as_ref()
                     .and_then(|d| dynamic_to_vec3(d, &user_props))
-                    .unwrap_or([ortho_w as f32 * 0.5, ortho_h as f32 * 0.5, 0.0]);
+                    .unwrap_or_else(|| default_object_origin(obj, ortho_w as f32, ortho_h as f32));
                 let scale = obj
                     .scale
                     .as_ref()
@@ -2614,6 +2635,7 @@ impl SceneRenderer {
                         origin: Cell::new(origin),
                         scale: Cell::new(scale),
                         angles: Cell::new(angles),
+                        parent_transform: Cell::new(parent_transform),
                         color: Cell::new(color),
                         alpha: Cell::new(alpha),
                         timelines,
@@ -2633,7 +2655,7 @@ impl SceneRenderer {
                     .origin
                     .as_ref()
                     .and_then(|d| dynamic_to_vec3(d, &user_props))
-                    .unwrap_or([ortho_w as f32 * 0.5, ortho_h as f32 * 0.5, 0.0]);
+                    .unwrap_or_else(|| default_object_origin(obj, ortho_w as f32, ortho_h as f32));
                 let scale = obj
                     .scale
                     .as_ref()
@@ -2807,7 +2829,7 @@ impl SceneRenderer {
                                     origin: Cell::new(origin),
                                     scale: Cell::new(scale),
                                     angles: Cell::new(angles),
-                                    parent_transform,
+                                    parent_transform: Cell::new(parent_transform),
                                     local_ortho,
                                     parallax_depth,
                                     color: Cell::new(color),
@@ -2847,7 +2869,7 @@ impl SceneRenderer {
                                 origin: Cell::new(origin),
                                 scale: Cell::new(scale),
                                 angles: Cell::new(angles),
-                                parent_transform,
+                                parent_transform: Cell::new(parent_transform),
                                 parallax_depth,
                                 color: Cell::new(color),
                                 brightness,
@@ -2887,7 +2909,7 @@ impl SceneRenderer {
                             origin: Cell::new(origin),
                             scale: Cell::new(scale),
                             angles: Cell::new(angles),
-                            parent_transform,
+                            parent_transform: Cell::new(parent_transform),
                             parallax_depth,
                             color: Cell::new(color),
                             brightness,
@@ -3254,7 +3276,7 @@ impl SceneRenderer {
                             if sub.vertices.is_empty() || sub.indices.is_empty() {
                                 None
                             } else {
-                                let rig = if sub.is_skinned() {
+                                let rig = if sub.is_skinned() || !mdl.attachments.is_empty() {
                                     PuppetRig::from_mdl(&mdl, &obj.animationlayers, &user_props)
                                 } else {
                                     None
@@ -3309,7 +3331,7 @@ impl SceneRenderer {
                 .origin
                 .as_ref()
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
-                .unwrap_or([ortho_w as f32 * 0.5, ortho_h as f32 * 0.5, 0.0]);
+                .unwrap_or_else(|| default_object_origin(obj, ortho_w as f32, ortho_h as f32));
             let scale = obj
                 .scale
                 .as_ref()
@@ -3958,7 +3980,7 @@ impl SceneRenderer {
                 origin: Cell::new(origin),
                 scale: Cell::new(scale),
                 angles: Cell::new(angles),
-                parent_transform,
+                parent_transform: Cell::new(parent_transform),
                 local_ortho,
                 parallax_depth,
                 color: Cell::new(color),
@@ -3985,6 +4007,65 @@ impl SceneRenderer {
                 passes: prepared_passes,
             })));
         }
+
+        // Build live parent-child & `.mdl` `MDAT` puppet-attachment transform graph across all
+        // `scene.json` objects with an `id`, linking each entry to its prepared `SceneNode` when present.
+        let mut node_index_by_doc_idx: HashMap<usize, usize> =
+            HashMap::with_capacity(node_doc_indices.len());
+        for (ni, &doc_idx) in node_doc_indices.iter().enumerate() {
+            node_index_by_doc_idx.insert(doc_idx, ni);
+        }
+        let mut transform_entries: Vec<SceneTransformEntry> = Vec::new();
+        let mut transform_by_id: HashMap<u64, usize> = HashMap::new();
+        for (doc_idx, obj) in doc.objects.iter().enumerate() {
+            let Some(id) = obj.id else {
+                continue;
+            };
+            let o = obj
+                .origin
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .unwrap_or([0.0; 3]);
+            let s = obj
+                .scale
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .unwrap_or([1.0; 3]);
+            let a = obj
+                .angles
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .unwrap_or([0.0; 3]);
+            let static_local = Mat4::mul(
+                Mat4::translate(o[0], o[1], o[2]),
+                Mat4::mul(
+                    Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
+                    Mat4::scale(s[0], s[1], s[2]),
+                ),
+            );
+            let entry_idx = transform_entries.len();
+            transform_entries.push(SceneTransformEntry {
+                parent_id: obj.parent,
+                attachment: obj.attachment.clone(),
+                node_index: node_index_by_doc_idx.get(&doc_idx).copied(),
+                static_local,
+            });
+            transform_by_id.insert(id, entry_idx);
+        }
+        let node_parents: Vec<Option<(u64, Option<String>)>> = node_doc_indices
+            .iter()
+            .map(|&doc_idx| {
+                doc.objects
+                    .get(doc_idx)
+                    .and_then(|o| o.parent.map(|pid| (pid, o.attachment.clone())))
+            })
+            .collect();
+        let has_parented_nodes = node_parents.iter().any(Option::is_some);
+        let transform_scratch = RefCell::new(TransformEvalScratch {
+            world_mats: vec![Mat4::identity(); transform_entries.len()],
+            visit_state: vec![0u8; transform_entries.len()],
+            blend_overrides: Vec::new(),
+        });
 
         // Place shadow-casting lights first (slots 0..4) so all up to 4 shadow lights fit in the atlas.
         lights.sort_by_key(|l| !l.cast_shadow);
@@ -4177,6 +4258,11 @@ impl SceneRenderer {
             scene_bloom,
             nodes,
             node_doc_indices,
+            transform_entries,
+            transform_by_id,
+            node_parents,
+            has_parented_nodes,
+            transform_scratch,
             dynamic_templates,
             dynamic_nodes: RefCell::new(Vec::new()),
             pending_layer_ops: RefCell::new(initial_layer_ops),
@@ -4530,6 +4616,185 @@ impl SceneRenderer {
                     &sc.scale,
                     &sc.angles,
                 ),
+            }
+        }
+    }
+
+    /// Recomputes live `parent_transform` matrices for every parented node in the scene,
+    /// including dynamic parent transforms and `.mdl` `MDAT` animated puppet bone attachments.
+    fn update_parent_transforms(&self, time_sec: f32, parallax_dx: f32, parallax_dy: f32) {
+        if !self.has_parented_nodes {
+            return;
+        }
+        let mut sc = self.transform_scratch.borrow_mut();
+        sc.visit_state.fill(0);
+
+        fn eval_attachment(
+            nodes: &[SceneNode],
+            parent_entry: &SceneTransformEntry,
+            att_name: Option<&str>,
+            time_sec: f32,
+            blend_overrides: &mut Vec<Option<f32>>,
+        ) -> Mat4 {
+            let Some(name) = att_name else {
+                return Mat4::identity();
+            };
+            let Some(ni) = parent_entry.node_index else {
+                return Mat4::identity();
+            };
+            let (rig, puppet_blends) = match &nodes[ni] {
+                SceneNode::Image(layer) => (&layer.puppet_rig, &layer.scripts.puppet_blends),
+                SceneNode::Model3D(m3d) => (&m3d.puppet_rig, &m3d.scripts.puppet_blends),
+                _ => return Mat4::identity(),
+            };
+            let Some(rig) = rig.as_ref() else {
+                return Mat4::identity();
+            };
+            if !rig.has_attachments() {
+                return Mat4::identity();
+            }
+            blend_overrides.clear();
+            if !puppet_blends.is_empty() {
+                blend_overrides.resize(rig.layer_source_indices().len(), None);
+                for (rig_idx, s) in puppet_blends {
+                    if let Some(slot) = blend_overrides.get_mut(*rig_idx) {
+                        *slot = Some(s.current.get());
+                    }
+                }
+            }
+            rig.evaluate_attachment_mat4(name, time_sec, blend_overrides)
+                .map_or(Mat4::identity(), Mat4)
+        }
+
+        fn eval_local(
+            nodes: &[SceneNode],
+            entry: &SceneTransformEntry,
+            parallax_dx: f32,
+            parallax_dy: f32,
+        ) -> Mat4 {
+            let Some(ni) = entry.node_index else {
+                return entry.static_local;
+            };
+            let (o, s, a, pd) = match &nodes[ni] {
+                SceneNode::Image(l) => (
+                    l.origin.get(),
+                    l.scale.get(),
+                    l.angles.get(),
+                    l.parallax_depth,
+                ),
+                SceneNode::Model3D(m) => (
+                    m.origin.get(),
+                    m.scale.get(),
+                    m.angles.get(),
+                    m.parallax_depth,
+                ),
+                SceneNode::Text(t) => (
+                    t.origin.get(),
+                    t.scale.get(),
+                    t.angles.get(),
+                    t.parallax_depth,
+                ),
+                SceneNode::Particle(p) => (
+                    p.origin.get(),
+                    p.scale.get(),
+                    p.angles.get(),
+                    p.layer.parallax_depth,
+                ),
+                SceneNode::ScriptController(c) => {
+                    (c.origin.get(), c.scale.get(), c.angles.get(), [0.0, 0.0])
+                }
+            };
+            let px = o[0] + parallax_dx * pd[0];
+            let py = o[1] + parallax_dy * pd[1];
+            Mat4::mul(
+                Mat4::translate(px, py, o[2]),
+                Mat4::mul(
+                    Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
+                    Mat4::scale(s[0], s[1], s[2]),
+                ),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_world(
+            idx: usize,
+            entries: &[SceneTransformEntry],
+            by_id: &HashMap<u64, usize>,
+            nodes: &[SceneNode],
+            sc: &mut TransformEvalScratch,
+            time_sec: f32,
+            parallax_dx: f32,
+            parallax_dy: f32,
+        ) -> Mat4 {
+            if sc.visit_state[idx] == 2 {
+                return sc.world_mats[idx];
+            }
+            let local = eval_local(nodes, &entries[idx], parallax_dx, parallax_dy);
+            if sc.visit_state[idx] == 1 {
+                return local;
+            }
+            sc.visit_state[idx] = 1;
+            let world = if let Some(pid) = entries[idx].parent_id
+                && let Some(&pidx) = by_id.get(&pid)
+                && pidx != idx
+            {
+                let pw = resolve_world(
+                    pidx,
+                    entries,
+                    by_id,
+                    nodes,
+                    sc,
+                    time_sec,
+                    parallax_dx,
+                    parallax_dy,
+                );
+                let att = eval_attachment(
+                    nodes,
+                    &entries[pidx],
+                    entries[idx].attachment.as_deref(),
+                    time_sec,
+                    &mut sc.blend_overrides,
+                );
+                Mat4::mul(Mat4::mul(pw, att), local)
+            } else {
+                local
+            };
+            sc.world_mats[idx] = world;
+            sc.visit_state[idx] = 2;
+            world
+        }
+
+        for (ni, parent_spec) in self.node_parents.iter().enumerate() {
+            let Some((pid, att_opt)) = parent_spec else {
+                continue;
+            };
+            let Some(&pidx) = self.transform_by_id.get(pid) else {
+                continue;
+            };
+            let pw = resolve_world(
+                pidx,
+                &self.transform_entries,
+                &self.transform_by_id,
+                &self.nodes,
+                &mut sc,
+                time_sec,
+                parallax_dx,
+                parallax_dy,
+            );
+            let att = eval_attachment(
+                &self.nodes,
+                &self.transform_entries[pidx],
+                att_opt.as_deref(),
+                time_sec,
+                &mut sc.blend_overrides,
+            );
+            let pt = Mat4::mul(pw, att);
+            match &self.nodes[ni] {
+                SceneNode::Image(l) => l.parent_transform.set(pt),
+                SceneNode::Model3D(m) => m.parent_transform.set(pt),
+                SceneNode::Text(t) => t.parent_transform.set(pt),
+                SceneNode::Particle(p) => p.parent_transform.set(pt),
+                SceneNode::ScriptController(_) => {}
             }
         }
     }
@@ -4922,6 +5187,11 @@ impl SceneRenderer {
             ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
         };
 
+        if self.shadow_map.is_some() || self.ssao_pass.is_some() || self.reflection_target.is_some()
+        {
+            self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
+        }
+
         // On-demand multi-light 3D shadow atlas pass (up to 4 `castshadow: true` lights;
         // single-light uses 1024x1024, 2-4 lights use a 2x2 2048x2048 atlas in one RenderPass).
         let mut shadow_matrices = [Mat4::identity(); 4];
@@ -4983,7 +5253,7 @@ impl SceneRenderer {
                             Mat4::scale(s[0], s[1], s[2]),
                         ),
                     );
-                    let model = Mat4::mul(m3d.parent_transform, local);
+                    let model = Mat4::mul(m3d.parent_transform.get(), local);
                     let mvp = Mat4::mul(light_mat, model);
                     for sub in &m3d.submeshes {
                         if slot_cursor >= SHADOW_MAX_DRAWS {
@@ -5086,7 +5356,7 @@ impl SceneRenderer {
                         Mat4::scale(s[0], s[1], s[2]),
                     ),
                 );
-                let model = Mat4::mul(m3d.parent_transform, local);
+                let model = Mat4::mul(m3d.parent_transform.get(), local);
                 let mvp = Mat4::mul(vp, model);
                 for sub in &m3d.submeshes {
                     let slot = ssao_draws.len();
@@ -5210,7 +5480,7 @@ impl SceneRenderer {
                         Mat4::scale(m3d_scale[0], m3d_scale[1], m3d_scale[2]),
                     ),
                 );
-                let model = Mat4::mul(mirror_y, Mat4::mul(m3d.parent_transform, local));
+                let model = Mat4::mul(mirror_y, Mat4::mul(m3d.parent_transform.get(), local));
                 let normal_mat3 = model.normal_mat3_std140();
                 let world_mvp = Mat4::mul(ref_vp, model);
                 for sub in &m3d.submeshes {
@@ -5351,6 +5621,7 @@ impl SceneRenderer {
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
             self.step_layer_scripts(gpu, &mut se, time_sec);
         }
+        self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
 
         // Ensure on-demand `Depth32Float` attachment matches `(scene_w, scene_h)` for 3D scenes only.
         if self.has_depth {
@@ -5754,7 +6025,7 @@ impl SceneRenderer {
                             Mat4::scale(scale[0], scale[1], scale[2]),
                         ),
                     );
-                    let model = Mat4::mul(Mat4(pl.parent_transform), local);
+                    let model = Mat4::mul(pn.parent_transform.get(), local);
                     let world_mvp = Mat4::mul(vp, model);
                     let p_ctx = ParticleFrameContext {
                         mvp: world_mvp.0,
@@ -5806,7 +6077,7 @@ impl SceneRenderer {
                             Mat4::scale(scale[0], scale[1], scale[2]),
                         ),
                     );
-                    let model = Mat4::mul(tl.parent_transform, local);
+                    let model = Mat4::mul(tl.parent_transform.get(), local);
                     let world_mvp = Mat4::mul(vp, model);
                     tl.renderer
                         .upload_uniforms(gpu, world_mvp.0, color, tl.brightness, alpha);
@@ -5844,7 +6115,7 @@ impl SceneRenderer {
                             Mat4::scale(scale[0], scale[1], scale[2]),
                         ),
                     );
-                    let model = Mat4::mul(m3d.parent_transform, local);
+                    let model = Mat4::mul(m3d.parent_transform.get(), local);
                     let world_mvp = Mat4::mul(vp, model);
                     let normal_mat3 = model.normal_mat3_std140();
 
@@ -6039,7 +6310,7 @@ impl SceneRenderer {
                     bz,
                     1.0,
                 ]);
-                Mat4::mul(layer.parent_transform, billboard)
+                Mat4::mul(layer.parent_transform.get(), billboard)
             } else {
                 let px = layer_origin[0] + parallax_dx * layer.parallax_depth[0];
                 let py = layer_origin[1] + parallax_dy * layer.parallax_depth[1];
@@ -6050,7 +6321,7 @@ impl SceneRenderer {
                         Mat4::scale(layer_scale[0], layer_scale[1], layer_scale[2]),
                     ),
                 );
-                Mat4::mul(layer.parent_transform, local)
+                Mat4::mul(layer.parent_transform.get(), local)
             };
             let world_mvp = Mat4::mul(vp, model);
 
@@ -10944,6 +11215,18 @@ fn is_ancestor_visible(
     true
 }
 
+/// Default `origin` when `"origin"` is omitted in `scene.json`.
+///
+/// Unparented layers default to the orthographic canvas center, whereas child layers
+/// with a `parent` (and optional puppet `attachment`) default to local `[0, 0, 0]`.
+fn default_object_origin(obj: &SceneObject, ortho_w: f32, ortho_h: f32) -> [f32; 3] {
+    if obj.parent.is_some() {
+        [0.0, 0.0, 0.0]
+    } else {
+        [ortho_w * 0.5, ortho_h * 0.5, 0.0]
+    }
+}
+
 fn compute_parent_transform(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
@@ -12209,6 +12492,23 @@ void main() {
         assert_eq!(
             effective_we_blending(Some(0), Some("translucent")),
             Some("translucent")
+        );
+    }
+
+    #[test]
+    fn parented_object_defaults_omitted_origin_to_zero() {
+        let root: SceneObject = serde_json::from_str(r#"{"id": 1, "name": "root"}"#).unwrap();
+        let child: SceneObject = serde_json::from_str(
+            r#"{"id": 2, "parent": 1, "attachment": "Attachment", "name": "child"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_object_origin(&root, 3840.0, 2160.0),
+            [1920.0, 1080.0, 0.0]
+        );
+        assert_eq!(
+            default_object_origin(&child, 3840.0, 2160.0),
+            [0.0, 0.0, 0.0]
         );
     }
 }

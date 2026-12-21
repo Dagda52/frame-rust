@@ -62,6 +62,11 @@ impl<'a> BinReader<'a> {
         Ok(slice)
     }
 
+    pub fn read_u16(&mut self, context: &'static str) -> Result<u16> {
+        let b = self.read_exact(2, context)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
     pub fn read_u32(&mut self, context: &'static str) -> Result<u32> {
         let b = self.read_exact(4, context)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))

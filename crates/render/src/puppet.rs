@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-use frame_pkg::{MdlAnimation, MdlAnimationMode, MdlBoneKeyframe, MdlFile};
+use frame_pkg::{MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlFile};
 use serde_json::Value;
 
 /// Decomposed local bone transform (`T * Rz * Ry * Rx * S`).
@@ -100,6 +100,9 @@ struct PuppetScratch {
     world_pose: Vec<[f32; 16]>,
     visit_state: Vec<u8>,
     out_bytes: Vec<u8>,
+    /// Cached `time_sec.to_bits()` for the last un-overridden `world_pose` evaluation,
+    /// avoiding duplicate skeletal traversal when both skinning and attachments query the same frame.
+    cached_pose_time_bits: Option<u32>,
 }
 
 /// Runtime skeletal rig evaluator for a skinned `.mdl` puppet layer.
@@ -108,6 +111,7 @@ pub struct PuppetRig {
     parents: Vec<i32>,
     inv_bind_world: Vec<[f32; 16]>,
     default_local_trs: Vec<BoneTrs>,
+    attachments: Vec<MdlAttachment>,
     animations: HashMap<u32, MdlAnimation>,
     layers: Vec<PuppetAnimLayer>,
     scratch: RefCell<PuppetScratch>,
@@ -192,6 +196,7 @@ impl PuppetRig {
             parents,
             inv_bind_world,
             default_local_trs,
+            attachments: mdl.attachments.clone(),
             animations,
             layers,
             scratch: RefCell::new(PuppetScratch {
@@ -200,6 +205,7 @@ impl PuppetRig {
                 world_pose: vec![identity_mat4(); bone_count],
                 visit_state: vec![0u8; bone_count],
                 out_bytes: vec![0u8; bone_count * 64],
+                cached_pose_time_bits: None,
             }),
         })
     }
@@ -208,6 +214,116 @@ impl PuppetRig {
     #[must_use]
     pub fn bone_count(&self) -> usize {
         self.parents.len()
+    }
+
+    /// Returns `true` if this rig carries any named `MDAT` attachment points.
+    #[must_use]
+    pub fn has_attachments(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+
+    /// Evaluates the model-space column-major `4×4` transform of the named `MDAT` attachment
+    /// (`W_pose[bone_index](t) * local_matrix`) at `time_sec`.
+    #[must_use]
+    pub fn evaluate_attachment_mat4(
+        &self,
+        name: &str,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Option<[f32; 16]> {
+        let att = self
+            .attachments
+            .iter()
+            .find(|a| a.name == name)
+            .or_else(|| {
+                self.attachments
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(name))
+            })?;
+        let mut sc = self.scratch.borrow_mut();
+        self.ensure_world_pose(&mut sc, time_sec, blend_overrides);
+        let bi = att.bone_index as usize;
+        if bi < sc.world_pose.len() {
+            Some(mul_mat4(&sc.world_pose[bi], &att.local_matrix))
+        } else {
+            Some(att.local_matrix)
+        }
+    }
+
+    fn ensure_world_pose(
+        &self,
+        sc: &mut PuppetScratch,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) {
+        let has_overrides = blend_overrides.iter().any(Option::is_some);
+        let time_bits = time_sec.to_bits();
+        if !has_overrides && sc.cached_pose_time_bits == Some(time_bits) {
+            return;
+        }
+
+        let bone_count = self.parents.len();
+        sc.cur_trs.copy_from_slice(&self.default_local_trs);
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let Some(clip) = self.animations.get(&layer.animation_id) else {
+                continue;
+            };
+            if clip.bone_tracks.is_empty() {
+                continue;
+            }
+            let raw_weight = blend_overrides
+                .get(layer_idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| layer.blend.eval(time_sec));
+            let weight = raw_weight.clamp(0.0, 1.0);
+            if weight <= 1e-5 {
+                continue;
+            }
+
+            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
+            let frame = if clip.frame_count > 0 {
+                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
+            } else {
+                0.0
+            };
+
+            let track_limit = bone_count.min(clip.bone_tracks.len());
+            for bi in 0..track_limit {
+                let track = &clip.bone_tracks[bi];
+                let Some(kf) = sample_track(track, frame) else {
+                    continue;
+                };
+                let base = self.default_local_trs[bi];
+                let dst = &mut sc.cur_trs[bi];
+                if layer.additive {
+                    for k in 0..3 {
+                        dst.pos[k] += (kf.position[k] - base.pos[k]) * weight;
+                        dst.rot[k] += (kf.rotation[k] - base.rot[k]) * weight;
+                        dst.scale[k] += (kf.scale[k] - base.scale[k]) * weight;
+                    }
+                } else {
+                    for k in 0..3 {
+                        dst.pos[k] = dst.pos[k] + (kf.position[k] - dst.pos[k]) * weight;
+                        dst.rot[k] = dst.rot[k] + (kf.rotation[k] - dst.rot[k]) * weight;
+                        dst.scale[k] = dst.scale[k] + (kf.scale[k] - dst.scale[k]) * weight;
+                    }
+                }
+            }
+        }
+
+        for i in 0..bone_count {
+            sc.local_mats[i] = compose_mat4_trs(&sc.cur_trs[i]);
+        }
+        let PuppetScratch {
+            local_mats,
+            world_pose,
+            visit_state,
+            ..
+        } = &mut *sc;
+        compute_world_matrices_into(&self.parents, local_mats, world_pose, visit_state);
+        sc.cached_pose_time_bits = if has_overrides { None } else { Some(time_bits) };
     }
 
     /// Returns `true` if any loaded animation clip drives per-bone alpha (`MDLA0006` `bone_alpha_tracks`)
@@ -360,67 +476,13 @@ impl PuppetRig {
     ) {
         let bone_count = self.parents.len();
         let mut sc = self.scratch.borrow_mut();
-        sc.cur_trs.copy_from_slice(&self.default_local_trs);
+        self.ensure_world_pose(&mut sc, time_sec, blend_overrides);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let Some(clip) = self.animations.get(&layer.animation_id) else {
-                continue;
-            };
-            if clip.bone_tracks.is_empty() {
-                continue;
-            }
-            let raw_weight = blend_overrides
-                .get(layer_idx)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| layer.blend.eval(time_sec));
-            let weight = raw_weight.clamp(0.0, 1.0);
-            if weight <= 1e-5 {
-                continue;
-            }
-
-            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
-            let frame = if clip.frame_count > 0 {
-                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
-            } else {
-                0.0
-            };
-
-            let track_limit = bone_count.min(clip.bone_tracks.len());
-            for bi in 0..track_limit {
-                let track = &clip.bone_tracks[bi];
-                let Some(kf) = sample_track(track, frame) else {
-                    continue;
-                };
-                let base = self.default_local_trs[bi];
-                let dst = &mut sc.cur_trs[bi];
-                if layer.additive {
-                    for k in 0..3 {
-                        dst.pos[k] += (kf.position[k] - base.pos[k]) * weight;
-                        dst.rot[k] += (kf.rotation[k] - base.rot[k]) * weight;
-                        dst.scale[k] += (kf.scale[k] - base.scale[k]) * weight;
-                    }
-                } else {
-                    for k in 0..3 {
-                        dst.pos[k] = dst.pos[k] + (kf.position[k] - dst.pos[k]) * weight;
-                        dst.rot[k] = dst.rot[k] + (kf.rotation[k] - dst.rot[k]) * weight;
-                        dst.scale[k] = dst.scale[k] + (kf.scale[k] - dst.scale[k]) * weight;
-                    }
-                }
-            }
-        }
-
-        for i in 0..bone_count {
-            sc.local_mats[i] = compose_mat4_trs(&sc.cur_trs[i]);
-        }
         let PuppetScratch {
-            local_mats,
             world_pose,
-            visit_state,
             out_bytes,
             ..
         } = &mut *sc;
-        compute_world_matrices_into(&self.parents, local_mats, world_pose, visit_state);
 
         // Pack each bone's `skin = world_pose[i] * inv_bind_world[i]` into 64-byte std140 `mat4x3`.
         #[allow(clippy::needless_range_loop)]
@@ -860,6 +922,7 @@ mod tests {
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
+            attachments: Vec::new(),
             animations: anims,
             layers: vec![PuppetAnimLayer {
                 source_index: 0,
@@ -874,6 +937,7 @@ mod tests {
                 world_pose: vec![identity_mat4()],
                 visit_state: vec![0],
                 out_bytes: vec![0; 64],
+                cached_pose_time_bits: None,
             }),
         };
 
@@ -909,6 +973,7 @@ mod tests {
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
+            attachments: Vec::new(),
             animations: anims,
             layers: vec![PuppetAnimLayer {
                 source_index: 0,
@@ -923,6 +988,7 @@ mod tests {
                 world_pose: vec![identity_mat4()],
                 visit_state: vec![0],
                 out_bytes: vec![0; 64],
+                cached_pose_time_bits: None,
             }),
         };
         assert!(rig.has_bone_alpha());
@@ -930,5 +996,98 @@ mod tests {
         rig.evaluate_bone_alphas(0.05, &[], &mut alphas);
         assert_eq!(alphas.len(), 1);
         assert!((alphas[0] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn evaluate_attachment_combines_animated_bone_chain_and_local_offset() {
+        let mut anims = HashMap::new();
+        anims.insert(
+            300,
+            MdlAnimation {
+                id: 300,
+                name: "Nod".to_string(),
+                mode: MdlAnimationMode::Single,
+                fps: 10.0,
+                frame_count: 1,
+                bone_tracks: vec![
+                    vec![
+                        MdlBoneKeyframe {
+                            position: [0.0, 100.0, 0.0],
+                            rotation: [0.0; 3],
+                            scale: [1.0; 3],
+                        },
+                        MdlBoneKeyframe {
+                            position: [10.0, 120.0, 0.0],
+                            rotation: [0.0; 3],
+                            scale: [1.0; 3],
+                        },
+                    ],
+                    vec![
+                        MdlBoneKeyframe {
+                            position: [5.0, 150.0, 0.0],
+                            rotation: [0.0; 3],
+                            scale: [1.0; 3],
+                        },
+                        MdlBoneKeyframe {
+                            position: [5.0, 150.0, 0.0],
+                            rotation: [0.0; 3],
+                            scale: [1.0; 3],
+                        },
+                    ],
+                ],
+                extra_tracks: Vec::new(),
+                bone_alpha_tracks: Vec::new(),
+            },
+        );
+        let mut att_mat = identity_mat4();
+        att_mat[12] = -30.0;
+        att_mat[13] = 115.0;
+        let rig = PuppetRig {
+            parents: vec![-1, 0],
+            inv_bind_world: vec![identity_mat4(); 2],
+            default_local_trs: vec![
+                BoneTrs {
+                    pos: [0.0, 100.0, 0.0],
+                    ..BoneTrs::default()
+                },
+                BoneTrs {
+                    pos: [5.0, 150.0, 0.0],
+                    ..BoneTrs::default()
+                },
+            ],
+            attachments: vec![MdlAttachment {
+                bone_index: 1,
+                name: "head".to_string(),
+                local_matrix: att_mat,
+            }],
+            animations: anims,
+            layers: vec![PuppetAnimLayer {
+                source_index: 0,
+                animation_id: 300,
+                additive: false,
+                rate: 1.0,
+                blend: BlendCurve::Constant(1.0),
+            }],
+            scratch: RefCell::new(PuppetScratch {
+                cur_trs: vec![BoneTrs::default(); 2],
+                local_mats: vec![identity_mat4(); 2],
+                world_pose: vec![identity_mat4(); 2],
+                visit_state: vec![0; 2],
+                out_bytes: vec![0; 128],
+                cached_pose_time_bits: None,
+            }),
+        };
+
+        let m0 = rig
+            .evaluate_attachment_mat4("head", 0.0, &[])
+            .expect("head attachment at t=0");
+        assert!((m0[12] - (-25.0)).abs() < 1e-4);
+        assert!((m0[13] - 365.0).abs() < 1e-4);
+
+        let m1 = rig
+            .evaluate_attachment_mat4("head", 0.1, &[])
+            .expect("head attachment at t=0.1");
+        assert!((m1[12] - (-15.0)).abs() < 1e-4);
+        assert!((m1[13] - 385.0).abs() < 1e-4);
     }
 }

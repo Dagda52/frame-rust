@@ -497,6 +497,9 @@ pub struct SceneObject {
     /// Optional parent object ID.
     #[serde(default)]
     pub parent: Option<u64>,
+    /// Optional named bone attachment point on the parent puppet (`.mdl` `MDAT` section).
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub attachment: Option<String>,
     /// Model JSON path (`models/*.json`) for image/puppet layers.
     #[serde(default)]
     pub image: Option<String>,
@@ -997,5 +1000,30 @@ mod tests {
         let doc = SceneDocument::parse_str(json).expect("parse vec2 and numeric padding");
         assert_eq!(doc.objects[0].padding_px(), 32.0);
         assert_eq!(doc.objects[1].padding_px(), 24.0);
+    }
+
+    #[test]
+    fn parses_parent_and_puppet_attachment_fields() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 22,
+                    "name": "body",
+                    "image": "models/body.json"
+                },
+                {
+                    "id": 114,
+                    "parent": 22,
+                    "attachment": "head",
+                    "name": "hair",
+                    "image": "models/hair.json"
+                }
+            ]
+        }"#;
+        let doc = SceneDocument::parse_str(json).expect("parse attachment object");
+        assert_eq!(doc.objects[0].parent, None);
+        assert_eq!(doc.objects[0].attachment, None);
+        assert_eq!(doc.objects[1].parent, Some(22));
+        assert_eq!(doc.objects[1].attachment.as_deref(), Some("head"));
     }
 }
