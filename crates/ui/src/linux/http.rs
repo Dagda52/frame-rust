@@ -11,8 +11,9 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 /// Maximum redirect hops followed before giving up.
 const MAX_REDIRECTS: usize = 5;
-/// Bodies capped above this are treated as media downloads and get the long body timeout.
-const LARGE_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Longest wait for a single read, like the WinHTTP receive timeout. A slow but moving
+/// download is never cut off.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validates an absolute redirect target and splits it into `(host, path)`.
 pub(crate) type RedirectCheck = fn(&str) -> Result<(String, String), String>;
@@ -84,20 +85,21 @@ pub(crate) trait Transport {
 struct UreqTransport(ureq::Agent);
 
 impl UreqTransport {
-    fn new(body_timeout: Duration) -> Self {
+    /// `https_only` is relaxed only by the loopback tests.
+    fn new(https_only: bool, stall: Duration) -> Self {
         let tls = TlsConfig::builder()
             .root_certs(RootCerts::PlatformVerifier)
             .build();
         let config = ureq::Agent::config_builder()
-            .https_only(true)
+            .https_only(https_only)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_send_request(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_recv_body(Some(body_timeout))
+            .timeout_recv_response(Some(stall))
+            .timeout_per_read(Some(stall))
             .tls_config(tls)
             .build();
         Self(config.into())
@@ -138,13 +140,8 @@ pub(crate) fn get<F>(
 where
     F: FnMut(&[u8], u64) -> Result<(), String>,
 {
-    let body_timeout = if options.max_bytes > LARGE_BODY_BYTES {
-        Duration::from_secs(15 * 60)
-    } else {
-        Duration::from_secs(60)
-    };
     get_with(
-        &UreqTransport::new(body_timeout),
+        &UreqTransport::new(true, STALL_TIMEOUT),
         host,
         path,
         options,
@@ -301,6 +298,42 @@ mod tests {
             Ok(())
         })
         .map(|()| out)
+    }
+
+    /// Serves one plain-HTTP loopback response, sending `chunks` bytes `gap` apart.
+    fn drip_server(chunks: usize, gap: Duration) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            for _ in 0..chunks {
+                std::thread::sleep(gap);
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+        });
+        url
+    }
+
+    fn drip(chunks: usize, gap_ms: u64, stall_ms: u64) -> std::io::Result<usize> {
+        let url = drip_server(chunks, Duration::from_millis(gap_ms));
+        let transport = UreqTransport::new(false, Duration::from_millis(stall_ms));
+        let mut reply = transport.send(&url, "test", None).unwrap();
+        let mut body = Vec::new();
+        reply.body.read_to_end(&mut body)?;
+        Ok(body.len())
+    }
+
+    #[test]
+    fn slow_downloads_finish_but_stalled_ones_time_out() {
+        // 2.4 s in total, well past the 800 ms stall limit, but never idle that long.
+        assert_eq!(drip(12, 200, 800).unwrap(), 12);
+        assert!(drip(2, 2000, 500).is_err());
     }
 
     #[test]
