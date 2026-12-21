@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -39,6 +40,18 @@ const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_WAIT_SLICE: Duration = Duration::from_millis(8);
 /// Longer sleep while every monitor is paused; it bounds the wake-up delay and the idle cost.
 const PAUSED_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// Set once any host's Wayland connection has failed.
+static CONNECTION_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when a [`DesktopHost`] lost its connection to the compositor.
+///
+/// The host reports this as `quit_requested`; a worker reads this to tell it apart from a
+/// requested quit and exit with an error.
+#[must_use]
+pub fn compositor_connection_lost() -> bool {
+    CONNECTION_LOST.load(Ordering::Relaxed)
+}
 
 /// Multi-monitor Wayland desktop host owning one wallpaper window per monitor.
 pub struct DesktopHost {
@@ -274,6 +287,7 @@ impl DesktopHost {
         {
             tracing::warn!(error = %err, "the Wayland connection failed; requesting quit");
             self.connection_dead = true;
+            CONNECTION_LOST.store(true, Ordering::Relaxed);
         }
         let sizes_before: Vec<(String, (u32, u32))> = self
             .windows

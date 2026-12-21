@@ -139,6 +139,9 @@ anyway, with a warning.
 `--span` shows one copy of the wallpaper per monitor and logs a warning; one
 picture stretched over all monitors is not implemented on Linux.
 
+If the compositor exits or crashes, the worker exits with status 1 and
+`lost connection to the compositor`.
+
 Workers write warnings and errors to stderr, with the fatal error last.
 `FRAME_LOG` (or `RUST_LOG`) changes the level, for example `FRAME_LOG=debug`.
 
