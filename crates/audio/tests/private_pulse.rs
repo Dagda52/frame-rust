@@ -2,8 +2,12 @@
 //! PipeWire server (`pipewire`, `wireplumber -p policy`, `pipewire-pulse` and one null sink) in a
 //! temporary `XDG_RUNTIME_DIR`. The desktop's own sound server and hardware are never touched.
 //!
-//! Needs `pipewire`, `wireplumber`, `pipewire-pulse`, `pw-cli`, `pw-metadata`, `dbus-daemon`,
-//! `mpv` and `setsid`. Run with:
+//! Own streams are produced the way the wallpapers produce them: scene sound (rodio through
+//! `pipewire-alsa`) in this process and in a second worker, `mpv` with its default (native
+//! PipeWire) output as libmpv does, and a stand-in carrying the web host's application id.
+//!
+//! Needs `pipewire`, `wireplumber`, `pipewire-pulse`, `pipewire-alsa`, `pw-cli`, `pw-metadata`,
+//! `dbus-daemon`, `mpv`, `aplay`, `bwrap` and `setsid`. Run with:
 //! `cargo test -p frame-audio --test private_pulse -- --ignored --nocapture`
 
 #![cfg(target_os = "linux")]
@@ -13,8 +17,13 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use frame_audio::{AudioSpectrumSnapshot, OtherAudioMonitor, WasapiLoopbackCapture};
+use frame_audio::{
+    AudioSpectrumSnapshot, OtherAudioMonitor, SceneSoundPlayer, SoundLayerSpec, SoundPlaybackMode,
+    WasapiLoopbackCapture,
+};
 
+/// Set in the copy of this test that plays scene sound as a second `frame-tools` worker.
+const WORKER: &str = "FRAME_AUDIO_PRIVATE_WORKER";
 const INSIDE: &str = "FRAME_AUDIO_PRIVATE_SERVER";
 const PULSE_PID: &str = "FRAME_AUDIO_PRIVATE_PULSE_PID";
 const TEST: &str = "capture_and_detection_against_a_private_server";
@@ -45,6 +54,7 @@ fn isolate(command: &mut Command, dir: &Path) {
             "PULSE_SERVER",
             format!("unix:{}", runtime.join("pulse/native").display()),
         )
+        .env("PIPEWIRE_REMOTE", runtime.join("pipewire-0"))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", runtime.join("bus").display()),
@@ -163,6 +173,167 @@ fn node_state(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A looping 1 kHz scene sound layer, as a scene wallpaper plays it.
+fn scene_sound() -> SceneSoundPlayer {
+    let samples = 48_000u32;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + samples * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // PCM
+    wav.extend(1u16.to_le_bytes()); // mono
+    wav.extend(samples.to_le_bytes());
+    wav.extend((samples * 2).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((samples * 2).to_le_bytes());
+    for i in 0..samples {
+        let phase = i as f32 * 1000.0 * std::f32::consts::TAU / samples as f32;
+        wav.extend(((phase.sin() * 16_000.0) as i16).to_le_bytes());
+    }
+    SceneSoundPlayer::start(
+        vec![SoundLayerSpec {
+            name: "tone".into(),
+            tracks: vec![wav],
+            volume: 1.0,
+            mode: SoundPlaybackMode::Loop,
+            start_silent: false,
+        }],
+        1.0,
+        false,
+    )
+}
+
+/// Runs `command` detached, so that it is not a descendant of this test.
+fn detached(command: &[&str], envs: &[(&str, &str)]) {
+    let status = Command::new("setsid")
+        .arg("-f")
+        .args(command)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// The sound must be heard, and must never count as another application's.
+fn assert_own(label: &str, capture: &WasapiLoopbackCapture, other: &OtherAudioMonitor) {
+    assert!(
+        wait_for(4, || capture.snapshot().peak > 0.1),
+        "{label} is inaudible"
+    );
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert!(
+            !other.is_other_app_playing(),
+            "{label} counted as another app"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    println!("own stream ({label}): heard, not counted");
+}
+
+/// Another application's sound must be detected and released again.
+fn assert_other(label: &str, command: &[&str], other: &OtherAudioMonitor) {
+    detached(command, &[]);
+    assert!(
+        wait_for(4, || other.is_other_app_playing()),
+        "{label} not detected"
+    );
+    assert!(
+        wait_for(8, || !other.is_other_app_playing()),
+        "{label} never released"
+    );
+    println!("other app ({label}): detected, then released");
+}
+
+/// Every producer of wallpaper sound, then other programs that name no usable process id on
+/// their stream either.
+fn own_and_foreign_streams(capture: &WasapiLoopbackCapture, other: &OtherAudioMonitor) {
+    let dir = std::env::temp_dir().join(format!("frame-audio-own-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Programs run under frame-rust's executable name, as a second worker would.
+    let link = |name: &str, target: &Path| {
+        let path = dir.join(name);
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        path.display().to_string()
+    };
+    let worker = link("frame-tools", &std::env::current_exe().unwrap());
+    let worker_mpv = link("frame-tools-mpv", Path::new("/usr/bin/mpv"));
+    let settle = || {
+        assert!(wait_for(8, || capture.snapshot().is_silent()));
+        sleep(Duration::from_millis(1000));
+    };
+    let mpv = |program: &str, seconds: u32| {
+        [
+            program,
+            "--no-config",
+            "--really-quiet",
+            "--no-video",
+            &format!("--length={seconds}"),
+            TONE,
+        ]
+        .map(str::to_string)
+    };
+
+    let sound = scene_sound();
+    assert_own("scene sound", capture, other);
+    // A real other app is still noticed while our own sound plays.
+    let foreign = mpv("mpv", 3);
+    let foreign: Vec<&str> = foreign.iter().map(String::as_str).collect();
+    assert_other("native PipeWire player", &foreign, other);
+    drop(sound);
+    settle();
+
+    detached(&[&worker, "--exact", TEST, "--ignored"], &[(WORKER, "1")]);
+    assert_own("scene sound of a second worker", capture, other);
+    settle();
+
+    let args = mpv("mpv", 4);
+    let mut child = Command::new(&args[0]).args(&args[1..]).spawn().unwrap();
+    assert_own("video, default output, child process", capture, other);
+    child.wait().unwrap();
+    settle();
+
+    let args = mpv(&worker_mpv, 4);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    detached(&args, &[]);
+    assert_own("video, default output, second worker", capture, other);
+    settle();
+
+    let web = mpv("mpv", 4);
+    let mut web: Vec<&str> = web.iter().map(String::as_str).collect();
+    web.insert(1, "--ao=pulse");
+    web.insert(1, "--audio-client-name=io.github.frame_rust.Wallpaper");
+    detached(&web, &[]);
+    assert_own("web host application id", capture, other);
+    settle();
+
+    let wav = dir.join("other.wav").display().to_string();
+    let tone = "sine=frequency=1000:sample_rate=48000:duration=3";
+    run("ffmpeg", &["-v", "error", "-f", "lavfi", "-i", tone, &wav]);
+    assert_other("ALSA program", &["aplay", "-q", &wav], other);
+    settle();
+    let sandbox = [
+        "bwrap",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--dev-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+    ];
+    let mut boxed: Vec<&str> = sandbox.to_vec();
+    boxed.extend(["mpv", "--no-config", "--really-quiet", "--ao=pulse", &wav]);
+    assert_other("sandboxed PulseAudio player", &boxed, other);
+    settle();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn checks() {
     // Pausing and stopping while the capture is still connecting.
     let mut early = WasapiLoopbackCapture::start();
@@ -204,6 +375,8 @@ fn checks() {
     assert!(!other.is_other_app_playing(), "own process counted");
     own.wait().unwrap();
     assert!(wait_for(3, || capture.snapshot().is_silent()));
+
+    own_and_foreign_streams(&capture, &other);
 
     play_elsewhere(TONE, 6);
     let begin = Instant::now();
@@ -307,6 +480,11 @@ fn checks() {
 #[test]
 #[ignore = "needs the PipeWire daemons and mpv"]
 fn capture_and_detection_against_a_private_server() {
+    if std::env::var_os(WORKER).is_some() {
+        let _sound = scene_sound();
+        sleep(Duration::from_secs(4));
+        return;
+    }
     if std::env::var_os(INSIDE).is_some() {
         checks();
         return;
