@@ -1,18 +1,34 @@
-//! Kill-on-drop POSIX process groups (the Linux stand-in for a Windows Job Object) and
-//! `frame-tools` worker discovery.
+//! Process-group guard for external downloaders (the Linux stand-in for a kill-on-close
+//! Job Object) and `frame-tools` worker discovery.
 
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+use std::os::unix::process::CommandExt;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 
-/// Kills a child's whole process group when dropped. The child must have been spawned
-/// with `process_group(0)` so that its group id equals its pid.
-#[derive(Debug, Default)]
-pub(crate) struct OwnedJobObject(AtomicI32);
+/// Watchdog script: `read` returns once the last writer of its stdin is gone, then the
+/// process group given as `$1` is killed.
+const WATCHDOG_SCRIPT: &str = r#"read -r _; kill -s KILL -- "-$1""#;
 
-impl OwnedJobObject {
+/// Kills a child's whole process group (the child and everything it spawned) when dropped
+/// and also when this process exits or dies without running destructors. The child must
+/// have been spawned with `process_group(0)` so that its group id equals its pid.
+///
+/// The second case is covered by a small `/bin/sh` watchdog holding the read end of a pipe
+/// whose only write end this process owns: the kernel closes it on any kind of death.
+/// `PR_SET_PDEATHSIG` would not do, as it follows the spawning thread and does not reach
+/// grandchildren such as `ffmpeg`.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessGroupGuard {
+    group: AtomicI32,
+    watchdog: Mutex<Option<Child>>,
+}
+
+impl ProcessGroupGuard {
     /// Creates an empty guard. Never fails; the signature matches the Windows Job Object.
     pub(crate) fn new_kill_on_close() -> Result<Self, String> {
         Ok(Self::default())
@@ -20,19 +36,42 @@ impl OwnedJobObject {
 
     /// Takes ownership of the process group led by `child`.
     pub(crate) fn assign(&self, child: &Child) {
-        self.0
-            .store(i32::try_from(child.id()).unwrap_or(0), Ordering::Release);
+        // Pids 0 and 1 would address our own group or every process; never signal them.
+        let Some(group) = i32::try_from(child.id()).ok().filter(|id| *id > 1) else {
+            return;
+        };
+        self.group.store(group, Ordering::Release);
+        let watchdog = Command::new("/bin/sh")
+            .args(["-c", WATCHDOG_SCRIPT, "frame-ui-watchdog"])
+            .arg(group.to_string())
+            // Its own group, so terminal signals aimed at the UI do not take it down first.
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match watchdog {
+            Ok(watchdog) => {
+                if let Ok(mut slot) = self.watchdog.lock() {
+                    *slot = Some(watchdog);
+                }
+            }
+            Err(err) => tracing::warn!("failed to start the download watchdog: {err}"),
+        }
     }
 }
 
-impl Drop for OwnedJobObject {
+impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        // Pids 0 and 1 would address our own group or every process; never signal them.
-        let raw = self.0.load(Ordering::Acquire);
-        if raw > 1
-            && let Some(group) = Pid::from_raw(raw)
-        {
+        if let Some(group) = Pid::from_raw(self.group.load(Ordering::Acquire)) {
             let _ = kill_process_group(group, Signal::KILL);
+        }
+        if let Ok(slot) = self.watchdog.get_mut()
+            && let Some(mut watchdog) = slot.take()
+        {
+            // Kill before `wait`, which would close its stdin and let it fire.
+            let _ = watchdog.kill();
+            let _ = watchdog.wait();
         }
     }
 }
@@ -74,8 +113,6 @@ fn find_worker(dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -100,7 +137,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let guard = OwnedJobObject::new_kill_on_close().unwrap();
+        let guard = ProcessGroupGuard::new_kill_on_close().unwrap();
         guard.assign(&child);
         std::thread::sleep(Duration::from_millis(100));
         let started = Instant::now();

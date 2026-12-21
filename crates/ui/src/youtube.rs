@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 #[cfg(target_os = "linux")]
-use crate::linux::process::{OwnedJobObject, resolve_worker_executable};
+use crate::linux::process::{ProcessGroupGuard as OwnedJobObject, resolve_worker_executable};
 use crate::sources::{download_youtube_thumbnail_bytes, external_downloads_dir};
 #[cfg(windows)]
 use crate::supervisor::{OwnedJobObject, resolve_worker_executable};
@@ -229,6 +229,12 @@ pub fn save_youtube_stream_wallpaper(
 
     let res = (|| -> Result<PathBuf, String> {
         if !probe_libmpv_available() {
+            #[cfg(target_os = "linux")]
+            return Err(
+                "Direct YouTube streaming requires libmpv.so.2 (not found). Install your distribution's libmpv package, or click Download & Save for smaller videos."
+                    .to_string(),
+            );
+            #[cfg(windows)]
             return Err(
                 "Direct YouTube streaming requires libmpv-2.dll (not found). Use a release build with libmpv-2.dll, or click Download & Save for smaller videos."
                     .to_string(),

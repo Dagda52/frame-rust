@@ -2,6 +2,8 @@
 //! allow-listed local wallpaper preview images (`preview.gif`, `preview.jpg`, `preview.png`).
 
 use std::borrow::Cow;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
@@ -47,6 +49,16 @@ use windows::Win32::UI::Shell::{
 #[cfg(windows)]
 use windows::core::{GUID, Interface, PCWSTR};
 use wry::http::{Request, Response, StatusCode, header};
+
+/// Returns `true` when `url` is a page of the embedded UI, the only origin allowed to send
+/// IPC requests or be navigated to. The trailing slash is part of the comparison, so
+/// `frameui://localhost.example/` does not pass.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn is_trusted_ui_url(url: &str) -> bool {
+    url.strip_prefix(UI_ORIGIN)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// Custom scheme registered with `wry` (`https://frameui.localhost/`).
 pub const UI_PROTOCOL_SCHEME: &str = "frameui";
@@ -717,6 +729,36 @@ pub fn build_static_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Temporary sibling of `cache_file`, unique per call: several protocol threads may build
+/// the same thumbnail at once.
+#[cfg(target_os = "linux")]
+fn unique_tmp_path(cache_file: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    cache_file.with_extension(format!("{}.{seq}.tmp", std::process::id()))
+}
+
+/// [`build_static_thumbnail_jpeg`] that remembers failures (until the file changes and so
+/// gets a new `cache_file` name, or the UI restarts): a broken video costs the worker
+/// timeout only once.
+#[cfg(target_os = "linux")]
+fn build_unless_known_broken(cache_file: &Path, path: &Path) -> Option<Vec<u8>> {
+    static BROKEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if BROKEN.lock().is_ok_and(|set| set.contains(cache_file)) {
+        return None;
+    }
+    let jpeg = build_static_thumbnail_jpeg(path);
+    // A missing worker is not the file's fault; try again once it is installed.
+    if jpeg.is_none()
+        && (!is_video_preview_path(path)
+            || crate::linux::process::resolve_worker_executable().is_file())
+        && let Ok(mut set) = BROKEN.lock()
+    {
+        set.insert(cache_file.to_path_buf());
+    }
+    jpeg
+}
+
 fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
     let stamp = file_stamp(path)?;
     let cache_dir = thumbnail_cache_dir();
@@ -726,9 +768,15 @@ fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
     {
         return Some(cached);
     }
+    #[cfg(windows)]
     let jpeg = build_static_thumbnail_jpeg(path)?;
+    #[cfg(target_os = "linux")]
+    let jpeg = build_unless_known_broken(&cache_file, path)?;
     if fs::create_dir_all(&cache_dir).is_ok() {
+        #[cfg(windows)]
         let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
+        #[cfg(target_os = "linux")]
+        let tmp = unique_tmp_path(&cache_file);
         if fs::write(&tmp, &jpeg).is_ok() {
             let _ = fs::rename(&tmp, &cache_file);
         }
@@ -863,6 +911,50 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_embedded_origin_is_trusted() {
+        assert!(is_trusted_ui_url(UI_ENTRY_URL));
+        assert!(is_trusted_ui_url("frameui://localhost/"));
+        for url in [
+            "frameui://localhost",
+            "frameui://localhost.evil/",
+            "frameui://localhost@evil/",
+            "https://frameui.localhost/",
+            "https://example.org/?frameui://localhost/",
+            "about:blank",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_trusted_ui_url(url), "{url}");
+        }
+    }
+
+    /// The UI shell serves requests from worker threads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn requests_can_be_served_concurrently_off_the_main_thread() {
+        let dir = std::env::temp_dir().join(format!("frame-ui-threads-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("broken.png");
+        fs::write(&broken, b"not an image").unwrap();
+        let registry = PreviewRegistry::default();
+        registry.replace_all(HashMap::from([("broken".to_string(), broken)]));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let registry = registry.clone();
+                scope.spawn(move || {
+                    let request = Request::builder()
+                        .uri(format!("{UI_ORIGIN}/app.js"))
+                        .body(Vec::new())
+                        .unwrap();
+                    let response = serve_ui_request(&registry, "en", &request);
+                    assert_eq!(response.status(), StatusCode::OK);
+                });
+            }
+        });
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
