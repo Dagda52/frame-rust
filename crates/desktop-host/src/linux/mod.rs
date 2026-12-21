@@ -16,6 +16,7 @@ mod monitor;
 mod process;
 mod signals;
 mod system;
+mod threads;
 mod toplevel;
 mod tray;
 mod unsupported;

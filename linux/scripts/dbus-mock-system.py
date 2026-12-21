@@ -26,13 +26,17 @@ if not address or address not in (os.environ.get("DBUS_SESSION_BUS_ADDRESS"), pr
 
 values = {"locked": False, "battery": False, "saver": False}
 SESSION = "/org/freedesktop/login1/session/_1"
+# What `GetSession("tty")` returns: an SSH or console session, which the desktop never locks.
+TTY_SESSION = "/org/freedesktop/login1/session/_2"
 XML = """
 <node>
   <interface name="org.freedesktop.login1.Manager">
     <method name="GetSession"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
   </interface>
   <interface name="org.freedesktop.login1.User"><property name="Display" type="(so)" access="read"/></interface>
-  <interface name="org.freedesktop.login1.Session"><property name="LockedHint" type="b" access="read"/></interface>
+  <interface name="org.freedesktop.login1.Session">
+    <property name="LockedHint" type="b" access="read"/><property name="Type" type="s" access="read"/>
+  </interface>
   <interface name="org.freedesktop.UPower"><property name="OnBattery" type="b" access="read"/></interface>
   <interface name="org.freedesktop.UPower.PowerProfiles"><property name="ActiveProfile" type="s" access="read"/></interface>
   <interface name="local.FrameRustMockSystem">
@@ -44,6 +48,7 @@ OBJECTS = {
     "/org/freedesktop/login1": "org.freedesktop.login1.Manager",
     "/org/freedesktop/login1/user/self": "org.freedesktop.login1.User",
     SESSION: "org.freedesktop.login1.Session",
+    TTY_SESSION: "org.freedesktop.login1.Session",
     "/org/freedesktop/UPower": "org.freedesktop.UPower",
     "/org/freedesktop/UPower/PowerProfiles": "org.freedesktop.UPower.PowerProfiles",
     "/mock": "local.FrameRustMockSystem",
@@ -59,9 +64,11 @@ PROPERTIES = {
 }
 
 
-def variant(prop):
+def variant(prop, path=None):
     if prop == "LockedHint":
-        return GLib.Variant("b", values["locked"])
+        return GLib.Variant("b", values["locked"] and path != TTY_SESSION)
+    if prop == "Type":
+        return GLib.Variant("s", "tty" if path == TTY_SESSION else "wayland")
     if prop == "OnBattery":
         return GLib.Variant("b", values["battery"])
     if prop == "ActiveProfile":
@@ -71,13 +78,14 @@ def variant(prop):
 
 def on_method(conn, sender, path, iface, method, params, inv):
     if method == "GetSession":
-        inv.return_value(GLib.Variant("(o)", (SESSION,)))
+        tty = params.unpack()[0] == "tty"
+        inv.return_value(GLib.Variant("(o)", (TTY_SESSION if tty else SESSION,)))
         return
     name, on = params.unpack()
     values[name] = on
     object_path, interface, prop = PROPERTIES[name]
     conn.emit_signal(None, object_path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
-                     GLib.Variant("(sa{sv}as)", (interface, {prop: variant(prop)}, [])))
+                     GLib.Variant("(sa{sv}as)", (interface, {prop: variant(prop, object_path)}, [])))
     inv.return_value(None)
 
 
@@ -90,11 +98,11 @@ def on_property_call(conn, sender, path, iface, method, params, inv):
     if interface == "org.freedesktop.UPower":
         pending.append(inv)
         return
-    inv.return_value(GLib.Variant("(v)", (variant(prop),)))
+    inv.return_value(GLib.Variant("(v)", (variant(prop, path),)))
 
 
 def on_get(conn, sender, path, iface, prop):
-    return variant(prop)
+    return variant(prop, path)
 
 
 loop = GLib.MainLoop()

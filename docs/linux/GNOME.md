@@ -73,8 +73,12 @@ Ctrl-C. Press Ctrl-C (or close the terminal) to remove the wallpaper.
    releases the wallpaper windows and forgets the worker; the worker watches the owner of
    `io.github.frame_rust.Wallpaper`, and when the extension returns it checks `Version` and calls
    `Register()` again. The extension re-scans existing windows on enable, so the same windows are
-   adopted again without restarting the worker. While the extension is gone the wallpaper window is
-   an ordinary window (the worker logs this once).
+   adopted again without restarting the worker. Without the extension a wallpaper window is an
+   ordinary window that covers the desktop and applications, so after one second the worker removes
+   its windows (and stops decoding and rendering) until the extension is back; videos then start
+   from the beginning. During that second, or a shorter restart, the windows can be seen above
+   other windows. No call to the extension waits longer than 5 seconds, and it is tried three
+   times.
 
 Wallpaper clicks are received but ignored, as on Windows.
 
@@ -90,8 +94,10 @@ The worker uses the same pause settings and rules as on Windows:
 | On battery | UPower `OnBattery` |
 | App rules (pause, keep running, mute) | the focused window's process; `vlc` and `vlc.exe` both match `/usr/bin/vlc` |
 
-A missing service simply never pauses. The worker logs nothing to the terminal when states change.
-To watch them, build the tests and run the diagnostic inside your session:
+A missing service simply never pauses. The logind session watched is the one of `XDG_SESSION_ID`
+if it is graphical, else the user's display session, so a worker started over SSH follows the
+desktop's lock. The worker logs state changes at `info` level
+(`FRAME_LOG=info`). There is also a diagnostic, built with the tests:
 
 ```bash
 FRAME_PAUSE_SECONDS=30 cargo test -p frame-desktop-host --lib \
