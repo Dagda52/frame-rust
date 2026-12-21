@@ -6,11 +6,14 @@
 //! signal position changes; in between it is extrapolated like the Windows SMTC monitor does.
 //! Everything a player sends is treated as untrusted: strings are length-limited and stripped of
 //! control characters. Album art is not read, as the shared snapshot carries none.
+//!
+//! A hung or flooding player cannot hold the monitor up: signals are merged per sender in a
+//! mailbox that never blocks its reader, every call is short and skipped once a stop is asked
+//! for, and a player that lets a call time out is left alone for a while.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,7 +39,15 @@ const MAX_TEXT: usize = 512;
 const PLAYING_TICK: Duration = Duration::from_millis(300);
 const IDLE_TICK: Duration = Duration::from_millis(750);
 const POSITION_REFRESH: Duration = Duration::from_secs(2);
-const CALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Upper bound on one D-Bus call, and so on how long `stop` can take.
+const CALL_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a player is left alone after a call to it timed out; doubles up to [`MAX_QUIET`].
+const QUIET: Duration = Duration::from_secs(5);
+const MAX_QUIET: Duration = Duration::from_secs(60);
+/// Pause between two bursts of signals, which bounds how often a flood is looked at.
+const BURST_GAP: Duration = Duration::from_millis(50);
+/// Most senders whose signals are kept between two looks at the mailbox.
+const MAX_PENDING: usize = 128;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -50,8 +61,15 @@ struct Shared {
     revision: AtomicU64,
     timeline_revision: AtomicU64,
     state: Mutex<SharedMediaState>,
-    /// Wakes the worker on stop.
-    wake: Mutex<Option<SyncSender<Event>>>,
+    mailbox: Mutex<Mailbox>,
+    /// Signalled on new mail and on stop.
+    mail: Condvar,
+}
+
+impl Shared {
+    fn mailbox(&self) -> MutexGuard<'_, Mailbox> {
+        self.mailbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Background MPRIS monitor with revision-gated snapshots and timeline tracking. The name
@@ -76,7 +94,8 @@ impl SmtcMediaMonitor {
             revision: AtomicU64::new(0),
             timeline_revision: AtomicU64::new(0),
             state: Mutex::new(SharedMediaState::default()),
-            wake: Mutex::new(None),
+            mailbox: Mutex::new(Mailbox::default()),
+            mail: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -133,15 +152,10 @@ impl SmtcMediaMonitor {
     /// Stops the monitor thread and waits for it.
     pub fn stop(&mut self) {
         self.shared.signal.request_stop();
-        if let Some(sender) = self
-            .shared
-            .wake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
         {
-            // A full queue already keeps the worker awake.
-            let _ = sender.try_send(Event::Wake);
+            // Notifying under the lock cannot slip between the worker's check and its wait.
+            let _mailbox = self.shared.mailbox();
+            self.shared.mail.notify_all();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -164,23 +178,44 @@ fn extrapolate_position(base: f64, duration: f64, elapsed: f64) -> f64 {
     }
 }
 
-/// What the reader thread and `stop` tell the worker.
-enum Event {
-    Wake,
-    Owner {
-        name: String,
-        owner: String,
-    },
-    Properties {
-        sender: String,
-        changed: HashMap<String, OwnedValue>,
-        invalidated: bool,
-    },
-    Seeked {
-        sender: String,
-        position_us: i64,
-    },
-    Closed,
+/// Signals received from one sender and not yet handled.
+#[derive(Default)]
+struct Pending {
+    /// The newest value of each changed property that is used.
+    changed: HashMap<String, OwnedValue>,
+    invalidated: bool,
+    seeked_us: Option<i64>,
+}
+
+/// What the reader thread leaves for the worker. Merging by name and sender keeps it small
+/// however fast signals arrive.
+#[derive(Default)]
+struct Mailbox {
+    /// Newest owner of each player name that changed; empty when the name was released.
+    owners: HashMap<String, String>,
+    senders: HashMap<String, Pending>,
+    closed: bool,
+}
+
+impl Mailbox {
+    fn is_empty(&self) -> bool {
+        self.owners.is_empty() && self.senders.is_empty() && !self.closed
+    }
+
+    fn owner(&mut self, name: String, owner: String) {
+        if is_player_name(&name)
+            && (self.owners.len() < MAX_PENDING || self.owners.contains_key(&name))
+        {
+            self.owners.insert(name, owner);
+        }
+    }
+
+    fn sender(&mut self, sender: String) -> Option<&mut Pending> {
+        if self.senders.len() >= MAX_PENDING && !self.senders.contains_key(&sender) {
+            return None;
+        }
+        Some(self.senders.entry(sender).or_default())
+    }
 }
 
 /// Track fields taken from the `Metadata` property.
@@ -205,6 +240,11 @@ struct Player {
     rate: f64,
     /// Order of the last state or track change; larger is more recent.
     activity: u64,
+    /// No calls are made before this time.
+    quiet_until: Option<Instant>,
+    quiet: Duration,
+    /// A read of all properties is owed.
+    stale: bool,
 }
 
 impl Player {
@@ -218,6 +258,9 @@ impl Player {
             position_at: Instant::now(),
             rate: 1.0,
             activity: 0,
+            quiet_until: None,
+            quiet: QUIET,
+            stale: false,
         }
     }
 
@@ -228,6 +271,26 @@ impl Player {
             0.0
         };
         extrapolate_position(self.position_sec, self.track.duration_sec, elapsed)
+    }
+
+    fn reachable(&self) -> bool {
+        self.quiet_until.is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// Records the outcome of a call to this player.
+    fn called<T>(&mut self, result: &zbus::Result<T>) {
+        match result {
+            Err(zbus::Error::InputOutput(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::debug!(player = %self.name, "MPRIS player did not answer");
+                self.quiet_until = Some(Instant::now() + self.quiet);
+                self.quiet = (self.quiet * 2).min(MAX_QUIET);
+            }
+            Ok(_) => {
+                self.quiet_until = None;
+                self.quiet = QUIET;
+            }
+            Err(_) => {}
+        }
     }
 
     fn set_position(&mut self, micros: i64) {
@@ -385,7 +448,7 @@ fn snapshot_of(player: Option<&Player>) -> MediaMetadataSnapshot {
     }
 }
 
-fn worker_thread(shared: &Shared, address: Option<&str>) {
+fn worker_thread(shared: &Arc<Shared>, address: Option<&str>) {
     let mut backoff = Duration::from_secs(1);
     let mut published = None;
     while !shared.signal.stopped() {
@@ -459,10 +522,19 @@ mod serde_body {
     impl<T: for<'d> DynamicDeserialize<'d>> Reply for T {}
 }
 
-/// Reads every `Player` property of `player`, including the position.
-fn read_player(conn: &Connection, player: &mut Player, activity: u64) {
+/// Reads every `Player` property of `player`, including the position, unless a stop was asked
+/// for or the player is being left alone.
+fn read_player(signal: &Signal, conn: &Connection, player: &mut Player, activity: u64) {
+    player.stale = true;
+    if signal.stopped() || !player.reachable() {
+        return;
+    }
+    player.stale = false;
     let all: zbus::Result<HashMap<String, OwnedValue>> =
         call(conn, &player.owner, PATH, PROPERTIES, "GetAll", &(PLAYER,));
+    player.called(&all);
+    // Read it again once the player is no longer left alone.
+    player.stale = !player.reachable();
     match all {
         Ok(all) => {
             player.apply(&all, activity);
@@ -471,7 +543,10 @@ fn read_player(conn: &Connection, player: &mut Player, activity: u64) {
     }
 }
 
-fn read_position(conn: &Connection, player: &mut Player) {
+fn read_position(signal: &Signal, conn: &Connection, player: &mut Player) {
+    if signal.stopped() || !player.reachable() {
+        return;
+    }
     let reply: zbus::Result<OwnedValue> = call(
         conn,
         &player.owner,
@@ -480,13 +555,15 @@ fn read_position(conn: &Connection, player: &mut Player) {
         "Get",
         &(PLAYER, "Position"),
     );
+    player.called(&reply);
     if let Some(position) = reply.ok().and_then(|v| as_i64(&v)) {
         player.set_position(position);
     }
 }
 
-/// Forwards matching signals to the worker until the connection closes.
-fn read_signals(messages: MessageIterator, events: &SyncSender<Event>) {
+/// Files matching signals in the mailbox until the connection closes. Never blocks on the worker,
+/// so method replies keep flowing during a flood.
+fn read_signals(messages: MessageIterator, shared: &Shared) {
     for message in messages {
         let Ok(message) = message else {
             break;
@@ -498,40 +575,46 @@ fn read_signals(messages: MessageIterator, events: &SyncSender<Event>) {
         let sender = header.sender().map(ToString::to_string).unwrap_or_default();
         let member = header.member().map(|m| m.as_str()).unwrap_or_default();
         let body = message.body();
-        let event = match member {
-            "NameOwnerChanged" if sender == DBUS => body
-                .deserialize::<(String, String, String)>()
-                .ok()
-                .map(|(name, _, owner)| Event::Owner { name, owner }),
-            "PropertiesChanged" => body
-                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                .ok()
-                .filter(|(interface, ..)| interface == PLAYER)
-                .map(|(_, changed, invalidated)| Event::Properties {
-                    sender,
-                    changed,
-                    invalidated: !invalidated.is_empty(),
-                }),
-            "Seeked" => body
-                .deserialize::<i64>()
-                .ok()
-                .map(|position_us| Event::Seeked {
-                    sender,
-                    position_us,
-                }),
-            _ => None,
-        };
-        if let Some(event) = event
-            && events.send(event).is_err()
-        {
-            return;
+        match member {
+            "NameOwnerChanged" if sender == DBUS => {
+                if let Ok((name, _, owner)) = body.deserialize::<(String, String, String)>() {
+                    shared.mailbox().owner(name, owner);
+                }
+            }
+            "PropertiesChanged" => {
+                if let Ok((interface, mut changed, invalidated)) =
+                    body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                    && interface == PLAYER
+                {
+                    changed.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "Rate" | "PlaybackStatus" | "Metadata" | "Position"
+                        )
+                    });
+                    if let Some(pending) = shared.mailbox().sender(sender) {
+                        pending.changed.extend(changed);
+                        pending.invalidated |= !invalidated.is_empty();
+                    }
+                }
+            }
+            "Seeked" => {
+                if let Ok(position) = body.deserialize::<i64>()
+                    && let Some(pending) = shared.mailbox().sender(sender)
+                {
+                    pending.seeked_us = Some(position);
+                }
+            }
+            _ => continue,
         }
+        shared.mail.notify_all();
     }
-    let _ = events.send(Event::Closed);
+    shared.mailbox().closed = true;
+    shared.mail.notify_all();
 }
 
 fn session(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     address: Option<&str>,
     published: &mut Option<MediaMetadataSnapshot>,
 ) -> Result<(), String> {
@@ -542,19 +625,18 @@ fn session(
     let conn = builder
         .and_then(|b| b.method_timeout(CALL_TIMEOUT).max_queued(256).build())
         .map_err(|e| e.to_string())?;
-    let (tx, rx) = mpsc::sync_channel(256);
-    *shared.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx.clone());
+    *shared.mailbox() = Mailbox::default();
     // Subscribe before listing names so nothing is missed in between.
     let messages = MessageIterator::from(&conn);
+    let reader_shared = Arc::clone(shared);
     let reader = thread::Builder::new()
         .name("frame-mpris-signals".to_string())
-        .spawn(move || read_signals(messages, &tx))
+        .spawn(move || read_signals(messages, &reader_shared))
         .map_err(|e| e.to_string())?;
 
-    let result = watch(shared, &conn, &rx, published);
+    let result = watch(shared, &conn, published);
 
-    // Unblock the reader: drop the queue it may be filling, then close the socket.
-    drop(rx);
+    // Closing the socket ends the reader.
     let _ = conn.close();
     let _ = reader.join();
     result
@@ -563,9 +645,9 @@ fn session(
 fn watch(
     shared: &Shared,
     conn: &Connection,
-    events: &Receiver<Event>,
     published: &mut Option<MediaMetadataSnapshot>,
 ) -> Result<(), String> {
+    let signal = &shared.signal;
     for rule in [
         format!(
             "type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'"
@@ -582,7 +664,7 @@ fn watch(
     let names: Vec<String> =
         call(conn, DBUS, DBUS_PATH, DBUS, "ListNames", &()).map_err(|e| e.to_string())?;
     for name in names.into_iter().filter(|n| is_player_name(n)) {
-        if players.len() >= MAX_PLAYERS {
+        if players.len() >= MAX_PLAYERS || signal.stopped() {
             break;
         }
         let owner: zbus::Result<String> = call(
@@ -596,14 +678,16 @@ fn watch(
         if let Ok(owner) = owner {
             activity += 1;
             let mut player = Player::new(name, owner);
-            read_player(conn, &mut player, activity);
+            read_player(signal, conn, &mut player, activity);
             players.push(player);
+            // A hung player further down the list must not hold this one back.
+            publish(shared, snapshot_of(select(&players, None)), published);
         }
     }
 
     let mut selected: Option<String> = None;
     let mut position_read = Instant::now();
-    while !shared.signal.stopped() {
+    while !signal.stopped() {
         let chosen = select(&players, selected.as_deref()).map(|p| p.name.clone());
         let switched = chosen != selected;
         selected = chosen;
@@ -616,7 +700,7 @@ fn watch(
         if let Some(player) = current {
             if switched || (playing && position_read.elapsed() >= POSITION_REFRESH) {
                 position_read = Instant::now();
-                read_position(conn, player);
+                read_position(signal, conn, player);
             }
             publish(shared, snapshot_of(Some(player)), published);
         } else {
@@ -624,51 +708,49 @@ fn watch(
         }
 
         let tick = if playing { PLAYING_TICK } else { IDLE_TICK };
-        let first = match events.recv_timeout(tick) {
-            Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return Err("signal reader ended".into()),
+        let mail = {
+            let mailbox = shared.mailbox();
+            let mut mailbox = shared
+                .mail
+                .wait_timeout_while(mailbox, tick, |m| m.is_empty() && !signal.stopped())
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            std::mem::take(&mut *mailbox)
         };
-        // Handle a burst before publishing once; the bound keeps a flooding player in check.
-        for event in first.into_iter().chain(events.try_iter().take(64)) {
+        if mail.closed {
+            return Err("session bus connection closed".into());
+        }
+        let busy = !mail.is_empty();
+
+        for (name, owner) in mail.owners {
             activity += 1;
-            match event {
-                Event::Wake => {}
-                Event::Closed => return Err("session bus connection closed".into()),
-                Event::Owner { name, owner } => {
-                    if !is_player_name(&name) {
-                        continue;
-                    }
-                    players.retain(|p| p.name != name);
-                    if !owner.is_empty() && players.len() < MAX_PLAYERS {
-                        let mut player = Player::new(name, owner);
-                        read_player(conn, &mut player, activity);
-                        players.push(player);
-                    }
-                }
-                Event::Properties {
-                    sender,
-                    changed,
-                    invalidated,
-                } => {
-                    for player in players.iter_mut().filter(|p| p.owner == sender) {
-                        if invalidated {
-                            read_player(conn, player, activity);
-                        }
-                        if player.apply(&changed, activity) {
-                            read_position(conn, player);
-                        }
-                    }
-                }
-                Event::Seeked {
-                    sender,
-                    position_us,
-                } => {
-                    for player in players.iter_mut().filter(|p| p.owner == sender) {
-                        player.set_position(position_us);
-                    }
+            players.retain(|p| p.name != name);
+            if !owner.is_empty() && players.len() < MAX_PLAYERS {
+                let mut player = Player::new(name, owner);
+                read_player(signal, conn, &mut player, activity);
+                players.push(player);
+            }
+        }
+        for (sender, pending) in mail.senders {
+            for player in players.iter_mut().filter(|p| p.owner == sender) {
+                activity += 1;
+                player.stale |= pending.invalidated;
+                let moved = player.apply(&pending.changed, activity);
+                if let Some(position) = pending.seeked_us {
+                    player.set_position(position);
+                } else if moved && !player.stale {
+                    read_position(signal, conn, player);
                 }
             }
+        }
+        // One read per player however many invalidations arrived, also those owed from before.
+        for player in &mut players {
+            if player.stale {
+                read_player(signal, conn, player, activity);
+            }
+        }
+        if busy {
+            signal.wait(BURST_GAP);
         }
     }
     Ok(())

@@ -66,6 +66,31 @@ fn player_names_and_statuses_are_recognised() {
     assert!((extrapolate_position(10.0, 12.0, 5.0) - 12.0).abs() < 1e-9);
 }
 
+#[test]
+fn a_timeout_quiets_a_player_and_signals_are_merged_per_sender() {
+    let mut p = player("a", MediaPlaybackState::Playing, 1);
+    let timeout: zbus::Result<()> = Err(zbus::Error::InputOutput(Arc::new(
+        std::io::ErrorKind::TimedOut.into(),
+    )));
+    p.called(&timeout);
+    assert!(!p.reachable());
+    assert_eq!(p.quiet, QUIET * 2);
+    p.called(&Ok(()));
+    assert!(p.reachable() && p.quiet == QUIET);
+
+    let mut mail = Mailbox::default();
+    for _ in 0..1000 {
+        mail.sender(":1.5".into()).unwrap().invalidated = true;
+    }
+    assert_eq!(mail.senders.len(), 1);
+    for i in 0..1000 {
+        let _ = mail.sender(format!(":2.{i}"));
+        mail.owner(format!("{PREFIX}{i}"), String::new());
+    }
+    assert_eq!(mail.senders.len(), MAX_PENDING);
+    assert_eq!(mail.owners.len(), MAX_PENDING);
+}
+
 #[derive(Debug, Clone)]
 struct MockState {
     status: String,
@@ -257,4 +282,95 @@ fn missing_bus_reports_nothing_and_stops_promptly() {
     let begin = Instant::now();
     monitor.stop();
     assert!(begin.elapsed() < Duration::from_secs(2));
+}
+
+/// A player that owns its name and never answers a call (it has no object server).
+fn hung(bus: &Bus, name: &str) -> Connection {
+    Builder::address(bus.1.as_str())
+        .unwrap()
+        .name(format!("{PREFIX}{name}"))
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+fn stop_time(monitor: &mut SmtcMediaMonitor) -> Duration {
+    let begin = Instant::now();
+    monitor.stop();
+    begin.elapsed()
+}
+
+#[test]
+fn stop_is_prompt_with_five_hung_players() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("SKIPPED: dbus-daemon is not available");
+        return;
+    };
+    let _players: Vec<Connection> = (0..5).map(|i| hung(&bus, &format!("hung{i}"))).collect();
+    // Stopped during the first calls, and again well into the list.
+    for after in [100, 700] {
+        let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()));
+        std::thread::sleep(Duration::from_millis(after));
+        let took = stop_time(&mut monitor);
+        eprintln!("5 hung players, stop after {after} ms took {took:?}");
+        assert!(took < CALL_TIMEOUT + Duration::from_millis(250), "{took:?}");
+    }
+}
+
+#[test]
+fn flooding_hung_players_neither_delay_stop_nor_starve_a_healthy_one() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("SKIPPED: dbus-daemon is not available");
+        return;
+    };
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let floods: Vec<_> = (0..2)
+        .map(|i| {
+            let conn = hung(&bus, &format!("flood{i}"));
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut sent = 0_u32;
+                while !done.load(Ordering::Acquire) {
+                    zbus::block_on(conn.inner().emit_signal(
+                        None::<&str>,
+                        PATH,
+                        PROPERTIES,
+                        "PropertiesChanged",
+                        &(PLAYER, HashMap::<&str, Value<'_>>::new(), ["Metadata"]),
+                    ))
+                    .unwrap();
+                    sent += 1;
+                    std::thread::sleep(Duration::from_millis(if sent.is_multiple_of(2) {
+                        10
+                    } else {
+                        0
+                    }));
+                }
+            })
+        })
+        .collect();
+    let (healthy, state) = mock(
+        &bus,
+        "healthy",
+        MockState {
+            status: "Playing".into(),
+            title: "Before".into(),
+            position_us: 0,
+        },
+    );
+    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()));
+    until("healthy player among floods", || {
+        monitor.latest().title == "Before"
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    state.lock().unwrap().title = "After".into();
+    let begin = Instant::now();
+    notify(&healthy, "metadata");
+    until("update among floods", || monitor.latest().title == "After");
+    eprintln!("update during flood took {:?}", begin.elapsed());
+    let took = stop_time(&mut monitor);
+    eprintln!("2 flooding hung players, stop took {took:?}");
+    done.store(true, Ordering::Release);
+    floods.into_iter().for_each(|f| f.join().unwrap());
+    assert!(took < CALL_TIMEOUT + Duration::from_millis(250), "{took:?}");
 }

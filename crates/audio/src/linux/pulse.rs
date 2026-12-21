@@ -28,6 +28,8 @@ pub(super) const STREAM_DONT_MOVE: c_int = 0x0200;
 pub(super) const STREAM_PEAK_DETECT: c_int = 0x0800;
 /// `PA_STREAM_ADJUST_LATENCY`.
 pub(super) const STREAM_ADJUST_LATENCY: c_int = 0x2000;
+/// `PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND`: listening must not keep an idle sound card awake.
+pub(super) const STREAM_DONT_INHIBIT_AUTO_SUSPEND: c_int = 0x8000;
 /// Upper bound on connecting and on one introspection request.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Poll step while waiting for a reply.

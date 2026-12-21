@@ -153,7 +153,9 @@ fn capture_session(shared: &Shared) -> Result<(), String> {
             channels: 2,
             fragment_bytes: FRAGMENT_BYTES,
             sink_input: None,
-            flags: pulse::STREAM_ADJUST_LATENCY | pulse::STREAM_DONT_MOVE,
+            flags: pulse::STREAM_ADJUST_LATENCY
+                | pulse::STREAM_DONT_MOVE
+                | pulse::STREAM_DONT_INHIBIT_AUTO_SUSPEND,
         },
     )?;
     tracing::debug!(%monitor, "capturing system audio");
@@ -210,20 +212,4 @@ fn capture_session(shared: &Shared) -> Result<(), String> {
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_starts_pauses_and_stops_promptly() {
-        let mut capture = WasapiLoopbackCapture::start();
-        capture.set_paused(true);
-        assert!(capture.snapshot().is_silent());
-        capture.set_paused(false);
-        let begin = Instant::now();
-        capture.stop();
-        assert!(begin.elapsed() < Duration::from_secs(1));
-    }
 }

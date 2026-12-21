@@ -140,7 +140,8 @@ fn session(signal: &Signal, playing: &AtomicBool) -> Result<(), String> {
                             sink_input: Some(input.index),
                             flags: pulse::STREAM_PEAK_DETECT
                                 | pulse::STREAM_ADJUST_LATENCY
-                                | pulse::STREAM_DONT_MOVE,
+                                | pulse::STREAM_DONT_MOVE
+                                | pulse::STREAM_DONT_INHIBIT_AUTO_SUSPEND,
                         },
                     )
                     .ok()
