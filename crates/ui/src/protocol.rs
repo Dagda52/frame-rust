@@ -1,12 +1,15 @@
-//! Custom `https://frameui.localhost/` protocol serving embedded UI assets and
+//! Custom `https://frameui.localhost/` (Linux: `frameui://localhost/`) protocol serving embedded UI assets and
 //! allow-listed local wallpaper preview images (`preview.gif`, `preview.jpg`, `preview.png`).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
+#[cfg(windows)]
 use std::mem::size_of;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,11 +20,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageReader, Rgb, RgbImage};
+#[cfg(windows)]
 use windows::Win32::Foundation::SIZE;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
@@ -30,19 +36,36 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
     MFVideoFormat_RGB32,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
+#[cfg(windows)]
 use windows::core::{GUID, Interface, PCWSTR};
 use wry::http::{Request, Response, StatusCode, header};
 
 /// Custom scheme registered with `wry` (`https://frameui.localhost/`).
 pub const UI_PROTOCOL_SCHEME: &str = "frameui";
 
+/// Origin of every UI asset and preview URL, in the form WebView2 exposes custom schemes.
+#[cfg(windows)]
+pub const UI_ORIGIN: &str = "https://frameui.localhost";
+
+/// Origin of every UI asset and preview URL, in the form WebKitGTK exposes custom schemes.
+#[cfg(target_os = "linux")]
+pub const UI_ORIGIN: &str = "frameui://localhost";
+
 /// Root URL loaded by the desktop UI WebView2 instance.
+#[cfg(windows)]
 pub const UI_ENTRY_URL: &str = "https://frameui.localhost/index.html";
+
+/// Root URL loaded by the desktop UI WebKitGTK instance.
+#[cfg(target_os = "linux")]
+pub const UI_ENTRY_URL: &str = "frameui://localhost/index.html";
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
@@ -132,10 +155,20 @@ pub fn serve_ui_request(
 }
 
 /// Directory storing on-disk static JPEG grid thumbnails (`%LOCALAPPDATA%\frame-rust\thumbs`).
+#[cfg(windows)]
 fn thumbnail_cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("thumbs")
+}
+
+/// Directory storing on-disk static JPEG grid thumbnails (`%LOCALAPPDATA%\frame-rust\thumbs`).
+///
+/// Linux sibling: the XDG base directory.
+#[cfg(target_os = "linux")]
+fn thumbnail_cache_dir() -> PathBuf {
+    let base = frame_scene::linux_paths::cache_home().unwrap_or_else(std::env::temp_dir);
     base.join("frame-rust").join("thumbs")
 }
 
@@ -165,10 +198,12 @@ pub fn is_video_preview_path(path: &Path) -> bool {
 }
 
 /// RAII guard for per-call COM initialization on the protocol handler thread.
+#[cfg(windows)]
 struct ComInitGuard {
     initialized: bool,
 }
 
+#[cfg(windows)]
 impl ComInitGuard {
     fn init() -> Self {
         // SAFETY: `CoInitializeEx` is safe to call on any thread; `RPC_E_CHANGED_MODE` returns
@@ -180,6 +215,7 @@ impl ComInitGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComInitGuard {
     fn drop(&mut self) {
         if self.initialized {
@@ -192,8 +228,10 @@ impl Drop for ComInitGuard {
 }
 
 /// RAII guard ensuring a GDI `HBITMAP` is released with `DeleteObject`.
+#[cfg(windows)]
 struct OwnedBitmap(HBITMAP);
 
+#[cfg(windows)]
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -205,9 +243,11 @@ impl Drop for OwnedBitmap {
     }
 }
 
+#[cfg(windows)]
 /// RAII guard ensuring a memory `HDC` is released with `DeleteDC`.
 struct OwnedDc(HDC);
 
+#[cfg(windows)]
 impl Drop for OwnedDc {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -220,8 +260,10 @@ impl Drop for OwnedDc {
 }
 
 /// RAII guard pairing `MFStartup` with `MFShutdown`.
+#[cfg(windows)]
 struct MfInitGuard;
 
+#[cfg(windows)]
 impl MfInitGuard {
     fn start() -> Option<Self> {
         // SAFETY: `MFStartup(MF_VERSION, MFSTARTUP_LITE)` initializes Media Foundation ref-counted.
@@ -231,6 +273,7 @@ impl MfInitGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for MfInitGuard {
     fn drop(&mut self) {
         // SAFETY: Paired with a successful `MFStartup` above.
@@ -240,6 +283,7 @@ impl Drop for MfInitGuard {
     }
 }
 
+#[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -247,6 +291,7 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 /// Extracts a video cover frame via Windows Shell (`IShellItemImageFactory::GetImage`),
 /// leveraging OS codecs and Explorer's thumbnail pipeline with zero external DLLs.
 fn extract_video_frame_shell(path: &Path) -> Option<RgbImage> {
@@ -331,6 +376,7 @@ fn extract_video_frame_shell(path: &Path) -> Option<RgbImage> {
     Some(rgb)
 }
 
+#[cfg(windows)]
 /// Fallback native video cover frame extractor via Windows Media Foundation (`IMFSourceReader`),
 /// ensuring local `.mp4`/`.mov`/`.wmv` covers still generate even when Explorer thumbnails are
 /// disabled or when open-GOP MP4s have an empty `stss` sync-sample table (`stss count=0`).
@@ -342,6 +388,7 @@ fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
         .or_else(|| extract_video_frame_mf_at(path, None))
 }
 
+#[cfg(windows)]
 fn extract_video_frame_mf_at(path: &Path, seek_hns: Option<i64>) -> Option<RgbImage> {
     let _com = ComInitGuard::init();
     let _mf = MfInitGuard::start()?;
@@ -525,9 +572,13 @@ fn extract_video_frame_mf_at(path: &Path, seek_hns: Option<i64>) -> Option<RgbIm
 fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
     static WORKER_THUMB_LOCK: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    #[cfg(windows)]
     let worker = crate::supervisor::resolve_worker_executable();
+    #[cfg(target_os = "linux")]
+    let worker = crate::linux::process::resolve_worker_executable();
     if !worker.is_file() {
         return None;
     }
@@ -541,18 +592,28 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
 
     let _guard = WORKER_THUMB_LOCK.lock().ok()?;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = TempFileGuard(
-        std::env::temp_dir().join(format!("frame_ui_vthumb_{}_{seq}.jpg", std::process::id())),
-    );
+    #[cfg(windows)]
+    let tmp_dir = std::env::temp_dir();
+    // Not the shared `/tmp`: a predictable name there could be pre-planted as a symlink.
+    #[cfg(target_os = "linux")]
+    let tmp_dir = {
+        let dir = thumbnail_cache_dir();
+        fs::create_dir_all(&dir).ok()?;
+        dir
+    };
+    let tmp =
+        TempFileGuard(tmp_dir.join(format!("frame_ui_vthumb_{}_{seq}.jpg", std::process::id())));
 
-    let mut child = Command::new(&worker)
+    let mut command = Command::new(&worker);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
         .arg("video-thumb")
         .arg(path)
         .arg(&tmp.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
 
@@ -589,9 +650,12 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
 }
 
 fn build_video_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(windows)]
     let rgb = extract_video_frame_shell(path)
         .or_else(|| extract_video_frame_mf(path))
         .or_else(|| extract_video_frame_worker(path))?;
+    #[cfg(target_os = "linux")]
+    let rgb = extract_video_frame_worker(path)?;
     let dyn_img = DynamicImage::ImageRgb8(rgb);
     let resized = if dyn_img.width() > 480 || dyn_img.height() > 270 {
         dyn_img.thumbnail(480, 270).to_rgb8()

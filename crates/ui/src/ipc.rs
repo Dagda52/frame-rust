@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogItem;
+use crate::protocol::UI_ORIGIN;
 use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
@@ -723,13 +724,13 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
     match stamp {
         Some(v) => (
-            format!("https://frameui.localhost/preview/{key}?v={v}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb&v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb&v={v}"),
             is_animated,
         ),
         None => (
-            format!("https://frameui.localhost/preview/{key}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb"),
+            format!("{UI_ORIGIN}/preview/{key}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb"),
             is_animated,
         ),
     }

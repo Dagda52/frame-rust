@@ -5,33 +5,27 @@
 
 #[cfg(windows)]
 pub mod app;
-#[cfg(windows)]
 pub mod archive;
 #[cfg(windows)]
 pub mod autostart;
-#[cfg(windows)]
 pub mod catalog;
 #[cfg(windows)]
 pub mod hotkeys;
-#[cfg(windows)]
 pub mod i18n;
 #[cfg(windows)]
 pub mod instance;
 #[cfg(windows)]
 pub mod ipc;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod protocol;
-#[cfg(windows)]
 pub mod sources;
 #[cfg(windows)]
 pub mod supervisor;
-#[cfg(windows)]
 pub mod updater;
 #[cfg(windows)]
 pub mod window;
-#[cfg(windows)]
 pub mod workshop;
-#[cfg(windows)]
 pub mod youtube;
 
 /// Returns the per-user diagnostics log directory (`%LOCALAPPDATA%\frame-rust\logs`).
