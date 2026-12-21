@@ -572,7 +572,11 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         if !logged_hwdec && revealed && start.elapsed() >= Duration::from_secs(3) {
             for (name, player) in &players {
                 let st = player.query_stats();
-                if st.video_width.is_some() || start.elapsed() >= Duration::from_secs(8) {
+                // Linux prints only once a size is known: after a refresh that never played,
+                // the elapsed time is long past and the line would claim `0x0` is playing.
+                if st.video_width.is_some()
+                    || (cfg!(windows) && start.elapsed() >= Duration::from_secs(8))
+                {
                     logged_hwdec = true;
                     eprintln!(
                         "Stream playing [{name}] yt-{}: {}x{} @ {:.0}fps codec={} proto={} hwdec={} vo={}",
