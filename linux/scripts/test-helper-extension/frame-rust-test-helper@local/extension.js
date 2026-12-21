@@ -24,6 +24,7 @@ const XML = `<node><interface name="${NAME}">
   <method name="Move"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
   <method name="Window"><arg type="s" direction="in" name="title"/><arg type="s" direction="in" name="action"/><arg type="i" direction="in" name="monitor"/></method>
   <method name="ShowDesktop"/>
+  <method name="Stack"><arg type="s" direction="out" name="json"/></method>
   <method name="Lock"/><method name="Unlock"/><method name="ShowOverview"/><method name="HideOverview"/>
 </interface></node>`;
 const STATE_TYPE = '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})';
@@ -36,6 +37,8 @@ export default class FrameRustTestHelper extends Extension {
             return;
         }
         global.context.unsafe_mode = true;
+        this._restacked = 0;
+        this._restackedId = global.display.connect('restacked', () => this._restacked++);
         this._dbus = Gio.DBusExportedObject.wrapJSObject(XML, this);
         this._dbus.export(Gio.DBus.session, PATH);
         this._busId = Gio.bus_own_name_on_connection(Gio.DBus.session, NAME,
@@ -43,6 +46,9 @@ export default class FrameRustTestHelper extends Extension {
     }
 
     disable() {
+        if (this._restackedId)
+            global.display.disconnect(this._restackedId);
+        this._restackedId = 0;
         this._dbus?.unexport();
         this._dbus = null;
         if (this._busId)
@@ -75,6 +81,29 @@ export default class FrameRustTestHelper extends Extension {
                 .filter(w => !w.skip_taskbar).map(w => w.get_title()),
             running_apps: Shell.AppSystem.get_default().get_running().length,
             monitors: Main.layoutManager.monitors.map(m => [m.x, m.y, m.width, m.height]),
+        });
+    }
+
+    // Window actors bottom to top (paint order), with Mutter's own stacking order and layer.
+    Stack() {
+        const actors = global.get_window_actors();
+        const sorted = global.display.sort_windows_by_stacking(actors.map(a => a.meta_window));
+        const windows = actors.map(a => {
+            const w = a.meta_window;
+            const r = w.get_frame_rect();
+            return {
+                title: w.get_title(), wm_class: w.get_wm_class(), type: w.get_window_type(),
+                layer: w.get_layer(), stacking: sorted.indexOf(w), monitor: w.get_monitor(),
+                rect: [r.x, r.y, r.width, r.height], skip_taskbar: w.skip_taskbar,
+                minimized: w.minimized, visible: a.visible, focus: w.has_focus(),
+                above: w.is_above(), sticky: w.is_on_all_workspaces(),
+                parent: a.get_parent()?.constructor?.name ?? null,
+            };
+        });
+        return JSON.stringify({
+            windows, restacked: this._restacked,
+            extensions: Main.extensionManager.getUuids().filter(
+                u => Main.extensionManager.lookup(u)?.state === 1),
         });
     }
 
