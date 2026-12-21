@@ -60,7 +60,7 @@ else
 fi
 # Libraries loaded at run time (dlopen), which dpkg-shlibdeps cannot see.
 for dep in libc6 libmpv2 libwebkit2gtk-4.1-0 libasound2t64 libvulkan1 \
-    "mesa-vulkan-drivers | vulkan-icd" libegl1 libwayland-client0 libwayland-egl1; do
+    "mesa-vulkan-drivers | vulkan-icd" libegl1 libwayland-client0 libwayland-egl1 ca-certificates; do
     [[ ", $depends" == *", ${dep} "* || ", $depends," == *", ${dep},"* ]] && continue
     depends="${depends:+$depends, }$dep"
 done
