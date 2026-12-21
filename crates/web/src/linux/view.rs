@@ -277,6 +277,10 @@ impl WebWallpaperView {
             !config.high_perf_gpu,
         );
 
+        // Fails, before any window exists, when the sandbox cannot start.
+        let assets = AssetServer::shared(&config.root_dir)?;
+        let seed = seed_view(assets.id())?;
+
         let dpi_scale = config.dpi_scale.max(0.5);
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title(&format!("frame-rust-wallpaper@{}", target.connector));
@@ -293,7 +297,6 @@ impl WebWallpaperView {
             layer::make_background(&window, gdk_monitor_at(target.logical_origin).as_ref())?;
         }
 
-        let assets = AssetServer::shared(&config.root_dir)?;
         let origin = assets.origin();
         let preload_js = only_on_origin(
             origin.trim_end_matches('/'),
@@ -302,7 +305,6 @@ impl WebWallpaperView {
         let page: Arc<PageState> = Arc::default();
         let page_sink = Arc::clone(&page);
         let ipc_origin = origin.clone();
-        let seed = seed_view(assets.id());
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::default();
         let ipc_sink = Arc::clone(&ipc_inbox);
@@ -719,8 +721,9 @@ fn harden(
         true
     });
     // Keeps the current page instead of WebKit's error page when a load is refused.
-    view.connect_load_failed(|_, _, uri, error| {
-        tracing::debug!(uri, error = %error, "web wallpaper load failed");
+    view.connect_load_failed(|_, _, _uri, error| {
+        // The URI is not logged: the entry URL carries the server's token.
+        tracing::debug!(error = %error, "web wallpaper load failed");
         true
     });
     let home = entry_url.clone();

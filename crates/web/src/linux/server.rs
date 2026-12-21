@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,7 @@ use crate::protocol::{guess_mime_type, percent_decode};
 const AUTH_PREFIX: &str = "/__frame_auth/";
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Returns the stable identifier of a wallpaper folder: `w` and 128 bits of the SHA-256 of its
 /// canonical path, usable as a DNS label and a directory name.
@@ -157,18 +158,23 @@ impl Drop for AssetServer {
 
 /// Returns `true` if every address of `name` is a loopback address the server listens on.
 fn resolves_to_loopback(name: &str, has_v6: bool) -> bool {
-    let Ok(addresses) = (name, 80).to_socket_addrs() else {
-        return false;
-    };
-    let mut reachable = false;
+    (name, 80)
+        .to_socket_addrs()
+        .is_ok_and(|addresses| all_served(addresses.map(|a| a.ip()), has_v6))
+}
+
+/// A browser may use any of `addresses`, so one that somebody else could be listening on (`::1`
+/// without our IPv6 listener) rules the name out.
+fn all_served(addresses: impl IntoIterator<Item = IpAddr>, has_v6: bool) -> bool {
+    let mut any = false;
     for address in addresses {
-        match address.ip() {
-            IpAddr::V4(Ipv4Addr::LOCALHOST) => reachable = true,
-            IpAddr::V6(Ipv6Addr::LOCALHOST) => reachable |= has_v6,
+        match address {
+            IpAddr::V4(Ipv4Addr::LOCALHOST) => any = true,
+            IpAddr::V6(Ipv6Addr::LOCALHOST) if has_v6 => any = true,
             _ => return false,
         }
     }
-    reachable
+    any
 }
 
 fn accept_loop(listener: &TcpListener, site: &Arc<Site>, stop: &AtomicBool) {
@@ -353,12 +359,14 @@ fn respond(stream: &mut TcpStream, status: &str, extra: &str, length: u64) -> io
 }
 
 fn serve(mut stream: TcpStream, site: &Site) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(HEAD_DEADLINE))?;
+    let started = Instant::now();
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         let read = stream.read(&mut chunk)?;
-        if read == 0 || head.len() > MAX_HEAD_BYTES {
+        // The deadline covers the whole head, so a trickling client cannot keep its slot.
+        if read == 0 || head.len() > MAX_HEAD_BYTES || started.elapsed() > HEAD_DEADLINE {
             return Ok(());
         }
         head.extend_from_slice(&chunk[..read]);
@@ -493,6 +501,43 @@ mod tests {
             assert!(send(&server, host, "/a%20b.txt", &cookie).starts_with("HTTP/1.1 403"));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_ipv6_loopback_we_do_not_own_rules_the_name_out() {
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert!(all_served([v4], false));
+        assert!(all_served([v6, v4], true));
+        assert!(!all_served([v6, v4], false), "::1 resolved, no v6 listener");
+        assert!(!all_served([v6], false));
+        assert!(!all_served(
+            [v4, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+            true
+        ));
+        assert!(!all_served([], true));
+    }
+
+    #[test]
+    fn refuses_other_methods_and_stops_with_the_last_holder() {
+        let root = std::env::temp_dir().join(format!("frame_web_stop_{}", std::process::id()));
+        fs::create_dir_all(&root).expect("create root");
+        let server = AssetServer::shared(&root).expect("server");
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+            server.host, server.port
+        )
+        .expect("send");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read");
+        assert!(out.starts_with("HTTP/1.1 405"), "{out}");
+        assert!(!out.contains("Access-Control"));
+        drop(server);
+        assert!(TcpStream::connect(address).is_err(), "still listening");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
