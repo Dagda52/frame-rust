@@ -17,6 +17,13 @@ cargo xtask ci
 For experimental Linux headless development, see [Linux setup](docs/linux.md).
 On Linux, `cargo xtask ci` runs Clippy and tests for the supported packages using the committed lockfile. The Windows-only UI and web crates remain workspace members.
 
+## Pull Request Workflow
+
+- **Fork and branch:** Fork this repository and open a dedicated feature branch (`fix/...` or `feat/...`) in your fork rather than committing directly to `main`.
+- **Coordinate larger changes:** Comment on the relevant issue before starting substantial work so two people do not duplicate effort.
+- **Stay up to date:** Rebase or merge the latest `main` and run `cargo xtask ci` before opening or updating a PR.
+- **Allow maintainer edits:** Keep *"Allow edits by maintainers"* checked on your PR so small merge conflicts can be resolved cleanly.
+
 ## Important Rules
 
 - **Clean-room implementations only:** Do not copy or port code from GPL-licensed projects (such as `linux-wallpaperengine`) or disassemble/patch third-party binaries. `frame-rust` is dual-licensed under `MIT OR Apache-2.0`.
