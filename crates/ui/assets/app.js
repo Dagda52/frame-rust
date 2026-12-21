@@ -141,6 +141,17 @@
     return key ? t(key, value) : (value || "");
   }
 
+  // Labels of the properties written into generated project.json files.
+  const PROP_LABEL_KEYS = {
+    "Background Color": "prop.backgroundColor",
+    "Background Image": "prop.backgroundImage",
+  };
+
+  function propLabel(value) {
+    const key = PROP_LABEL_KEYS[value];
+    return key ? t(key, value) : (value || "");
+  }
+
   function sourceLabel(value) {
     const key = SOURCE_KEYS[value];
     return key ? t(key, value) : (value || "");
@@ -258,6 +269,8 @@
       i18n.translations = null;
       document.documentElement.lang = DEFAULT_LANGUAGE;
       applyTranslations();
+      // The filter checkboxes are built from script, so data-i18n does not reach them.
+      buildFilterDrawers();
       if (state.settings) renderAll();
       return;
     }
@@ -267,6 +280,8 @@
     i18n.language = target;
     i18n.translations = catalog;
     applyTranslations();
+    // The filter checkboxes are built from script, so data-i18n does not reach them.
+    buildFilterDrawers();
     if (state.settings) renderAll();
   }
 
@@ -2132,7 +2147,7 @@
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
-    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    document.getElementById("ws-insp-type").textContent = typeLabel(item.wallpaperType);
     const resEl = document.getElementById("ws-insp-res");
     if (item.resolution) {
       resEl.hidden = false;
@@ -2477,7 +2492,7 @@
       if (prop.propType === "text") {
         const h = document.createElement("div");
         h.className = "prop-heading";
-        h.textContent = prop.label;
+        h.textContent = propLabel(prop.label);
         list.appendChild(h);
         continue;
       }
@@ -2491,7 +2506,7 @@
 
       const lbl = document.createElement("div");
       lbl.className = "prop-label";
-      lbl.textContent = prop.label;
+      lbl.textContent = propLabel(prop.label);
       lbl.title = prop.key;
       row.appendChild(lbl);
 
@@ -4154,9 +4169,9 @@
       const resTag = tel && tel.height ? ` ${tel.height}p` : "";
       pillText.textContent = `↓ ${formatNetRate(curBps)}${resTag} · ${formatNetBytes(totalSession)}`;
     } else if (totalSession > 0) {
-      pillText.textContent = `Net: ${formatNetBytes(totalSession)}`;
+      pillText.textContent = t("net.total", "Net: {bytes}", { bytes: formatNetBytes(totalSession) });
     } else {
-      pillText.textContent = "Net: Idle";
+      pillText.textContent = t("net.idle", "Net: Idle");
     }
 
     if (!netMon.open) return;
@@ -4168,7 +4183,7 @@
     document.getElementById("net-stream-total").textContent = tel ? formatNetBytes(tel.sessionBytes) : "0 MB";
     document.getElementById("net-stream-time").textContent = tel
       ? `${tel.paused ? "Paused · " : tel.isLive ? "LIVE · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
-      : "Idle";
+      : t("status.idle", "Idle");
     document.getElementById("net-session-total").textContent = formatNetBytes(totalSession);
     document.getElementById("net-dl-sub").textContent = netMon.dlSessionBytes > 0
       ? `Downloads: ${formatNetBytes(netMon.dlSessionBytes)}`
