@@ -340,7 +340,11 @@ fn flooding_hung_players_neither_delay_stop_nor_starve_a_healthy_one() {
                     ))
                     .unwrap();
                     sent += 1;
-                    std::thread::sleep(Duration::from_millis(if sent % 2 == 0 { 10 } else { 0 }));
+                    std::thread::sleep(Duration::from_millis(if sent.is_multiple_of(2) {
+                        10
+                    } else {
+                        0
+                    }));
                 }
             })
         })
