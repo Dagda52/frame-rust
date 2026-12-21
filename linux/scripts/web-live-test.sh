@@ -41,7 +41,7 @@ python3 -I - "$WORK" >"$WORK/port" <<'PY' &
 import functools, http.server, ssl, sys
 work = sys.argv[1]
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=work + "/site")
-handler.log_message = lambda *a: None
+http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(work + "/cert.pem", work + "/key.pem")

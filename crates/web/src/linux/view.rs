@@ -12,7 +12,9 @@ use gtk::prelude::*;
 use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
 use webkit2gtk::{
-    HardwareAccelerationPolicy, LoadEvent, PermissionRequestExt, SettingsExt, WebViewExt,
+    HardwareAccelerationPolicy, LoadEvent, PermissionRequestExt, PolicyDecisionExt,
+    PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, SettingsExt,
+    URIResponseExt, WebViewExt,
 };
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
@@ -691,21 +693,45 @@ fn harden(
     if !config.devtools {
         view.connect_context_menu(|_, _, _, _| true);
     }
-    // `load-changed` reports the top-level page only, so iframes stay free to load.
+    // Only the top-level page is restricted; iframes stay free to load. The response decision is
+    // the one hook that says which frame it is for, and it precedes the commit.
+    let policy_origin = origin.clone();
+    view.connect_decide_policy(move |_, decision, kind| {
+        let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
+            return false;
+        };
+        if kind != PolicyDecisionType::Response || !response.is_main_frame_main_resource() {
+            return false;
+        }
+        let uri = response
+            .response()
+            .and_then(|r| r.uri())
+            .unwrap_or_default();
+        if navigation_allowed(&uri, &policy_origin, allow_redirects) {
+            return false;
+        }
+        tracing::warn!(
+            uri = %uri,
+            allow_redirects,
+            "blocked a web wallpaper from leaving its own pages"
+        );
+        decision.ignore();
+        true
+    });
+    // Keeps the current page instead of WebKit's error page when a load is refused.
+    view.connect_load_failed(|_, _, uri, error| {
+        tracing::debug!(uri, error = %error, "web wallpaper load failed");
+        true
+    });
+    let home = entry_url.clone();
     view.connect_load_changed(move |view, event| {
         let Some(uri) = view.uri() else {
             return;
         };
-        if !navigation_allowed(&uri, &origin, allow_redirects) {
-            tracing::warn!(
-                uri = %uri,
-                allow_redirects,
-                "blocked a web wallpaper from leaving its own pages"
-            );
-            view.stop_loading();
-            if event == LoadEvent::Committed {
-                view.load_uri("about:blank");
-            }
+        // Backstop for documents that have no response to decide on.
+        if event == LoadEvent::Committed && !navigation_allowed(&uri, &origin, allow_redirects) {
+            tracing::warn!(uri = %uri, "a disallowed page was committed; going back");
+            view.load_uri(&home);
         } else if event == LoadEvent::Finished && uri.starts_with("https://") {
             // A remote page cannot report over IPC.
             page.presented.store(true, Ordering::Release);
