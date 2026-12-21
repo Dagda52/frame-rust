@@ -2581,6 +2581,8 @@
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
     const pauseBatteryEl = document.getElementById("set-pause-battery");
     if (pauseBatteryEl) pauseBatteryEl.checked = Boolean(state.settings.pauseOnBattery);
+    const pauseFreeMemEl = document.getElementById("set-pause-free-mem");
+    if (pauseFreeMemEl) pauseFreeMemEl.checked = Boolean(state.settings.pauseFreeMemory);
     const muteOtherEl = document.getElementById("set-mute-other-audio");
     if (muteOtherEl) muteOtherEl.checked = Boolean(state.settings.muteOnOtherAudio);
     const hotkeysEl = document.getElementById("set-global-hotkeys");
@@ -3707,6 +3709,7 @@
         pause_on_maximized: document.getElementById("set-pause-max").checked,
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         pause_on_battery: document.getElementById("set-pause-battery").checked,
+        pause_free_memory: Boolean(document.getElementById("set-pause-free-mem") && document.getElementById("set-pause-free-mem").checked),
         mute_on_other_audio: document.getElementById("set-mute-other-audio").checked,
         default_monitor: (document.getElementById("set-default-monitor") && document.getElementById("set-default-monitor").value) || "default",
         global_hotkeys_enabled: document.getElementById("set-global-hotkeys").checked,

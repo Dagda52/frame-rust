@@ -134,6 +134,10 @@ pub struct AppSettings {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power (`ACLineStatus == 0`), even without Battery Saver.
     pub pause_on_battery: bool,
+    /// Unload scene GPU resources (`wgpu` textures, render targets, swapchain) after 2s of pause
+    /// to return VRAM to idle for fullscreen games ("Stop (free memory)" mode, issue #27).
+    #[serde(default)]
+    pub pause_free_memory: bool,
     /// Automatically mute wallpaper audio whenever another application is actively playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
@@ -216,6 +220,7 @@ impl Default for AppSettings {
             pause_on_maximized: true,
             pause_on_battery_saver: true,
             pause_on_battery: false,
+            pause_free_memory: false,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
             default_monitor: "default".to_string(),

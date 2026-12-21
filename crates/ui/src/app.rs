@@ -539,8 +539,10 @@ impl UiApp {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
         }
-        // Sync displayed auto-start toggle with live HKCU Run registry state (read-only).
-        settings.start_with_windows = crate::autostart::is_autostart_enabled();
+        // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state,
+        // self-healing stale `.exe` paths if the user moved or upgraded frame-rust.
+        settings.start_with_windows =
+            crate::autostart::reconcile_autostart_on_launch(settings.start_with_windows);
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
         let supervisor = WallpaperSupervisor::new();
@@ -1073,9 +1075,9 @@ impl UiApp {
                 if status.last_error.is_some()
                     && self.config.auto_resume
                     && !self.settings.monitors.is_empty()
-                    && started.elapsed() < Duration::from_secs(20)
+                    && started.elapsed() < Duration::from_secs(45)
                     && self.pending_auto_resume.is_none()
-                    && self.auto_resume_retries_used < 4
+                    && self.auto_resume_retries_used < 5
                     && status.worker_count == 0
                 {
                     self.auto_resume_retries_used += 1;
@@ -1983,6 +1985,7 @@ impl UiApp {
                 pause_on_maximized,
                 pause_on_battery_saver,
                 pause_on_battery,
+                pause_free_memory,
                 mute_on_other_audio,
                 display_mode,
                 default_monitor,
@@ -2030,6 +2033,9 @@ impl UiApp {
                 self.settings.pause_on_battery_saver = pause_on_battery_saver;
                 if let Some(pb) = pause_on_battery {
                     self.settings.pause_on_battery = pb;
+                }
+                if let Some(pfm) = pause_free_memory {
+                    self.settings.pause_free_memory = pfm;
                 }
                 if let Some(mo) = mute_on_other_audio {
                     self.settings.mute_on_other_audio = mo;

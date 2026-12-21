@@ -344,6 +344,8 @@
   "settings.particleDensity": "粒子密度",
   "settings.pauseBattery": "使用电池供电时暂停",
   "settings.pauseBatterySaver": "使用节电模式时暂停",
+  "settings.pauseFreeMemory": "暂停时释放显存",
+  "settings.pauseFreeMemoryDesc": "暂停 2 秒后卸载场景纹理与交换链，为游戏腾出全部显存",
   "settings.pauseFullscreen": "全屏应用时暂停",
   "settings.pauseFullscreenDesc": "按显示器生效",
   "settings.pauseMaximized": "窗口最大化时暂停",

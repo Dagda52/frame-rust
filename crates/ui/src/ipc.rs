@@ -162,6 +162,9 @@ pub enum UiRequest {
         /// Pause whenever running on laptop battery power.
         #[serde(default)]
         pause_on_battery: Option<bool>,
+        /// Unload scene GPU textures and swapchains while paused to free VRAM (#27).
+        #[serde(default)]
+        pause_free_memory: Option<bool>,
         /// Automatically mute wallpaper audio when another application plays audio.
         #[serde(default)]
         mute_on_other_audio: Option<bool>,
@@ -553,6 +556,8 @@ pub struct UiSettingsDto {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power.
     pub pause_on_battery: bool,
+    /// Unload scene GPU memory while paused ("Stop (free memory)").
+    pub pause_free_memory: bool,
     /// Automatically mute wallpaper audio when another app is playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, `"span"`).
@@ -609,6 +614,7 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_maximized: s.pause_on_maximized,
             pause_on_battery_saver: s.pause_on_battery_saver,
             pause_on_battery: s.pause_on_battery,
+            pause_free_memory: s.pause_free_memory,
             mute_on_other_audio: s.mute_on_other_audio,
             display_mode: s.display_mode.clone(),
             default_monitor: s.resolved_default_monitor().to_string(),

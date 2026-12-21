@@ -578,6 +578,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         None
     };
     let mut manual_paused = false;
+    let free_vram_on_pause = saved_settings.pause_free_memory;
+    let mut paused_since: Option<Instant> = None;
+    let mut bundle_opt: Option<SceneRenderBundle> = Some(bundle);
     let start = Instant::now();
     let mut sim_time_sec = 0.0f32;
     let mut last_sim_tick: Option<Instant> = None;
@@ -595,7 +598,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
     // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
     // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
-    if !synthetic && bundle.renderer.needs_pointer_buttons() {
+    if !synthetic
+        && bundle_opt
+            .as_ref()
+            .is_some_and(|b| b.renderer.needs_pointer_buttons())
+    {
         let _ = host.enable_raw_mouse_input_now();
     }
     // Clear any latched primary-button state from before the wallpaper started.
@@ -655,15 +662,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                             if let Some(ref mut sp) = sound_player {
                                 sp.stop();
                             }
-                            drop(bundle);
-                            bundle = SceneRenderBundle::build(
+                            drop(bundle_opt.take());
+                            let mut rebuilt = SceneRenderBundle::build(
                                 &host,
                                 gpu_cfg,
                                 &scene_path,
                                 we_assets.as_deref(),
                                 preset_dir.as_deref(),
                             )?;
-                            let specs = bundle.renderer.take_sound_specs();
+                            let specs = rebuilt.renderer.take_sound_specs();
                             sound_player = (!specs.is_empty()).then(|| {
                                 SceneSoundPlayer::start(
                                     specs,
@@ -671,6 +678,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                     manual_paused,
                                 )
                             });
+                            bundle_opt = Some(rebuilt);
                             media_rev = 0;
                             static_frame_painted = false;
                         }
@@ -693,13 +701,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 break 'run_loop;
             }
             if !ev.topology_diff.is_empty() || ev.explorer_reattached {
-                bundle.sync_with_host(&host)?;
+                if let Some(ref mut b) = bundle_opt {
+                    b.sync_with_host(&host)?;
+                }
                 static_frame_painted = false;
             }
-            if bundle.gpu.is_device_lost() {
+            if bundle_opt.as_ref().is_some_and(|b| b.gpu.is_device_lost()) {
                 println!("GPU device lost detected; recreating scene GPU context...");
-                drop(bundle);
-                bundle = SceneRenderBundle::build(
+                drop(bundle_opt.take());
+                let mut rebuilt = SceneRenderBundle::build(
                     &host,
                     gpu_cfg,
                     &scene_path,
@@ -707,18 +717,21 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     preset_dir.as_deref(),
                 )?;
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
-                let _ = bundle.renderer.take_sound_specs();
+                let _ = rebuilt.renderer.take_sound_specs();
+                bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
             }
             if manual_paused || ev.all_monitors_paused() {
+                let since = *paused_since.get_or_insert(now);
                 if !windows_revealed {
                     // Paint one initial frame even if another window is maximized so the
                     // replacement wallpaper is already visible underneath before retiring the old worker.
-                    for win in host.windows() {
-                        let dev = &win.monitor().device_name;
-                        if let Some(surf) = bundle.surfaces.get(dev) {
-                            let _ =
-                                surf.render_scene_frame(&bundle.gpu, &bundle.renderer, 0.0, None);
+                    if let Some(ref b) = bundle_opt {
+                        for win in host.windows() {
+                            let dev = &win.monitor().device_name;
+                            if let Some(surf) = b.surfaces.get(dev) {
+                                let _ = surf.render_scene_frame(&b.gpu, &b.renderer, 0.0, None);
+                            }
                         }
                     }
                     host.reveal_windows();
@@ -738,8 +751,23 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     if let Some(ref audio) = audio_capture {
                         audio.set_paused(true);
                     }
-                    bundle.renderer.run_script_gc();
-                    bundle.gpu.wait_idle();
+                    if let Some(ref b) = bundle_opt {
+                        b.renderer.run_script_gc();
+                        b.gpu.wait_idle();
+                    }
+                    trim_process_working_set();
+                }
+                // "Stop (free memory)" mode (#27): after 2s of continuous pause, drop the entire
+                // GPU bundle (surfaces, textures, render targets, wgpu device) to free 100% of VRAM.
+                if free_vram_on_pause
+                    && bundle_opt.is_some()
+                    && since.elapsed() >= Duration::from_secs(2)
+                {
+                    println!(
+                        "Free-memory pause mode: unloading scene GPU resources after 2s pause..."
+                    );
+                    bundle_opt = None;
+                    static_frame_painted = false;
                     trim_process_working_set();
                 }
                 if let Some(ref mut sp) = sound_player {
@@ -753,12 +781,30 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
             if was_all_paused {
                 was_all_paused = false;
+                paused_since = None;
                 static_frame_painted = false;
+                if bundle_opt.is_none() {
+                    println!("Resuming from free-memory pause: rebuilding scene GPU bundle...");
+                    let mut rebuilt = SceneRenderBundle::build(
+                        &host,
+                        gpu_cfg,
+                        &scene_path,
+                        we_assets.as_deref(),
+                        preset_dir.as_deref(),
+                    )?;
+                    let _ = rebuilt.renderer.take_sound_specs();
+                    bundle_opt = Some(rebuilt);
+                    media_rev = 0;
+                }
                 if let Some(ref audio) = audio_capture {
                     audio.set_paused(false);
                 }
             }
-            if static_frame_painted && bundle.renderer.is_strictly_static() {
+            if static_frame_painted
+                && bundle_opt
+                    .as_ref()
+                    .is_some_and(|b| b.renderer.is_strictly_static())
+            {
                 if let Some(ref mut sp) = sound_player {
                     let other_audio_active = other_audio_mon
                         .as_ref()
@@ -784,6 +830,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
         };
 
+        let Some(bundle) = bundle_opt.as_mut() else {
+            continue;
+        };
         let other_audio_active = other_audio_mon
             .as_ref()
             .is_some_and(OtherAudioMonitor::is_other_app_playing);
@@ -930,7 +979,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     }
     // Explicit teardown ordering: drop tray & wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
     drop(tray);
-    drop(bundle);
+    drop(bundle_opt);
     drop(host);
 
     println!(
