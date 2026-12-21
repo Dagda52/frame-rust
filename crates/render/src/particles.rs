@@ -83,9 +83,20 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
     let z_len = length(u.model[2].xyz);
     let quad_scale = select(1.0, z_len, z_len > 1e-5);
-    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), inst.pos_rot.w > 0.5);
+    let is_trail = inst.pos_rot.w > 0.5;
+    let is_rope = inst.pos_rot.w >= 1.5;
+    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), is_trail);
+    // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
+    // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
+    // segments join seamlessly with zero staircase steps.
+    let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
+    let seg_width = select(
+        inst.axis_size.z,
+        inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
+        is_rope,
+    );
     let right = vec2<f32>(dir.y, -dir.x);
-    let offset_2d = right * (c.x * inst.axis_size.z * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
+    let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
     let world_pos = vec3<f32>(
         world_center.x + offset_2d.x,
         world_center.y + offset_2d.y,
@@ -181,9 +192,20 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
     let z_len = length(u.model[2].xyz);
     let quad_scale = select(1.0, z_len, z_len > 1e-5);
-    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), inst.pos_rot.w > 0.5);
+    let is_trail = inst.pos_rot.w > 0.5;
+    let is_rope = inst.pos_rot.w >= 1.5;
+    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), is_trail);
+    // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
+    // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
+    // segments join seamlessly with zero staircase steps.
+    let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
+    let seg_width = select(
+        inst.axis_size.z,
+        inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
+        is_rope,
+    );
     let right = vec2<f32>(dir.y, -dir.x);
-    let offset_2d = right * (c.x * inst.axis_size.z * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
+    let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
     let world_pos = vec3<f32>(
         world_center.x + offset_2d.x,
         world_center.y + offset_2d.y,
@@ -2057,10 +2079,13 @@ impl ParticleLayer {
             for (seg_idx, pair) in particles.windows(2).enumerate() {
                 let (p0, p1) = (&pair[0], &pair[1]);
                 let alpha = (p0.alpha + p1.alpha) * 0.5;
-                // Match `RopeTrail`'s full `p.size` cross-width so tapering `sizechange` ribbons
-                // render with authentic WE thickness rather than hairlines.
-                let width = (p0.size + p1.size) * 0.5;
-                if alpha <= 0.001 || width <= 1e-4 {
+                // In WE's `rope` renderer, `size` is the ribbon radius (half-width), so each end
+                // spans `w0 = 2 * p0.size` -> `w1 = 2 * p1.size` as a smoothly tapered trapezoid.
+                // Note: `particles` is ordered oldest-first (`p0` older/tip, `p1` newer/base),
+                // and `dir` points `p0 -> p1` (`c.y = -0.5` is `p0`, `c.y = +0.5` is `p1`).
+                let w0 = (p0.size * 1.4).max(1e-3);
+                let w1 = (p1.size * 1.4).max(0.0);
+                if alpha <= 0.001 || (w0 <= 1e-3 && w1 <= 1e-3) {
                     continue;
                 }
                 let dx_raw = p1.pos[0] - p0.pos[0];
@@ -2099,10 +2124,10 @@ impl ParticleLayer {
                 let t1 = (seg_idx + 1) as f32 / seg_count;
                 let v0 = base_uv[1] + (base_uv[3] - base_uv[1]) * t0;
                 let v1 = base_uv[1] + (base_uv[3] - base_uv[1]) * t1;
+                let taper = (w1 / w0).clamp(0.0, 8.0);
                 scratch_instances.push(ParticleInstance {
-                    pos_rot: [mid_x, mid_y, mid_z, 1.0],
-                    // Overlap segments slightly (`1.18x`) so curved rope joints have no visible gaps.
-                    axis_size: [dir_x, dir_y, width, seg_len * 1.18],
+                    pos_rot: [mid_x, mid_y, mid_z, 2.0 + taper],
+                    axis_size: [dir_x, dir_y, w0, seg_len * 1.04],
                     color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
                     uv_rect: [base_uv[0], v0, base_uv[2], v1],
                 });
@@ -2696,9 +2721,9 @@ impl ParticleLayer {
                         };
                         let t = sim_time * timescale + offset + phase;
                         // Smooth time-coherent curl oscillation around `forward` so rope/vapor
-                        // streams wave continuously rather than scattering in 360° white noise.
-                        let wave = (t * 1.2).sin() * 0.65 + (t * 2.1 + 1.3).sin() * 0.35;
-                        base_ang + wave * scale * 1.15
+                        // streams sway gently rather than scattering or kinking frantically.
+                        let wave = (t * 0.35).sin() * 0.70 + (t * 0.65 + 1.3).sin() * 0.30;
+                        base_ang + wave * scale * 0.90
                     };
                     vel[0] += ang.cos() * spd;
                     vel[1] += ang.sin() * spd;

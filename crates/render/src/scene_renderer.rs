@@ -1569,7 +1569,9 @@ pub struct SceneRenderer {
     lights: Vec<SceneLight>,
     parallax_enabled: bool,
     parallax_amount: f32,
+    parallax_delay: f32,
     parallax_mouse_influence: f32,
+    parallax_cursor: Cell<[f32; 2]>,
     target_format: wgpu::TextureFormat,
     has_depth: bool,
     depth_target: RefCell<Option<DepthTarget>>,
@@ -1834,6 +1836,13 @@ impl SceneRenderer {
             .as_ref()
             .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(0.5);
+        let parallax_delay = doc
+            .general
+            .cameraparallaxdelay
+            .as_ref()
+            .and_then(|d| dynamic_to_f32(d, &user_props))
+            .unwrap_or(0.1)
+            .clamp(0.0, 2.0);
         let parallax_mouse_influence = doc
             .general
             .cameraparallaxmouseinfluence
@@ -4243,7 +4252,9 @@ impl SceneRenderer {
             lights,
             parallax_enabled,
             parallax_amount,
+            parallax_delay,
             parallax_mouse_influence,
+            parallax_cursor: Cell::new([0.5, 0.5]),
             target_format,
             has_depth,
             depth_target: RefCell::new(None),
@@ -5100,23 +5111,23 @@ impl SceneRenderer {
             self.pointer_state
                 .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
         }
-        let parallax_dx = if self.parallax_enabled {
-            (mouse_x - 0.5)
-                * self.parallax_amount
-                * self.parallax_mouse_influence
-                * self.ortho_width
-                * 0.1
+        let (parallax_dx, parallax_dy) = if self.parallax_enabled {
+            let prev_p = self.parallax_cursor.get();
+            let smooth = if self.parallax_delay <= 1e-3 {
+                1.0
+            } else {
+                (1.0 - (-frametime / self.parallax_delay).exp()).clamp(0.01, 1.0)
+            };
+            let sx = prev_p[0] + (mouse_x - prev_p[0]) * smooth;
+            let sy = prev_p[1] + (mouse_y - prev_p[1]) * smooth;
+            self.parallax_cursor.set([sx, sy]);
+            let gain = self.parallax_amount * self.parallax_mouse_influence * 0.65;
+            (
+                (sx - 0.5) * gain * self.ortho_width,
+                (0.5 - sy) * gain * self.ortho_height,
+            )
         } else {
-            0.0
-        };
-        let parallax_dy = if self.parallax_enabled {
-            (0.5 - mouse_y)
-                * self.parallax_amount
-                * self.parallax_mouse_influence
-                * self.ortho_height
-                * 0.1
-        } else {
-            0.0
+            (0.0, 0.0)
         };
 
         let mut persp_cam_frame = None;
