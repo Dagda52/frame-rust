@@ -15,7 +15,10 @@ use frame_desktop_host::{
     SystemTrayIcon, TrayCommand, TrayLabels, enable_per_monitor_dpi_awareness, enumerate_monitors,
     trim_process_working_set,
 };
-use frame_scene::{AppSettings, YouTubeQuality, normalize_wallpaper_key, scan_wallpaper_library};
+use frame_scene::{
+    AppSettings, YouTubeQuality, is_single_wallpaper_project_dir, normalize_wallpaper_key,
+    scan_wallpaper_library,
+};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -42,11 +45,12 @@ use crate::sources::{
 use crate::supervisor::WallpaperSupervisor;
 use crate::updater::{
     CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
-    download_msi_with_progress, launch_detached_msi_upgrade,
+    download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
 };
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
-    pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages_or_event,
+    pick_wallpaper_file_dialog, pump_thread_messages, read_windows_accent_palette,
+    wait_for_ui_messages_or_event,
 };
 use crate::workshop::{
     WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
@@ -436,6 +440,7 @@ pub struct UiApp {
     tray: Option<SystemTrayIcon>,
     hotkeys: Option<GlobalHotkeys>,
     playlist_cursor: usize,
+    shuffle_nonce: u64,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     workshop_tx: Sender<WorkshopPageResult>,
@@ -585,6 +590,7 @@ impl UiApp {
             tray,
             hotkeys,
             playlist_cursor: 0,
+            shuffle_nonce: 0,
             session: None,
             ipc_inbox,
             workshop_tx,
@@ -697,6 +703,10 @@ impl UiApp {
                         self.running = false;
                     }
                 }
+            } else {
+                // Keep draining thread messages while closed to tray so stale Win32 messages
+                // never mask or starve `SingleInstanceGuard`'s duplicate-launch wake event.
+                pump_thread_messages();
             }
 
             // 2. Drain IPC messages from WebView2.
@@ -1828,6 +1838,7 @@ impl UiApp {
             }
             UiRequest::ImportDroppedPaths { paths } => {
                 let mut added = 0usize;
+                let mut added_folders = 0usize;
                 let mut last_name = String::new();
                 for raw in paths {
                     let chosen = PathBuf::from(&raw);
@@ -1835,6 +1846,19 @@ impl UiApp {
                         continue;
                     }
                     let target = if chosen.is_dir() {
+                        if !is_single_wallpaper_project_dir(&chosen) {
+                            // Collection folder holding multiple videos/images/projects: add as a
+                            // scanned library folder so every wallpaper inside appears individually.
+                            self.settings.remove_imported_wallpaper(&chosen);
+                            if !self.settings.extra_library_dirs.contains(&chosen) {
+                                self.settings.extra_library_dirs.push(chosen.clone());
+                            }
+                            if let Some(n) = chosen.file_name().and_then(|s| s.to_str()) {
+                                last_name = n.to_string();
+                            }
+                            added_folders += 1;
+                            continue;
+                        }
                         chosen
                     } else if crate::archive::is_supported_archive(&chosen) {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
@@ -1898,17 +1922,26 @@ impl UiApp {
                         added += 1;
                     }
                 }
-                if added > 0 {
+                if added > 0 || added_folders > 0 {
                     let _ = self.settings.save(&self.config_path);
+                    let before_count = self.library.len();
                     self.rescan_library();
-                    let msg = if added == 1 {
+                    let delta = self.library.len().saturating_sub(before_count);
+                    let msg = if added_folders > 0 && added == 0 {
+                        let count_str = delta.to_string();
+                        self.tr_ui_fmt(
+                            "toast.importedFolder",
+                            "Imported folder {name} ({count} wallpapers)",
+                            &[("name", last_name.as_str()), ("count", count_str.as_str())],
+                        )
+                    } else if added == 1 {
                         self.tr_ui_fmt(
                             "toast.imported",
                             "Imported {name}",
                             &[("name", last_name.as_str())],
                         )
                     } else {
-                        let count = added.to_string();
+                        let count = (added + delta).to_string();
                         self.tr_ui_fmt(
                             "toast.importedCount",
                             "Imported {count} wallpapers",
@@ -2445,16 +2478,46 @@ impl UiApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or("folder")
                         .to_string();
-                    self.settings.add_imported_wallpaper(chosen);
+                    let is_collection = !is_single_wallpaper_project_dir(&chosen);
+                    let before_count = self.library.len();
+                    if is_collection {
+                        // Folder holds multiple standalone videos/images or wallpaper subfolders:
+                        // register as a library folder so every wallpaper inside is listed individually.
+                        self.settings.remove_imported_wallpaper(&chosen);
+                        if !self.settings.extra_library_dirs.contains(&chosen) {
+                            self.settings.extra_library_dirs.push(chosen);
+                        }
+                    } else {
+                        self.settings.add_imported_wallpaper(chosen);
+                    }
                     let _ = self.settings.save(&self.config_path);
                     self.rescan_library();
-                    self.push_state_to_ui(Some(UiToast {
-                        kind: "ok".into(),
-                        message: self.tr_ui_fmt(
+                    let msg = if is_collection {
+                        let added = self.library.len().saturating_sub(before_count);
+                        let count_str = added.to_string();
+                        if added > 0 {
+                            self.tr_ui_fmt(
+                                "toast.importedFolderCount",
+                                "Added folder {name} ({count} wallpapers)",
+                                &[("name", name.as_str()), ("count", count_str.as_str())],
+                            )
+                        } else {
+                            self.tr_ui_fmt(
+                                "toast.importedFolder",
+                                "Imported folder {name}",
+                                &[("name", name.as_str())],
+                            )
+                        }
+                    } else {
+                        self.tr_ui_fmt(
                             "toast.importedFolder",
                             "Imported folder {name}",
                             &[("name", name.as_str())],
-                        ),
+                        )
+                    };
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: msg,
                     }));
                 }
             }
@@ -2583,6 +2646,12 @@ impl UiApp {
                 msi_name,
                 release_url,
             } => {
+                if is_portable_install() {
+                    if let Some(url) = release_url {
+                        let _ = open_external_uri(&url);
+                    }
+                    return;
+                }
                 if let Some(url) = msi_url {
                     if self.update_download_in_flight {
                         return;
@@ -2591,11 +2660,21 @@ impl UiApp {
                     let tx = self.install_update_tx.clone();
                     let ptx = self.update_progress_tx.clone();
                     let expected_size = self.latest_update.as_ref().and_then(|u| u.msi_size_bytes);
+                    let expected_sha256 = self
+                        .latest_update
+                        .as_ref()
+                        .and_then(|u| u.msi_sha256.clone());
+                    let sha256sums_url = self
+                        .latest_update
+                        .as_ref()
+                        .and_then(|u| u.sha256sums_url.clone());
                     std::thread::spawn(move || {
                         let res = download_msi_with_progress(
                             &url,
                             msi_name.as_deref(),
                             expected_size,
+                            expected_sha256.as_deref(),
+                            sha256sums_url.as_deref(),
                             |prog| {
                                 let _ = ptx.send(prog);
                             },
@@ -2696,9 +2775,11 @@ impl UiApp {
                 .map(normalize_wallpaper_key)
                 .unwrap_or_default();
             let start = if self.settings.playlist_shuffle {
-                std::time::SystemTime::now()
+                self.shuffle_nonce = self.shuffle_nonce.wrapping_add(1);
+                let ticks_100ns = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |d| d.subsec_nanos() as usize)
+                    .map_or(1u64, |d| (d.as_nanos() / 100) as u64);
+                shuffle_start_index(ticks_100ns, self.shuffle_nonce)
             } else {
                 self.playlist_cursor + 1
             };
@@ -2788,6 +2869,15 @@ fn pick_next(keys: &[&str], start: usize, current: &str, used: &[usize]) -> Opti
         .or_else(|| order().next())
 }
 
+/// Mixes 100-nanosecond timestamp ticks and a monotonic counter via SplitMix64 so Windows
+/// `FILETIME` 100 ns granularity never collapses `start % pool.len()` onto a tiny subset of slots.
+fn shuffle_start_index(ticks_100ns: u64, nonce: u64) -> usize {
+    let mut z = ticks_100ns.wrapping_add(nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2862,5 +2952,20 @@ mod tests {
         assert_eq!(pick_next(&keys[..2], 0, "a", &[1]), Some(1));
         assert_eq!(pick_next(&keys[..1], 7, "a", &[0]), Some(0));
         assert_eq!(pick_next(&[], 0, "a", &[]), None);
+    }
+
+    #[test]
+    fn shuffle_start_index_covers_all_buckets_even_with_100ns_windows_granularity() {
+        let mut seen10 = BTreeSet::new();
+        let mut seen12 = BTreeSet::new();
+        // Simulate Windows `SystemTime` ticks advancing in multiples of 100 ns (here `ticks_100ns`
+        // increments cleanly by 1 per step, plus a fixed timestamp with only `nonce` advancing).
+        for step in 0..200u64 {
+            let idx = shuffle_start_index(17_000_000_000_000, step);
+            seen10.insert(idx % 10);
+            seen12.insert(idx % 12);
+        }
+        assert_eq!(seen10.len(), 10, "all 10 playlist slots must be reachable");
+        assert_eq!(seen12.len(), 12, "all 12 playlist slots must be reachable");
     }
 }

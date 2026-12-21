@@ -243,6 +243,16 @@ impl DesktopHost {
         self.last_cursor.as_ref()
     }
 
+    /// Re-pins all embedded wallpaper windows strictly behind `SHELLDLL_DefView` if a child
+    /// surface (such as WebView2 or `libmpv`) floated above desktop icons.
+    pub fn ensure_behind_icons(&self) {
+        if !self.config.synthetic_host {
+            for win in &self.windows {
+                crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target);
+            }
+        }
+    }
+
     /// Samples the live cursor position directly via `GetCursorPos` once per frame
     /// without waking the host thread on high-frequency `WM_INPUT` mouse interrupts.
     pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {

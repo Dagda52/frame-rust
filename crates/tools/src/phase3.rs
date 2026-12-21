@@ -518,6 +518,7 @@ fn run_web_event_loop(
         };
         next_tick = (next_tick + active_tick).max(now);
 
+        let mut repin_behind_icons = false;
         if let Some(cursor) = host.sample_cursor_now()
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
@@ -536,6 +537,7 @@ fn run_web_event_loop(
                     view.forward_mouse_move_with_buttons(cursor.local_px.0, cursor.local_px.1, 0);
                 active_drag_monitor = Some(cursor.monitor_device.clone());
                 let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, true);
+                repin_behind_icons = true;
                 if quick_tap {
                     active_drag_monitor = None;
                     let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, false);
@@ -586,6 +588,9 @@ fn run_web_event_loop(
                 active_drag_monitor = None;
             }
             prev_lbutton_down = lbutton_down;
+        }
+        if repin_behind_icons {
+            host.ensure_behind_icons();
         }
 
         if let Some(ref audio) = audio_capture

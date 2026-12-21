@@ -189,9 +189,33 @@ fn main() {
     match start_res.and_then(UiApp::run) {
         Ok(()) => {}
         Err(err) => {
+            tracing::error!("fatal frame-ui error: {err}");
             eprintln!("frame-ui error: {err}");
+            #[cfg(not(debug_assertions))]
+            show_fatal_error_dialog(&err);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn show_fatal_error_dialog(err: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = "frame-rust\0".encode_utf16().collect();
+    let body_text = format!(
+        "frame-rust could not open its window:\n\n{err}\n\nMake sure Microsoft Edge WebView2 Runtime is installed and check %LOCALAPPDATA%\\frame-rust\\logs\\frame-rust.log."
+    );
+    let body: Vec<u16> = body_text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both UTF-16 slices are NUL-terminated for the synchronous `MessageBoxW` call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR::from_raw(body.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

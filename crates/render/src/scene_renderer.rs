@@ -42,8 +42,9 @@ use crate::we_shader::{
 
 /// Internal off-screen render target format for ping-pong and FBO passes.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Maximum offscreen render target dimension (preserves aspect ratio while capping VRAM).
-const MAX_RT_DIM: u32 = 2048;
+/// Maximum offscreen render target dimension (supports native 1440p / ultrawide / 4K sharpness
+/// at 100% render scale while still bounding extreme oversized layers).
+const MAX_RT_DIM: u32 = 4096;
 
 /// Depth buffer format allocated on-demand ONLY for scenes with 3D `.mdl` meshes.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

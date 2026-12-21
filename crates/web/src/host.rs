@@ -10,8 +10,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::Value;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, IsWindow, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE,
+    EnumChildWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, IsWindow, PostMessageW,
+    SetWindowLongPtrW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -262,6 +263,9 @@ impl WebWallpaperView {
                 _ => None,
             })
             .unwrap_or(0);
+        if parent_hwnd != 0 {
+            make_webview_children_clickthrough(HWND(parent_hwnd as *mut core::ffi::c_void));
+        }
 
         Ok(Self {
             webview,
@@ -530,6 +534,12 @@ impl WebWallpaperView {
             }
         });
         if let Some(hwnd) = found {
+            make_hwnd_clickthrough(hwnd);
+            if self.parent_hwnd != 0 {
+                make_webview_children_clickthrough(HWND(
+                    self.parent_hwnd as *mut core::ffi::c_void,
+                ));
+            }
             self.render_host_hwnd.set(hwnd.0 as isize);
         }
         found
@@ -604,6 +614,37 @@ fn pack_mouse_lparam(x: i32, y: i32) -> LPARAM {
     let lo = (x as i16) as u16 as usize;
     let hi = ((y as i16) as u16 as usize) << 16;
     LPARAM((hi | lo) as isize)
+}
+
+/// Applies `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` to a WebView2 child HWND so it never
+/// intercepts native desktop hit-testing or steals drag-selection from Explorer's `SysListView32`,
+/// while still accepting explicitly posted `WM_MOUSE*` messages via `PostMessageW`.
+fn make_hwnd_clickthrough(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: Reading and updating `GWL_EXSTYLE` on a validated live WebView2 child HWND.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let wanted = ex | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+        if wanted != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize);
+        }
+    }
+}
+
+fn make_webview_children_clickthrough(root: HWND) {
+    if root.0.is_null() {
+        return;
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        make_hwnd_clickthrough(hwnd);
+        BOOL(1)
+    }
+    // SAFETY: `EnumChildWindows` synchronously visits live descendant HWNDs under `root`.
+    unsafe {
+        let _ = EnumChildWindows(Some(root), Some(enum_proc), LPARAM(0));
+    }
 }
 
 fn find_chrome_render_widget_host(root: HWND) -> Option<HWND> {

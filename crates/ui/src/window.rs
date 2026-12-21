@@ -15,7 +15,9 @@ use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use serde::Serialize;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetColorizationColor,
@@ -24,6 +26,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
@@ -351,6 +354,20 @@ impl UiWindow {
     }
 }
 
+/// Drains all pending Win32 messages on the current UI thread even when no top-level window is
+/// open (closed to system tray), preventing stale queued messages from starving
+/// [`wait_for_ui_messages_or_event`] or spinning the tray loop.
+pub fn pump_thread_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard thread-local non-blocking Win32 message pump.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// Sleeps efficiently until either a Win32 UI/tray message arrives or `timeout_ms` elapses.
 ///
 /// Delivers 0 ms input/resize responsiveness with near-0% idle CPU usage.
@@ -368,6 +385,12 @@ pub fn wait_for_ui_messages_or_event(
     if let Some(ev) = wake_event
         && !ev.is_invalid()
     {
+        // Poll the auto-reset event non-blockingly first so a queued Win32 message can never
+        // mask an already-signaled duplicate-launch activation event.
+        // SAFETY: `ev` is a valid kernel event handle owned by `SingleInstanceGuard`.
+        if unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
+            return true;
+        }
         let handles = [ev];
         // SAFETY: `ev` is a valid kernel event handle passed in a 1-element slice.
         let res = unsafe {
@@ -378,7 +401,12 @@ pub fn wait_for_ui_messages_or_event(
                 MWMO_INPUTAVAILABLE,
             )
         };
-        return res == windows::Win32::Foundation::WAIT_OBJECT_0;
+        if res == WAIT_OBJECT_0 {
+            return true;
+        }
+        // Re-check once after wakeup in case both a message and the event arrived together.
+        // SAFETY: `ev` is a valid kernel event handle owned by `SingleInstanceGuard`.
+        return unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0;
     }
     // SAFETY: `MsgWaitForMultipleObjectsEx` with 0 kernel handles safely sleeps on the thread message queue.
     unsafe {

@@ -115,6 +115,99 @@ impl WallpaperLibraryEntry {
             project,
         })
     }
+
+    /// Creates a [`WallpaperLibraryEntry`] for a standalone video or image file inside a user
+    /// custom folder (e.g. a folder containing hundreds of `.mp4` / `.png` / `.jpg` files with
+    /// no `project.json`).
+    #[must_use]
+    pub fn from_media_file(path: &Path, source: WallpaperSource) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let (wallpaper_type, preview_path) = match ext.as_str() {
+            "mp4" | "mkv" | "webm" | "mov" | "avi" => (WallpaperType::Video, None),
+            "gif" => (
+                WallpaperType::Other("GIF".to_string()),
+                Some(path.to_path_buf()),
+            ),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => (
+                WallpaperType::Other("Image".to_string()),
+                Some(path.to_path_buf()),
+            ),
+            _ => return None,
+        };
+        let file_name = path.file_name()?.to_str()?.to_string();
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&file_name)
+            .to_string();
+        let project = WallpaperProject {
+            title: title.clone(),
+            file: file_name.clone(),
+            ..WallpaperProject::default()
+        };
+        Some(Self {
+            id: file_name,
+            dir: path.to_path_buf(),
+            title,
+            wallpaper_type,
+            entry_file: path.to_path_buf(),
+            preview_path,
+            source,
+            project,
+        })
+    }
+}
+
+/// Returns `true` if `path` has a supported standalone video or image wallpaper extension.
+#[must_use]
+pub fn is_supported_media_wallpaper_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4"
+                        | "mkv"
+                        | "webm"
+                        | "mov"
+                        | "avi"
+                        | "gif"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "bmp"
+                )
+            })
+}
+
+/// Returns `true` when `dir` looks like a single self-contained wallpaper project directory
+/// rather than a parent collection folder holding many videos, images, or wallpaper subfolders.
+#[must_use]
+pub fn is_single_wallpaper_project_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("project.json").is_file()
+        || dir.join("scene.pkg").is_file()
+        || dir.join("scene.json").is_file()
+        || dir.join(crate::STREAM_MANIFEST_FILE).is_file()
+        || dir.join("index.html").is_file()
+        || dir.join("index.htm").is_file()
+    {
+        return true;
+    }
+    fs::read_dir(dir).ok().is_some_and(|mut rd| {
+        rd.any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+                .is_some_and(|name| name.ends_with(".model3.json"))
+        })
+    })
 }
 
 /// Aggregated result of scanning all configured wallpaper roots.
@@ -288,9 +381,18 @@ fn scan_root_dir(
     out: &mut LibraryScanResult,
 ) {
     out.scanned_roots.push(root.to_path_buf());
+    scan_dir_inner(root, source, seen_dirs, out, 0);
+}
 
+fn scan_dir_inner(
+    root: &Path,
+    source: WallpaperSource,
+    seen_dirs: &mut HashSet<PathKey>,
+    out: &mut LibraryScanResult,
+    depth: u8,
+) {
     // Support both a direct wallpaper directory (`root/project.json`) and a parent container
-    // holding multiple wallpaper subdirectories (`root/<id>/project.json`).
+    // holding multiple wallpaper subdirectories (`root/<id>/project.json`) or standalone media files.
     if root.join("project.json").is_file() {
         try_add_wallpaper_dir(root, source, seen_dirs, out);
         return;
@@ -301,11 +403,63 @@ fn scan_root_dir(
             .push(format!("cannot read directory `{}`", root.display()));
         return;
     };
+
+    let mut media_files: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.is_dir() && path.join("project.json").is_file() {
-            try_add_wallpaper_dir(&path, source, seen_dirs, out);
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if source == WallpaperSource::CustomFolder
+            && is_supported_media_wallpaper_file(&path)
+        {
+            media_files.push(path);
         }
+    }
+
+    for dir in subdirs {
+        if dir.join("project.json").is_file() {
+            try_add_wallpaper_dir(&dir, source, seen_dirs, out);
+        } else if source == WallpaperSource::CustomFolder && depth < 1 {
+            // Allow one level of nested collection folders (e.g. `Wallpapers/Anime/*.mp4`).
+            scan_dir_inner(&dir, source, seen_dirs, out, depth + 1);
+        }
+    }
+
+    if !media_files.is_empty() {
+        let has_non_preview = media_files.iter().any(|p| {
+            !p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("preview"))
+        });
+        for file in media_files {
+            if has_non_preview
+                && file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("preview"))
+            {
+                continue;
+            }
+            try_add_media_file(&file, source, seen_dirs, out);
+        }
+    }
+}
+
+fn try_add_media_file(
+    file: &Path,
+    source: WallpaperSource,
+    seen_dirs: &mut HashSet<PathKey>,
+    out: &mut LibraryScanResult,
+) {
+    let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    #[cfg(not(target_os = "linux"))]
+    let key = key.to_string_lossy().to_ascii_lowercase();
+    if !seen_dirs.insert(key) {
+        return;
+    }
+    if let Some(entry) = WallpaperLibraryEntry::from_media_file(file, source) {
+        out.entries.push(entry);
     }
 }
 
@@ -473,6 +627,45 @@ mod tests {
             .expect("myprojects wallpaper discovered");
         assert_eq!(local.source, WallpaperSource::WeMyProject);
         assert_eq!(local.source.label(), "My Project");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_folder_scans_standalone_media_files_and_nested_collections() {
+        let root = std::env::temp_dir().join(format!(
+            "frame_rust_media_collection_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sub_pack = root.join("Anime");
+        let sub_proj = root.join("SceneProject");
+        fs::create_dir_all(&sub_pack).unwrap();
+        fs::create_dir_all(&sub_proj).unwrap();
+
+        fs::write(root.join("neon_city.mp4"), b"fakemp4").unwrap();
+        fs::write(root.join("preview.jpg"), b"skipme").unwrap();
+        fs::write(root.join("sunset.png"), b"fakepng").unwrap();
+        fs::write(sub_pack.join("rain.webm"), b"fakewebm").unwrap();
+        fs::write(
+            sub_proj.join("project.json"),
+            r#"{"title":"Nested Scene","type":"scene","file":"scene.json"}"#,
+        )
+        .unwrap();
+
+        assert!(!is_single_wallpaper_project_dir(&root));
+        assert!(is_single_wallpaper_project_dir(&sub_proj));
+
+        let mut res = LibraryScanResult::default();
+        let mut seen = HashSet::new();
+        scan_root_dir(&root, WallpaperSource::CustomFolder, &mut seen, &mut res);
+
+        assert_eq!(res.entries.len(), 4);
+        assert!(res.find_by_id_or_title("neon_city").is_some());
+        assert!(res.find_by_id_or_title("sunset").is_some());
+        assert!(res.find_by_id_or_title("rain").is_some());
+        assert!(res.find_by_id_or_title("Nested Scene").is_some());
+        assert!(res.find_by_id_or_title("preview").is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
