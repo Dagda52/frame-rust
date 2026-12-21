@@ -2,12 +2,13 @@
 //! `bench-video` runner, the first-frame gate behind `--ready-event` for `run-video`, and the
 //! process-group replacement of the Windows `KillOnCloseJob` used to stop `yt-dlp`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frame_desktop_host::{
@@ -18,6 +19,9 @@ use frame_video::{
     VideoPlayerConfig,
 };
 use rustix::process::{Pid, Signal, kill_process_group, set_parent_process_death_signal};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{parse_str_flag, parse_u64_flag, resolve_video_input};
 
@@ -173,8 +177,6 @@ pub(crate) fn cmd_bench_video(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// How long after the decoder reported a frame size the render thread gets to present it.
-const PRESENT_SETTLE: Duration = Duration::from_millis(100);
 /// The ready event is sent after this long even without a frame, so a slow source cannot keep the
 /// previous wallpaper worker alive until the UI's own deadline.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
@@ -183,35 +185,33 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) struct FirstFrameGate {
     event: Option<String>,
     started: Instant,
-    decoded_at: Option<Instant>,
-    done: bool,
+    presented: bool,
 }
 
 impl FirstFrameGate {
-    /// Creates a gate that signals `event` (if any) once every player shows a frame.
+    /// Creates a gate that signals `event` (if any) once every player presented a frame.
     pub(crate) fn new(event: Option<String>) -> Self {
         Self {
             event,
             started: Instant::now(),
-            decoded_at: None,
-            done: false,
+            presented: false,
         }
     }
 
-    /// Returns `true` while the first frame is still outstanding.
+    /// Returns `true` while the caller should keep polling at a short interval.
     #[must_use]
-    pub(crate) const fn pending(&self) -> bool {
-        !self.done
+    pub(crate) fn pending(&self) -> bool {
+        !self.presented && self.started.elapsed() < FIRST_FRAME_TIMEOUT
     }
 
-    /// Checks the players and signals the event when the first frame is up.
+    /// Checks the players and signals the event when the first frame is up, or after
+    /// [`FIRST_FRAME_TIMEOUT`] without one.
     ///
     /// # Errors
     ///
-    /// Fails when libmpv could not play the media, so the worker exits and the UI keeps the
-    /// previous wallpaper.
+    /// Fails when libmpv reports before the first frame that it could not play the media.
     pub(crate) fn poll(&mut self, players: &HashMap<String, VideoPlayer>) -> Result<(), String> {
-        if self.done {
+        if self.presented {
             return Ok(());
         }
         for player in players.values() {
@@ -223,28 +223,65 @@ impl FirstFrameGate {
                 }
             }
         }
-        let decoded = !players.is_empty()
-            && players
-                .values()
-                .all(|p| p.query_stats().video_width.is_some());
-        if decoded {
-            self.decoded_at.get_or_insert_with(Instant::now);
-        }
-        let presented = self
-            .decoded_at
-            .is_some_and(|at| at.elapsed() >= PRESENT_SETTLE);
-        if !presented && self.started.elapsed() < FIRST_FRAME_TIMEOUT {
-            return Ok(());
-        }
-        if !presented {
-            eprintln!("Warning: no video frame yet; signaling ready anyway");
-        }
-        self.done = true;
-        if let Some(event) = self.event.take() {
+        self.presented = all_presented(players);
+        if (self.presented || self.started.elapsed() >= FIRST_FRAME_TIMEOUT)
+            && let Some(event) = self.event.take()
+        {
+            if !self.presented {
+                tracing::warn!("no video frame after 8 s; signaling ready anyway");
+            }
             frame_desktop_host::signal_named_event(&event);
         }
         Ok(())
     }
+}
+
+/// Returns `true` once every player (at least one) has put a video frame on screen.
+pub(crate) fn all_presented(players: &HashMap<String, VideoPlayer>) -> bool {
+    !players.is_empty() && players.values().all(VideoPlayer::first_frame_presented)
+}
+
+/// Set just before the final error line is printed, so no later log line can follow it.
+static LOG_MUTED: AtomicBool = AtomicBool::new(false);
+
+/// Where log lines go: stderr, or nowhere once [`mute_log`] was called.
+fn log_writer() -> Box<dyn io::Write> {
+    if LOG_MUTED.load(Ordering::Acquire) {
+        Box::new(io::sink())
+    } else {
+        Box::new(io::stderr())
+    }
+}
+
+/// Parses a `tracing` filter such as `debug` or `frame_video=trace`. Targets the filter does not
+/// name stay at `warn` unless it sets a default level itself; an unusable filter means `warn`.
+fn log_filter(spec: Option<&str>) -> Targets {
+    let filter: Targets = spec.and_then(|s| s.parse().ok()).unwrap_or_default();
+    if filter.default_level().is_some() {
+        filter
+    } else {
+        filter.with_default(LevelFilter::WARN)
+    }
+}
+
+/// Prints worker warnings to stderr (stdout carries telemetry). `FRAME_LOG`, then `RUST_LOG`,
+/// override the default `warn` level.
+pub(crate) fn init_logging() {
+    let spec = std::env::var("FRAME_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(log_writer)
+        .with_ansi(false)
+        .without_time()
+        .with_filter(log_filter(spec.as_deref()));
+    // Fails only if a subscriber already exists, which this process never installs elsewhere.
+    let _ = tracing_subscriber::registry().with(layer).try_init();
+}
+
+/// Stops logging, so that the error printed next stays the last line of stderr.
+pub(crate) fn mute_log() {
+    LOG_MUTED.store(true, Ordering::Release);
 }
 
 /// Puts `cmd` in its own process group and has the kernel kill it if this worker dies.
@@ -257,12 +294,31 @@ pub(crate) fn isolate_process_group(cmd: &mut Command) {
     }
 }
 
-/// Linux counterpart of the Windows Job Object: dropping it kills the child's process group.
+/// Kills process group `$1` once stdin reaches end of file, which happens when the worker closes
+/// the pipe or dies for any reason, `SIGKILL` included.
+const WATCHER_SCRIPT: &str = r#"read -r _; kill -s KILL -- "-$1" 2>/dev/null"#;
+
+/// Starts the watcher for `group`, in its own process group so a group kill of the worker misses it.
+fn spawn_watcher(group: Pid) -> io::Result<Child> {
+    Command::new("/bin/sh")
+        .args(["-c", WATCHER_SCRIPT, "frame-group-watcher"])
+        .arg(group.as_raw_nonzero().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+/// Linux counterpart of the Windows Job Object: dropping it kills the child's process group, and a
+/// small `sh` watcher does the same if the worker is killed before it can.
 ///
-/// The child must have been spawned after [`isolate_process_group`].
+/// The child must have been spawned after [`isolate_process_group`]. A descendant that moves itself
+/// to another process group or session escapes both.
 #[derive(Debug, Default)]
 pub(crate) struct KillOnCloseJob {
     group: Cell<Option<Pid>>,
+    watcher: RefCell<Option<Child>>,
 }
 
 impl KillOnCloseJob {
@@ -273,7 +329,12 @@ impl KillOnCloseJob {
 
     /// Adopts the process group led by `child`.
     pub(crate) fn assign_child(&self, child: &Child) -> io::Result<()> {
-        self.group.set(Some(Pid::from_child(child)));
+        let group = Pid::from_child(child);
+        self.group.set(Some(group));
+        let watcher = spawn_watcher(group).inspect_err(|err| {
+            tracing::warn!(error = %err, "no watcher; helpers may outlive a killed worker");
+        })?;
+        *self.watcher.borrow_mut() = Some(watcher);
         Ok(())
     }
 }
@@ -284,13 +345,17 @@ impl Drop for KillOnCloseJob {
             // `ESRCH` only means every member already exited.
             let _ = kill_process_group(group, Signal::KILL);
         }
+        // Killed before its pipe closes, so it never signals a group id that may be reused.
+        if let Some(mut watcher) = self.watcher.get_mut().take() {
+            let _ = watcher.kill();
+            let _ = watcher.wait();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
 
     use super::*;
 
@@ -301,6 +366,39 @@ mod tests {
             "unknown monitor `DP-9` (connected monitors: eDP-1, HDMI-A-1)"
         );
         assert!(unknown_monitor_message("DP-9", &[]).ends_with("none)"));
+    }
+
+    #[test]
+    fn closing_the_watcher_pipe_kills_the_group() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo started; wait"])
+            .stdout(Stdio::piped());
+        isolate_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut watcher = spawn_watcher(Pid::from_child(&child)).unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        // What the kernel does with the pipe when the worker is killed.
+        drop(watcher.stdin.take());
+        let started = Instant::now();
+        line.clear();
+        assert_eq!(out.read_line(&mut line).unwrap(), 0);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!child.wait().unwrap().success());
+        assert!(watcher.wait().unwrap().success());
+    }
+
+    #[test]
+    fn log_filter_defaults_to_warnings() {
+        for spec in [None, Some("not a filter="), Some("frame_video=trace")] {
+            let filter = log_filter(spec);
+            assert_eq!(filter.default_level(), Some(LevelFilter::WARN), "{spec:?}");
+        }
+        assert_eq!(
+            log_filter(Some("debug")).default_level(),
+            Some(LevelFilter::DEBUG)
+        );
     }
 
     #[test]

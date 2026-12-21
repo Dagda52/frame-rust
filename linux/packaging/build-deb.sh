@@ -74,7 +74,7 @@ Architecture: amd64
 Maintainer: $MAINTAINER
 Installed-Size: $(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)
 Depends: $depends
-Recommends: yt-dlp, gnome-shell-extension-appindicator, libgtk-layer-shell0
+Recommends: yt-dlp, gnome-shell-extension-appindicator, libgtk-layer-shell0, libpulse0
 Section: utils
 Priority: optional
 Homepage: https://github.com/aliumutidiz/frame-rust

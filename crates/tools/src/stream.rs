@@ -182,13 +182,21 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let mut prefer_hls = true;
     let mut resolved = match resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls) {
         Ok(s) => s,
+        // Stopping during the resolve (`SIGTERM`) is a clean exit, not a failure.
+        #[cfg(target_os = "linux")]
+        Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
         Err(err) if err.kind == ResolveErrorKind::Transient && !stop.load(Ordering::Acquire) => {
             eprintln!(
                 "HLS resolve failed ({}); retrying with HTTPS fallback.",
                 err.message
             );
             prefer_hls = false;
-            resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls).map_err(|e| e.message)?
+            match resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls) {
+                Ok(s) => s,
+                #[cfg(target_os = "linux")]
+                Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
+                Err(e) => return Err(e.message),
+            }
         }
         Err(err) => return Err(err.message),
     };
@@ -458,21 +466,22 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         }
 
         #[cfg(target_os = "linux")]
-        if !revealed
-            && players
-                .values()
-                .any(|p| p.query_stats().video_width.is_some())
-        {
+        if !revealed && crate::linux::all_presented(&players) {
             revealed = true;
             host.reveal_windows();
             if let Some(ref ev_name) = ready_event {
                 frame_desktop_host::signal_named_event(ev_name);
             }
+            frame_desktop_host::lower_process_priority_below_normal();
         }
 
         // Reveal fallback in case initial buffering takes >8s so overlap hotswap still finishes cleanly.
         if !revealed && start.elapsed() >= Duration::from_secs(8) {
             revealed = true;
+            #[cfg(target_os = "linux")]
+            if ready_event.is_some() {
+                tracing::warn!("no stream frame after 8 s; signaling ready anyway");
+            }
             host.reveal_windows();
             if let Some(ref ev_name) = ready_event {
                 frame_desktop_host::signal_named_event(ev_name);

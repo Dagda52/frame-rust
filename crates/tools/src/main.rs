@@ -65,6 +65,9 @@ fn main() -> ExitCode {
         eprintln!("Worker panic at {loc}: {msg}");
     }));
 
+    #[cfg(target_os = "linux")]
+    linux::init_logging();
+
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
@@ -156,6 +159,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            #[cfg(target_os = "linux")]
+            linux::mute_log();
             eprintln!("Error: {err}");
             ExitCode::FAILURE
         }

@@ -234,6 +234,16 @@ impl VideoPlayer {
         }
     }
 
+    /// Returns `true` once the first video frame has been swapped into the Wayland window, which
+    /// is when the window becomes visible with picture content.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn first_frame_presented(&self) -> bool {
+        self.render
+            .as_ref()
+            .is_some_and(crate::linux::RenderThread::first_frame_presented)
+    }
+
     /// Resizes the drawing surface to `width` x `height` physical pixels.
     ///
     /// No-op on Windows (mpv follows its window); on Linux the render thread resizes the
