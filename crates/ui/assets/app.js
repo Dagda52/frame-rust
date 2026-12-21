@@ -603,6 +603,7 @@
   };
 
   document.addEventListener("click", (ev) => {
+    if (ev.target.closest("#btn-quit-app")) post({ cmd: "quitApp" });
     if (ev.target.closest("[data-setup-enable]")) post({ cmd: "enableGnomeExtension" });
   });
 

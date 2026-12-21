@@ -569,5 +569,10 @@
   "setup.allDisabled": "所有 GNOME 扩展均已关闭。请在“扩展”应用中开启以显示壁纸。",
   "setup.unsupported": "frame-rust GNOME 扩展不支持当前的 GNOME 版本。",
   "setup.error": "GNOME 无法加载 frame-rust 扩展。请在“扩展”应用中查看详情。",
-  "setup.enableFailed": "启用失败。"
+  "setup.enableFailed": "启用失败。",
+  "settings.quit": "退出 frame-rust",
+  "settings.quitDesc": "停止壁纸并关闭应用",
+  "settings.quitButton": "退出",
+  "notify.stillRunningTitle": "frame-rust 仍在运行",
+  "notify.stillRunningBody": "再次打开 frame-rust 即可显示窗口。要退出，请前往“设置”中的“退出 frame-rust”。"
 }

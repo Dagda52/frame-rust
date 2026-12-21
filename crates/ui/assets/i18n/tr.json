@@ -624,5 +624,10 @@
   "setup.allDisabled": "Tüm GNOME uzantıları kapalı. Duvar kağıtlarını göstermek için Uzantılar uygulamasından açın.",
   "setup.unsupported": "frame-rust GNOME uzantısı bu GNOME sürümünü desteklemiyor.",
   "setup.error": "GNOME, frame-rust uzantısını yükleyemedi. Ayrıntılar için Uzantılar uygulamasına bakın.",
-  "setup.enableFailed": "Etkinleştirme başarısız oldu."
+  "setup.enableFailed": "Etkinleştirme başarısız oldu.",
+  "settings.quit": "frame-rust'tan çık",
+  "settings.quitDesc": "Duvar kağıdını durdurur ve uygulamayı kapatır",
+  "settings.quitButton": "Çık",
+  "notify.stillRunningTitle": "frame-rust çalışmaya devam ediyor",
+  "notify.stillRunningBody": "Pencereyi göstermek için frame-rust'ı yeniden açın. Çıkmak için Ayarlar, frame-rust'tan çık."
 }

@@ -815,6 +815,16 @@ impl UiApp {
                         has_host || self.single_instance.is_some()
                     });
                     if self.settings.close_to_tray && tray_reachable {
+                        #[cfg(target_os = "linux")]
+                        if !self.tray.as_ref().is_some_and(SystemTrayIcon::has_host) {
+                            crate::linux::notify::show_close_hint_once(
+                                self.tr_ui("notify.stillRunningTitle", "frame-rust is still running"),
+                                self.tr_ui(
+                                    "notify.stillRunningBody",
+                                    "Open frame-rust again to show the window. To quit, use Settings, Quit frame-rust.",
+                                ),
+                            );
+                        }
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
                         self.session = None;
                         trim_process_working_set();
@@ -1693,6 +1703,8 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            #[cfg(target_os = "linux")]
+            UiRequest::QuitApp => self.running = false,
             #[cfg(target_os = "linux")]
             UiRequest::EnableGnomeExtension => {
                 if let Some(setup) = &self.setup {
