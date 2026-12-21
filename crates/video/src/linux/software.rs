@@ -21,6 +21,11 @@ use crate::mpv_ffi::{
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest frame edge; larger videos are scaled down, as the Windows decoder clamps.
 const MAX_EDGE: u32 = 4096;
+/// Frames with more pixels than this (1080p, in coded macroblocks) are worth a hardware decoder.
+const SOFTWARE_PIXELS: i64 = 1920 * 1088;
+/// Decoders tried for larger videos. VA-API comes first because it normally runs on the
+/// integrated GPU, so a laptop's discrete one can stay asleep.
+const HARDWARE_DECODERS: &str = "vaapi-copy,auto-copy-safe";
 /// Row and buffer alignment recommended by `render.h` for the software renderer.
 const ALIGN: usize = 64;
 
@@ -38,7 +43,9 @@ const OPTIONS: [(&str, &str); 22] = [
     ("ytdl", "no"),
     ("terminal", "no"),
     ("vo", "libmpv"),
-    ("hwdec", "auto-copy-safe"),
+    // Changed after loading for videos above 1080p: a hardware decoder costs far more memory
+    // than it saves below that, as every frame is copied back to CPU memory anyway.
+    ("hwdec", "no"),
     ("ao", "null"),
     ("aid", "no"),
     ("sid", "no"),
@@ -175,6 +182,9 @@ impl SoftwareVideo {
         let path = format!("/proc/self/fd/{}", video._file.as_raw_fd());
         video.handle.command(&["loadfile", &path])?;
         video.wait_loaded()?;
+        if wants_hardware(video.width, video.height) {
+            video.use_hardware();
+        }
         Ok(video)
     }
 
@@ -207,6 +217,33 @@ impl SoftwareVideo {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Switches to a hardware decoder, keeping software decoding if none works.
+    fn use_hardware(&mut self) {
+        if let Err(error) = self.handle.set_property_string("hwdec", HARDWARE_DECODERS) {
+            tracing::debug!(%error, "keeping software decoding");
+            return;
+        }
+        // The decoder restarts; return to the first frame.
+        self.seek(0.0);
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        let mut new_frame = false;
+        while Instant::now() < deadline && !(new_frame && !self.is_seeking()) {
+            if self.update() {
+                new_frame = true;
+                let _ = self.render();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The hardware decoder in use, or `None` when decoding in software.
+    #[must_use]
+    pub fn hardware_decoder(&self) -> Option<String> {
+        self.handle
+            .get_property_string("hwdec-current")
+            .filter(|name| !name.is_empty() && name != "no")
     }
 
     /// Frame width in pixels.
@@ -326,6 +363,10 @@ impl SoftwareVideo {
     }
 }
 
+fn wants_hardware(width: u32, height: u32) -> bool {
+    i64::from(width) * i64::from(height) > SOFTWARE_PIXELS
+}
+
 /// Copies `bytes` into an anonymous memory file.
 fn memory_file(bytes: &[u8]) -> Result<File> {
     let error = |e: std::io::Error| VideoError::Render(format!("cannot buffer the video: {e}"));
@@ -338,4 +379,51 @@ fn memory_file(bytes: &[u8]) -> Result<File> {
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(bytes).map_err(error)?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_is_only_used_above_1080p() {
+        assert!(!wants_hardware(1280, 720));
+        assert!(!wants_hardware(1920, 1080));
+        assert!(!wants_hardware(1080, 1920));
+        assert!(wants_hardware(2560, 1440));
+        assert!(wants_hardware(3840, 2160));
+    }
+
+    /// Needs the uncommitted fixtures in `tests/fixtures/linux/media` and `libmpv`.
+    #[test]
+    fn fixtures_decode_with_the_expected_decoder() {
+        let Ok(lib) = MpvLibrary::load(None) else {
+            eprintln!("SKIPPED: libmpv is not installed");
+            return;
+        };
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/linux/media"
+        );
+        for (name, small) in [("loop-1080p.mp4", true), ("loop-4k.mp4", false)] {
+            let Ok(mp4) = std::fs::read(format!("{dir}/{name}")) else {
+                eprintln!("SKIPPED: {name} is missing");
+                continue;
+            };
+            let begin = Instant::now();
+            let mut video = SoftwareVideo::open(&lib, &mp4, || {}).unwrap();
+            let decoder = video.hardware_decoder();
+            eprintln!(
+                "{name}: {}x{} decoder={decoder:?} opened in {:?}",
+                video.width(),
+                video.height(),
+                begin.elapsed()
+            );
+            if small {
+                assert_eq!(decoder, None);
+            }
+            let pixels = video.render().unwrap();
+            assert!(pixels.chunks(4).any(|p| p[0] != pixels[0]), "flat frame");
+        }
+    }
 }
