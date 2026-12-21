@@ -462,6 +462,20 @@ impl SystemTrayIcon {
         self.emit_changes();
     }
 
+    /// Returns `true` while some panel shows `StatusNotifierItem` icons. Asked live, since the
+    /// user can enable or disable the panel extension at any time.
+    #[must_use]
+    pub fn has_host(&self) -> bool {
+        zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&self.connection)
+            .destination(WATCHER)
+            .and_then(|b| b.path(WATCHER_PATH))
+            .and_then(|b| b.interface(WATCHER))
+            .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+            .and_then(|b| b.build())
+            .and_then(|watcher| watcher.get_property::<bool>("IsStatusNotifierHostRegistered"))
+            .unwrap_or(false)
+    }
+
     /// Drains queued tray commands.
     pub fn poll_commands(&mut self) -> Vec<TrayCommand> {
         lock(&self.state).queue.drain(..).collect()
@@ -493,6 +507,7 @@ impl Drop for SystemTrayIcon {
 
 fn serve(name: &str, state: &Shared, icon: Option<Pixmap>) -> zbus::Result<Connection> {
     Builder::session()?
+        .method_timeout(std::time::Duration::from_secs(2))
         .serve_at(
             ITEM_PATH,
             Item {
