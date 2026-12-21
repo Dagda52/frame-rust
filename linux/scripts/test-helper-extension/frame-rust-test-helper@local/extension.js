@@ -23,6 +23,7 @@ const XML = `<node><interface name="${NAME}">
   <method name="Click"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
   <method name="Move"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
   <method name="Window"><arg type="s" direction="in" name="title"/><arg type="s" direction="in" name="action"/><arg type="i" direction="in" name="monitor"/></method>
+  <method name="ShowDesktop"/>
   <method name="Lock"/><method name="Unlock"/><method name="ShowOverview"/><method name="HideOverview"/>
 </interface></node>`;
 const STATE_TYPE = '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})';
@@ -171,6 +172,24 @@ export default class FrameRustTestHelper extends Extension {
         else if (action === 'maximize' || action === 'unmaximize')
             // Mutter 49 dropped the flags argument.
             w[action](...(w[action].length ? [Meta.MaximizeFlags.BOTH] : []));
+    }
+
+    // Presses Super+D, bound to "show desktop" as on Ubuntu (memory settings of this shell only).
+    ShowDesktop() {
+        new Gio.Settings({schema_id: 'org.gnome.desktop.wm.keybindings'})
+            .set_strv('show-desktop', ['<Super>d']);
+        const backend = global.stage.context?.get_backend() ?? Clutter.get_default_backend();
+        this._keyboard ??= backend.get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            let time = GLib.get_monotonic_time();
+            for (const [key, state] of [[Clutter.KEY_Super_L, Clutter.KeyState.PRESSED],
+                [Clutter.KEY_d, Clutter.KeyState.PRESSED],
+                [Clutter.KEY_d, Clutter.KeyState.RELEASED],
+                [Clutter.KEY_Super_L, Clutter.KeyState.RELEASED]])
+                this._keyboard.notify_keyval(time += 1000, key, state);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // Without a display manager (the private system bus of headless-gnome.sh) there is no

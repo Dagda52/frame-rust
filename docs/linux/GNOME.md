@@ -60,7 +60,10 @@ Ctrl-C. Press Ctrl-C (or close the terminal) to remove the wallpaper.
    could make the extension pin, resize or hide an arbitrary window.
 3. The extension sends `CursorMoved` (at most 30 per second), `MonitorsChanged` and
    `StateChanged` **only** to registered workers, not to every program on the session bus, and
-   `GetState` answers only them. The first two are not sent while the
+   `GetState` answers only them. **This is not access control:** any program on your session
+   bus can call `Register()` and then read, from `GetState`, which monitors have maximized or
+   fullscreen windows, whether the screen is locked, and the focused window's process ID, monitor
+   and whether it is maximized, fullscreen or covers the monitor. No titles or geometry are sent. The first two are not sent while the
    screen is locked (`MonitorsChanged` is withheld too; the worker re-reads the layout with
    `GetMonitors` when it needs it).
 4. The worker keeps the same D-Bus connection for its whole life, since the registration belongs
@@ -93,6 +96,15 @@ To watch them, build the tests and run the diagnostic inside your session:
 ```bash
 FRAME_PAUSE_SECONDS=30 cargo test -p frame-desktop-host --lib \
     linux::host::tests::print_pause_states -- --ignored --exact --nocapture
+```
+
+Windows hidden by "Show Desktop" (Super+D on Ubuntu) do not count. The extension side can be
+checked in an isolated shell, without building frame-rust:
+
+```bash
+linux/scripts/headless-gnome.sh start wstate
+linux/scripts/headless-gnome.sh run wstate -- python3 linux/scripts/check-window-state.py
+linux/scripts/headless-gnome.sh stop wstate
 ```
 
 The window state is an addition to the D-Bus interface (`StateVersion`, `GetState`,

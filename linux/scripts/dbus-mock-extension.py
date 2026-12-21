@@ -26,8 +26,8 @@ from gi.repository import Gio, GLib
 VERSION = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 FAIL_REGISTER = len(sys.argv) > 2 and sys.argv[2] == "failregister"
 STATE = len(sys.argv) > 2 and sys.argv[2] == "state"
-STATE_SIGNATURE = "(ba(sbb)(sbbiiiiiiu))"
-NO_FOCUS = ("", False, False, 0, 0, 0, 0, 0, 0, 0)
+STATE_SIGNATURE = "(ba(sbb)(sbbbu))"
+NO_FOCUS = ("", False, False, False, 0)
 registered = []
 XML = """
 <node><interface name="io.github.frame_rust.Wallpaper1">
@@ -37,7 +37,7 @@ XML = """
   <signal name="CursorMoved"><arg type="i" name="x"/><arg type="i" name="y"/><arg type="i" name="monitor"/></signal>
   <signal name="MonitorsChanged"/>
   <property name="StateVersion" type="u" access="read"/>
-  <method name="GetState"><arg type="b" direction="out"/><arg type="a(sbb)" direction="out"/><arg type="(sbbiiiiiiu)" direction="out"/></method>
+  <method name="GetState"><arg type="b" direction="out"/><arg type="a(sbb)" direction="out"/><arg type="(sbbbu)" direction="out"/></method>
 </interface></node>"""
 if not STATE:
     # An extension from before the window state: neither the property nor the method exists.

@@ -15,7 +15,7 @@
 //! windows that are already mapped; when it goes away the loss is logged once.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -44,17 +44,17 @@ const STATE_VERSION: u32 = 1;
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `(locked, [(connector, fullscreen, maximized)], focused window)` of `GetState` and
-/// `StateChanged`. The focused window is `(connector, fullscreen, maximized, x, y, width,
-/// height, monitor width, monitor height, pid)` with an empty connector when there is none.
+/// `StateChanged`. The focused window is `(connector, fullscreen, maximized, covers, pid)` with
+/// an empty connector when there is none.
 type RawState = (
     bool,
     Vec<(String, bool, bool)>,
-    (String, bool, bool, i32, i32, i32, i32, i32, i32, u32),
+    (String, bool, bool, bool, u32),
 );
 
 /// Converts the wire state into the backend-neutral one.
 fn parse_state((locked, monitors, focus): RawState) -> ShellState {
-    let (connector, fullscreen, maximized, x, y, width, height, mw, mh, pid) = focus;
+    let (connector, fullscreen, maximized, covers, pid) = focus;
     ShellState {
         locked,
         monitors: monitors
@@ -69,8 +69,7 @@ fn parse_state((locked, monitors, focus): RawState) -> ShellState {
             connector,
             fullscreen,
             maximized,
-            rect: (x, y, width, height),
-            monitor_size: (mw, mh),
+            covers,
             app: AppIdentity::Pid(pid),
         }),
     }
@@ -79,17 +78,51 @@ fn parse_state((locked, monitors, focus): RawState) -> ShellState {
 /// Latest window state written by the signal and owner threads.
 #[derive(Debug, Default)]
 struct StateSlot {
-    state: Mutex<Option<ShellState>>,
+    inner: Mutex<SlotInner>,
     changed: AtomicBool,
 }
 
+/// What [`StateSlot`] guards: the state and whose reports may update it.
+#[derive(Debug, Default)]
+struct SlotInner {
+    /// Unique bus name of the current extension owner; `None` while it is off the bus.
+    owner: Option<String>,
+    state: Option<ShellState>,
+}
+
 impl StateSlot {
-    fn store(&self, state: Option<ShellState>) {
-        let mut current = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if *current != state {
-            *current = state;
+    fn lock(&self) -> MutexGuard<'_, SlotInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace(&self, inner: &mut SlotInner, state: Option<ShellState>) {
+        if inner.state != state {
+            inner.state = state;
             self.changed.store(true, Ordering::Release);
         }
+    }
+
+    /// Records the new owner. Without one the state is cleared, as nothing could report an
+    /// unlock or un-maximize any more.
+    fn set_owner(&self, owner: Option<String>) {
+        let mut inner = self.lock();
+        inner.owner = owner;
+        if inner.owner.is_none() {
+            self.replace(&mut inner, None);
+        }
+    }
+
+    /// Stores a report of `sender`, unless it is not (or no longer) the owner: a signal still
+    /// queued when the extension left must not bring back a stale state.
+    fn store_from(&self, sender: Option<&str>, state: Option<ShellState>) {
+        let mut inner = self.lock();
+        if sender.is_some() && inner.owner.as_deref() == sender {
+            self.replace(&mut inner, state);
+        }
+    }
+
+    fn state(&self) -> Option<ShellState> {
+        self.lock().state.clone()
     }
 }
 
@@ -266,11 +299,7 @@ impl ShellBackend for GnomeShellBackend {
     }
 
     fn window_state(&self) -> Option<ShellState> {
-        self.window_state
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.window_state.state()
     }
 
     fn window_state_pending(&self) -> bool {
@@ -409,7 +438,12 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     // Read after subscribing and before the signal thread starts: signals queued meanwhile are
     // applied in order on top of this.
     let window_state = Arc::new(StateSlot::default());
-    window_state.store(fetch_state(&connection));
+    let owner = BusName::try_from(BUS_NAME)
+        .ok()
+        .and_then(|name| dbus.get_name_owner(name).ok())
+        .map(|owner| owner.to_string());
+    window_state.set_owner(owner.clone());
+    window_state.store_from(owner.as_deref(), fetch_state(&connection));
     let worker = {
         let window_state = Arc::clone(&window_state);
         let cursor = Arc::clone(&cursor);
@@ -438,7 +472,10 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                         }
                         Some("MonitorsChanged") => layout_changed.store(true, Ordering::Release),
                         Some("StateChanged") => match message.body().deserialize::<RawState>() {
-                            Ok(raw) => window_state.store(Some(parse_state(raw))),
+                            Ok(raw) => window_state.store_from(
+                                header.sender().map(|sender| sender.as_str()),
+                                Some(parse_state(raw)),
+                            ),
                             Err(err) => tracing::warn!(
                                 error = %err,
                                 "ignoring a malformed StateChanged signal"
@@ -463,22 +500,20 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let owner = owner.map(|owner| owner.to_string());
+                    window_state.set_owner(owner.clone());
                     match tracker.observe(owner.is_some()) {
                         OwnerAction::Ignore => {}
-                        OwnerAction::WarnGone => {
-                            // Nothing can report an unlock or un-maximize any more.
-                            window_state.store(None);
-                            tracing::warn!(
-                                "the GNOME Shell extension left the bus; wallpaper windows show \
-                                 as normal windows until it returns"
-                            );
-                        }
+                        OwnerAction::WarnGone => tracing::warn!(
+                            "the GNOME Shell extension left the bus; wallpaper windows show as \
+                             normal windows until it returns"
+                        ),
                         OwnerAction::Reregister => match register_with_extension(&connection) {
                             Ok(()) => {
                                 tracing::info!("registered again with the GNOME Shell extension");
                                 // The layout may have changed while the extension was away.
                                 layout_changed.store(true, Ordering::Release);
-                                window_state.store(fetch_state(&connection));
+                                window_state.store_from(owner.as_deref(), fetch_state(&connection));
                             }
                             Err(err) => tracing::warn!(
                                 error = %err,
@@ -533,18 +568,39 @@ mod tests {
     }
 
     #[test]
+    fn reports_queued_before_the_extension_left_are_dropped() {
+        let slot = StateSlot::default();
+        let locked = || {
+            Some(ShellState {
+                locked: true,
+                ..ShellState::default()
+            })
+        };
+        slot.set_owner(Some(":1.5".to_owned()));
+        slot.store_from(Some(":1.5"), locked());
+        assert_eq!(slot.state(), locked());
+        slot.set_owner(None);
+        assert_eq!(slot.state(), None);
+        slot.store_from(Some(":1.5"), locked());
+        assert_eq!(slot.state(), None, "stale report restored the lock");
+        slot.set_owner(Some(":1.9".to_owned()));
+        slot.store_from(Some(":1.5"), locked());
+        slot.store_from(None, locked());
+        assert_eq!(slot.state(), None);
+    }
+
+    #[test]
     fn wire_state_maps_to_the_shell_state() {
-        let empty = (String::new(), false, false, 0, 0, 0, 0, 0, 0, 0);
+        let empty = (String::new(), false, false, false, 0);
         let state = parse_state((true, vec![("DP-1".to_owned(), true, false)], empty));
         assert!(state.locked);
         assert!(state.focus.is_none());
         assert!(state.monitors[0].fullscreen && !state.monitors[0].maximized);
-        let focus = ("DP-2".to_owned(), false, true, 1, 2, 3, 4, 100, 50, 42);
+        let focus = ("DP-2".to_owned(), false, true, false, 42);
         let focus = parse_state((false, Vec::new(), focus))
             .focus
             .expect("focus");
-        assert_eq!(focus.rect, (1, 2, 3, 4));
-        assert_eq!(focus.monitor_size, (100, 50));
+        assert!(!focus.covers);
         assert_eq!(focus.app, AppIdentity::Pid(42));
         assert!(focus.maximized && !focus.fullscreen);
     }
