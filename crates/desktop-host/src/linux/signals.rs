@@ -3,8 +3,8 @@
 //!
 //! Window state comes from the GNOME Shell extension or from
 //! `zwlr_foreign_toplevel_manager_v1`; session lock and power come from `system.rs`.
-//! App rules are written as `.exe` names on every OS, so a Linux process matches a rule by its
-//! basename with or without that suffix.
+//! App rules name a program; rules written on Windows carry `.exe`, so a Linux process matches
+//! a rule by its basename with or without that suffix.
 
 use std::fs;
 

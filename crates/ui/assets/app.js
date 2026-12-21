@@ -114,8 +114,14 @@
     const root = document.documentElement;
     if (platform !== "linux" || root.dataset.platform === "linux") return;
     root.dataset.platform = "linux";
+    // Loose GIF files are their own library type; without it they are counted but filtered out.
+    LIB_TYPES.push("GIF");
+    state.libFilters.types.add("GIF");
+    buildFilterDrawers();
     for (const chip of document.querySelectorAll("#app-rule-chips .quick-chip")) {
-      chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase();
+      // OBS is `obs64.exe` on Windows but `obs` here.
+      chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase()
+        .replace(/^obs64$/, "obs");
     }
     for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
     // Spanning one wallpaper across monitors is not supported on Linux yet.
@@ -419,6 +425,8 @@
     search: "",
     draftProps: {},
     extraDirsDraft: [],
+    // What the Settings form was last filled with, to tell unsaved edits from saved values.
+    shownSettings: {},
     settingsTab: "quality",
     appRulesDraft: [],
     playlistsDraft: [],
@@ -643,7 +651,11 @@
     }
 
     if (state.settings) {
-      state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
+      const savedDirs = JSON.stringify(state.settings.extraLibraryDirs || []);
+      if (savedDirs !== state.shownSettings.extraDirs) {
+        state.shownSettings.extraDirs = savedDirs;
+        state.extraDirsDraft = JSON.parse(savedDirs);
+      }
       state.appRulesDraft = (state.settings.appRules || []).map((r) => ({ ...r }));
       state.playlistsDraft = (state.settings.playlists || []).map((p) => ({
         id: p.id,
@@ -940,7 +952,7 @@
     const typeArr = [...f.types];
     const primaryType = typeArr.length === 1 ? typeArr[0] : "";
     if (typeArr.length > 1) {
-      for (const t of typeArr) extraTags.push(t);
+      for (const type of typeArr) extraTags.push(type);
     }
 
     post({
@@ -1337,10 +1349,10 @@
         dot.title = t("discover.downloadedInInstalled", "Downloaded in Installed");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -1567,10 +1579,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -2072,10 +2084,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -2671,8 +2683,47 @@
     }
   }
 
+  // These controls save as soon as they change, so they always show the saved value.
+  const INSTANT_SETTINGS = ["set-start-windows", "set-active-playlist"];
+
+  function settingsFields() {
+    return [...document.querySelectorAll('input[id^="set-"], select[id^="set-"]')]
+      .filter((el) => !INSTANT_SETTINGS.includes(el.id));
+  }
+
+  /**
+   * Fills the Settings form without reverting unsaved edits: a state push (an app rule added,
+   * a wallpaper applied) only overwrites a control whose saved value changed.
+   */
   function renderSettings() {
     if (!state.settings) return;
+    const value = (el) => (el.type === "checkbox" ? el.checked : el.value);
+    const shown = state.shownSettings.fields || {};
+    const edited = settingsFields().filter((el) => el.id in shown && value(el) !== shown[el.id])
+      .map((el) => [el, value(el)]);
+    const draft = { ...state.qualityDraft };
+
+    fillSettingsForm();
+
+    const saved = Object.fromEntries(settingsFields().map((el) => [el.id, value(el)]));
+    for (const [el, unsaved] of edited) {
+      if (saved[el.id] !== shown[el.id]) continue;
+      if (el.type === "checkbox") el.checked = unsaved; else el.value = unsaved;
+    }
+    state.shownSettings.fields = saved;
+
+    const savedQuality = JSON.stringify(state.qualityDraft);
+    if (savedQuality === state.shownSettings.quality) state.qualityDraft = draft;
+    state.shownSettings.quality = savedQuality;
+
+    const volume = document.getElementById("set-volume");
+    updateSliderFill(volume);
+    document.getElementById("set-volume-val").textContent = `${volume.value}%`;
+    syncFpsPresetButtons(Number(document.getElementById("set-fps").value));
+    syncQualityPresetButtons();
+  }
+
+  function fillSettingsForm() {
     document.getElementById("settings-config-path").textContent = state.configPath;
     state.qualityDraft.preset = state.settings.qualityPreset || "high";
     state.qualityDraft.renderScalePercent = Number(state.settings.renderScalePercent || 100);
@@ -2758,6 +2809,39 @@
     });
   }
 
+  // WebKitGTK titles `window.confirm` "JavaScript - frameui://…", so Linux draws its own.
+  function confirmDelete(message, onConfirm) {
+    if (document.documentElement.dataset.platform !== "linux") {
+      if (window.confirm(message)) onConfirm();
+      return;
+    }
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm-dialog";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const form = document.createElement("form");
+    form.method = "dialog";
+    for (const [value, label] of [
+      ["cancel", t("yt.cancel", "Cancel")],
+      ["delete", t("ctx.deleteFromDisk", "Delete from Disk")],
+    ]) {
+      const button = document.createElement("button");
+      button.className = value === "delete" ? "win-btn is-danger" : "win-btn";
+      button.value = value;
+      button.textContent = label;
+      form.appendChild(button);
+    }
+    dialog.append(text, form);
+    // Keep Space and Enter on the buttons; the page's shortcuts must not see them.
+    dialog.addEventListener("keydown", (e) => e.stopPropagation());
+    dialog.addEventListener("close", () => {
+      if (dialog.returnValue === "delete") onConfirm();
+      dialog.remove();
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
   function renderAppRules() {
     const list = document.getElementById("app-rules-list");
     if (!list) return;
@@ -2805,7 +2889,9 @@
     if (!exe) return;
     exe = exe.split(/[\\/]/).pop().trim().toLowerCase();
     if (!exe) return;
-    if (document.documentElement.dataset.platform !== "linux" && !exe.endsWith(".exe")) exe += ".exe";
+    if (document.documentElement.dataset.platform === "linux") exe = exe.replace(/\.exe$/, "");
+    else if (!exe.endsWith(".exe")) exe += ".exe";
+    if (!exe) return;
     const existing = state.appRulesDraft.find((r) => r.exe_name.toLowerCase() === exe);
     if (existing) {
       existing.action = action;
@@ -3321,9 +3407,10 @@
       } else if (action === "removeImported") {
         post({ cmd: "removeImported", path: wp.path });
       } else if (action === "deleteFromDisk") {
-        if (window.confirm(t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }))) {
-          post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
-        }
+        confirmDelete(
+          t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }),
+          () => post({ cmd: "deleteDownloadedWallpaper", path: wp.path })
+        );
       } else if (action === "togglePlaylist") {
         const pid = btn.dataset.playlistId;
         if (pid) toggleWallpaperInPlaylist(pid, wp);
@@ -3814,6 +3901,8 @@
       const weAssets = document.getElementById("set-we-assets").value.trim();
       const matchedPreset = detectMatchingQualityPreset();
       state.inspectorMonitorOverridden = false;
+      // Whatever the backend keeps after sanitizing is what the form should show.
+      state.shownSettings = {};
       post({
         cmd: "saveSettings",
         quality_preset: matchedPreset,
