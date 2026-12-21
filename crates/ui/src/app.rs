@@ -1128,7 +1128,13 @@ impl UiApp {
                 } else {
                     self.pending_auto_resume = None;
                 }
-            } else if last_telemetry.elapsed() >= Duration::from_secs(2) {
+            } else if last_telemetry.elapsed()
+                >= if self.supervisor.has_stream_telemetry() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(2)
+                }
+            {
                 last_telemetry = Instant::now();
                 if let Some(ref session) = self.session
                     && session.webview_visible

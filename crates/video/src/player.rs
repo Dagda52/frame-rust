@@ -139,6 +139,16 @@ pub struct VideoPlaybackStats {
     pub estimated_fps: Option<f64>,
     /// Dropped frame count since playback started.
     pub dropped_frames: Option<i64>,
+    /// Live network download speed into mpv's demuxer cache in bytes/sec.
+    pub cache_speed_bps: Option<i64>,
+    /// Seconds of stream buffered ahead in mpv's demuxer cache.
+    pub cache_duration_secs: Option<f64>,
+    /// Decoded video stream bitrate in bits/sec.
+    pub video_bitrate_bps: Option<f64>,
+    /// Decoded audio stream bitrate in bits/sec.
+    pub audio_bitrate_bps: Option<f64>,
+    /// Active video codec reported by mpv (e.g. `"vp9"`, `"h264"`, `"av1"`).
+    pub video_codec: Option<String>,
 }
 
 /// One hardware-accelerated `libmpv` video player attached to a monitor's embedded `HWND`.
@@ -285,11 +295,12 @@ impl VideoPlayer {
             ("sub", "no"),
             ("audio-display", "no"),
             ("deband", "no"),
-            // Fast bilinear/spline scaling keeps integrated GPU power near minimum.
-            ("scale", "bilinear"),
-            ("cscale", "bilinear"),
-            ("dscale", "bilinear"),
-            ("dither-depth", "no"),
+            // High-quality scaling prevents blurry upscaling/downscaling and banding while
+            // staying single-pass on D3D11 hardware.
+            ("scale", "spline36"),
+            ("cscale", "spline36"),
+            ("dscale", "mitchell"),
+            ("dither-depth", "auto"),
         ] {
             // Non-fatal if an older libmpv ignores a minor tuning option, log at debug.
             if let Err(err) = handle.set_option_string(opt, val) {
@@ -302,9 +313,9 @@ impl VideoPlayer {
                 ("terminal", "no"),
                 ("msg-level", "all=no"),
                 ("cache", "yes"),
-                ("demuxer-max-bytes", "32MiB"),
-                ("demuxer-max-back-bytes", "8MiB"),
-                ("demuxer-readahead-secs", "20"),
+                ("demuxer-max-bytes", "64MiB"),
+                ("demuxer-max-back-bytes", "16MiB"),
+                ("demuxer-readahead-secs", "25"),
                 (
                     "demuxer-lavf-o",
                     "protocol_whitelist=https,tls,tcp,hls,crypto",
@@ -517,7 +528,7 @@ impl VideoPlayer {
         self.handle.drain_events()
     }
 
-    /// Queries live hardware decoding & frame-rate telemetry from `libmpv`.
+    /// Queries live hardware decoding, frame-rate, and network cache telemetry from `libmpv`.
     #[must_use]
     pub fn query_stats(&self) -> VideoPlaybackStats {
         VideoPlaybackStats {
@@ -527,6 +538,11 @@ impl VideoPlayer {
             video_height: self.handle.get_property_i64("video-params/h"),
             estimated_fps: self.handle.get_property_f64("estimated-vf-fps"),
             dropped_frames: self.handle.get_property_i64("vo-drop-frame-count"),
+            cache_speed_bps: self.handle.get_property_i64("cache-speed"),
+            cache_duration_secs: self.handle.get_property_f64("demuxer-cache-duration"),
+            video_bitrate_bps: self.handle.get_property_f64("video-bitrate"),
+            audio_bitrate_bps: self.handle.get_property_f64("audio-bitrate"),
+            video_codec: self.handle.get_property_string("video-codec"),
         }
     }
 

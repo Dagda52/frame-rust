@@ -592,6 +592,7 @@
     state.status = status || state.status;
     renderTopLiveStatus();
     renderStatusbar();
+    recordStreamNetworkTelemetry(state.status);
   };
 
   window.__frameDragState = function (active) {
@@ -3728,6 +3729,7 @@
       if (e.key === "Escape") {
         closeContextMenu();
         closeImportMenu();
+        toggleNetworkMonitor(false);
         if (document.activeElement === searchInp) {
           state.search = "";
           searchInp.value = "";
@@ -3760,9 +3762,283 @@
     });
   }
 
+  // ---------------- Network Usage Monitor ----------------
+  const NET_HISTORY_MAX = 60;
+  const netMon = {
+    open: false,
+    history: [],
+    peakBps: 0,
+    streamSessionOffset: 0,
+    lastRawSessionBytes: 0,
+    dlSessionBytes: 0,
+    dlActiveBytes: 0,
+    dlActiveSpeedText: "",
+    dlActive: false,
+    dlLastSeenAt: 0,
+  };
+
+  function formatNetRate(bps) {
+    const v = Math.max(0, Number(bps) || 0);
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB/s`;
+    if (v >= 1024) return `${(v / 1024).toFixed(0)} KB/s`;
+    return `${Math.round(v)} B/s`;
+  }
+
+  function formatNetMbps(bps) {
+    const mbps = (Math.max(0, Number(bps) || 0) * 8) / 1_000_000;
+    return `${mbps.toFixed(1)} Mbps`;
+  }
+
+  function formatNetBytes(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
+    return "0 MB";
+  }
+
+  function formatElapsedShort(secs) {
+    const total = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function parseSpeedToBps(text) {
+    if (!text) return 0;
+    const m = String(text).match(/([0-9]+(?:\.[0-9]+)?)\s*([KMG]?i?B)\/s/i);
+    if (!m) return 0;
+    const n = parseFloat(m[1]);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    const unit = m[2].toUpperCase();
+    if (unit === "GIB" || unit === "GB") return n * 1024 * 1024 * 1024;
+    if (unit === "MIB" || unit === "MB") return n * 1024 * 1024;
+    if (unit === "KIB" || unit === "KB") return n * 1024;
+    return n;
+  }
+
+  function recordStreamNetworkTelemetry(status) {
+    const tel = status && status.streamTelemetry;
+    const rawSession = Math.max(0, Number(status && status.sessionNetworkBytes) || 0);
+    netMon.lastRawSessionBytes = rawSession;
+    const dlBps = netMon.dlActive ? parseSpeedToBps(netMon.dlActiveSpeedText) : 0;
+    const streamBps = tel && !tel.paused ? Math.max(0, Number(tel.speedBps) || 0) : 0;
+    const totalBps = streamBps + dlBps;
+
+    netMon.history.push(totalBps);
+    if (netMon.history.length > NET_HISTORY_MAX) {
+      netMon.history.shift();
+    }
+    if (totalBps > netMon.peakBps) netMon.peakBps = totalBps;
+    if (tel && Number(tel.peakSpeedBps) > netMon.peakBps) {
+      netMon.peakBps = Number(tel.peakSpeedBps);
+    }
+    renderNetworkMonitor(status);
+  }
+
+  window.__frameRecordDownloadProgress = function (downloadedBytes, speedText, label) {
+    const cur = Math.max(0, Number(downloadedBytes) || 0);
+    if (!netMon.dlActive) {
+      netMon.dlActive = true;
+      netMon.dlActiveBytes = 0;
+    }
+    if (cur >= netMon.dlActiveBytes) {
+      netMon.dlSessionBytes += cur - netMon.dlActiveBytes;
+      netMon.dlActiveBytes = cur;
+    } else {
+      // New file/stream segment started inside yt-dlp.
+      netMon.dlSessionBytes += cur;
+      netMon.dlActiveBytes = cur;
+    }
+    netMon.dlActiveSpeedText = speedText || "";
+    netMon.dlLastSeenAt = Date.now();
+    const note = document.getElementById("net-dl-note");
+    if (note) {
+      const parts = [label || "Downloading"];
+      if (cur > 0) parts.push(formatNetBytes(cur));
+      if (speedText) parts.push(speedText);
+      note.textContent = parts.join(" · ");
+      note.hidden = false;
+    }
+    renderNetworkMonitor(state.status);
+  };
+
+  window.__frameRecordDownloadDone = function () {
+    netMon.dlActive = false;
+    netMon.dlActiveBytes = 0;
+    netMon.dlActiveSpeedText = "";
+    const note = document.getElementById("net-dl-note");
+    if (note) note.hidden = true;
+    renderNetworkMonitor(state.status);
+  };
+
+  function renderNetworkSparkline() {
+    const line = document.getElementById("net-spark-line");
+    const area = document.getElementById("net-spark-area");
+    const maxEl = document.getElementById("net-chart-max");
+    if (!line || !area || !maxEl) return;
+
+    const w = 280;
+    const h = 52;
+    const pts = netMon.history;
+    if (pts.length === 0) {
+      line.setAttribute("points", "");
+      area.setAttribute("d", "");
+      maxEl.textContent = "0 KB/s";
+      return;
+    }
+    const maxVal = Math.max(64 * 1024, ...pts);
+    maxEl.textContent = formatNetRate(maxVal);
+
+    const step = w / Math.max(1, NET_HISTORY_MAX - 1);
+    const startIdx = Math.max(0, NET_HISTORY_MAX - pts.length);
+    const coords = pts.map((val, i) => {
+      const x = ((startIdx + i) * step).toFixed(1);
+      const y = (h - 2 - (Math.max(0, val) / maxVal) * (h - 6)).toFixed(1);
+      return `${x},${y}`;
+    });
+    line.setAttribute("points", coords.join(" "));
+    const firstX = ((startIdx) * step).toFixed(1);
+    const lastX = ((startIdx + pts.length - 1) * step).toFixed(1);
+    area.setAttribute("d", `M${firstX},${h} L${coords.join(" L")} L${lastX},${h} Z`);
+  }
+
+  function renderNetworkMonitor(status) {
+    const tel = status && status.streamTelemetry;
+    const pill = document.getElementById("btn-net-monitor");
+    const pillText = document.getElementById("net-pill-text");
+    const dot = document.getElementById("net-dot");
+    const popDot = document.getElementById("net-pop-dot");
+    if (!pill || !pillText || !dot) return;
+
+    const rawSession = Math.max(0, Number(status && status.sessionNetworkBytes) || 0);
+    const streamSession = Math.max(0, rawSession - netMon.streamSessionOffset);
+    const totalSession = streamSession + netMon.dlSessionBytes;
+    const dlBps = netMon.dlActive ? parseSpeedToBps(netMon.dlActiveSpeedText) : 0;
+    const curBps = (tel && !tel.paused ? Math.max(0, Number(tel.speedBps) || 0) : 0) + dlBps;
+    const isActive = Boolean((tel && !tel.paused) || netMon.dlActive);
+    const isPaused = Boolean(tel && tel.paused && !netMon.dlActive);
+
+    dot.className = `net-dot${isActive ? " is-active" : isPaused ? " is-paused" : ""}`;
+    if (popDot) popDot.className = dot.className;
+    pill.classList.toggle("is-active", isActive);
+    pill.classList.toggle("is-open", netMon.open);
+
+    if (isActive) {
+      const resTag = tel && tel.height ? ` ${tel.height}p` : "";
+      pillText.textContent = `↓ ${formatNetRate(curBps)}${resTag} · ${formatNetBytes(totalSession)}`;
+    } else if (totalSession > 0) {
+      pillText.textContent = `Net: ${formatNetBytes(totalSession)}`;
+    } else {
+      pillText.textContent = "Net: Idle";
+    }
+
+    if (!netMon.open) return;
+
+    document.getElementById("net-rate-val").textContent = formatNetRate(curBps);
+    document.getElementById("net-rate-mbps").textContent = formatNetMbps(curBps);
+    document.getElementById("net-peak-val").textContent = formatNetRate(netMon.peakBps);
+    document.getElementById("net-peak-mbps").textContent = formatNetMbps(netMon.peakBps);
+    document.getElementById("net-stream-total").textContent = tel ? formatNetBytes(tel.sessionBytes) : "0 MB";
+    document.getElementById("net-stream-time").textContent = tel
+      ? `${tel.paused ? "Paused · " : tel.isLive ? "LIVE · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
+      : "Idle";
+    document.getElementById("net-session-total").textContent = formatNetBytes(totalSession);
+    document.getElementById("net-dl-sub").textContent = netMon.dlSessionBytes > 0
+      ? `Downloads: ${formatNetBytes(netMon.dlSessionBytes)}`
+      : "Stream + downloads";
+
+    const details = document.getElementById("net-stream-details");
+    if (tel) {
+      details.hidden = false;
+      const resEl = document.getElementById("net-badge-res");
+      resEl.textContent = tel.width && tel.height ? `${tel.width}×${tel.height}` : "Buffering…";
+      resEl.classList.toggle("is-accent", Boolean(tel.height && tel.height >= 1440));
+
+      const fpsEl = document.getElementById("net-badge-fps");
+      if (tel.fps) {
+        fpsEl.textContent = `${Math.round(tel.fps)} fps`;
+        fpsEl.hidden = false;
+      } else {
+        fpsEl.hidden = true;
+      }
+
+      const codecEl = document.getElementById("net-badge-codec");
+      if (tel.codec) {
+        codecEl.textContent = tel.codec;
+        codecEl.hidden = false;
+      } else {
+        codecEl.hidden = true;
+      }
+
+      const protoEl = document.getElementById("net-badge-proto");
+      if (tel.protocol) {
+        protoEl.textContent = tel.protocol;
+        protoEl.hidden = false;
+      } else {
+        protoEl.hidden = true;
+      }
+
+      const hwEl = document.getElementById("net-badge-hwdec");
+      if (tel.hwdec) {
+        hwEl.textContent = tel.hwdec === "no" ? "SW decode" : tel.hwdec;
+        hwEl.hidden = false;
+      } else {
+        hwEl.hidden = true;
+      }
+
+      const bufSecs = Math.max(0, Number(tel.bufferSecs) || 0);
+      document.getElementById("net-buf-label").textContent = `Buffer: ${bufSecs.toFixed(1)}s`;
+      const brTotal = (Number(tel.videoBitrateBps) || 0) + (Number(tel.audioBitrateBps) || 0);
+      document.getElementById("net-bitrate-label").textContent = brTotal > 0
+        ? `${(brTotal / 1_000_000).toFixed(1)} Mbps`
+        : "";
+      const fillPct = Math.min(100, (bufSecs / 25) * 100);
+      document.getElementById("net-buf-fill").style.width = `${fillPct.toFixed(1)}%`;
+
+      const footBits = [`yt-${tel.videoId}`];
+      if (tel.droppedFrames > 0) footBits.push(`${tel.droppedFrames} dropped`);
+      document.getElementById("net-meta-foot").textContent = footBits.join(" · ");
+    } else {
+      details.hidden = true;
+    }
+
+    renderNetworkSparkline();
+  }
+
+  function toggleNetworkMonitor(force) {
+    const pop = document.getElementById("net-popover");
+    const pill = document.getElementById("btn-net-monitor");
+    if (!pop || !pill) return;
+    netMon.open = typeof force === "boolean" ? force : !netMon.open;
+    pop.hidden = !netMon.open;
+    pill.setAttribute("aria-expanded", netMon.open ? "true" : "false");
+    renderNetworkMonitor(state.status);
+  }
+
+  function resetNetworkMonitor() {
+    netMon.history = [];
+    netMon.peakBps = 0;
+    netMon.streamSessionOffset = netMon.lastRawSessionBytes;
+    netMon.dlSessionBytes = 0;
+    renderNetworkMonitor(state.status);
+  }
+
+  function wireNetworkMonitor() {
+    const pill = document.getElementById("btn-net-monitor");
+    const closeBtn = document.getElementById("btn-net-close");
+    const resetBtn = document.getElementById("btn-net-reset");
+    if (pill) pill.addEventListener("click", () => toggleNetworkMonitor());
+    if (closeBtn) closeBtn.addEventListener("click", () => toggleNetworkMonitor(false));
+    if (resetBtn) resetBtn.addEventListener("click", resetNetworkMonitor);
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     captureI18nDefaults();
     wireEvents();
+    wireNetworkMonitor();
     post({ cmd: "bootstrap" });
   });
 })();

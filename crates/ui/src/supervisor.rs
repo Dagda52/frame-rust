@@ -6,14 +6,17 @@
 //! crash isolation and zero leaked processes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use frame_scene::AppSettings;
+use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
 
 use crate::i18n::{tr_fmt, tr_or};
@@ -46,6 +49,10 @@ pub struct SupervisorStatus {
     pub pid: Option<u32>,
     /// Total live Working Set RAM across all running wallpaper workers in MiB.
     pub memory_mb: Option<f32>,
+    /// Live network & playback telemetry from the active stream worker (if streaming).
+    pub stream_telemetry: Option<StreamTelemetry>,
+    /// Total stream bytes downloaded across the entire `frame-rust` app session.
+    pub session_network_bytes: u64,
     /// Whether playback is manually paused.
     pub paused: bool,
     /// Whether global audio is muted.
@@ -54,11 +61,14 @@ pub struct SupervisorStatus {
     pub last_error: Option<String>,
 }
 
+type SharedTelemetry = Arc<Mutex<Option<StreamTelemetry>>>;
+
 struct WorkerSlot {
     monitor_key: String,
     wallpaper_path: PathBuf,
     title: String,
     child: Option<Child>,
+    telemetry: SharedTelemetry,
 }
 
 /// RAII Win32 manual-reset named event used to detect when a newly spawned wallpaper worker
@@ -153,6 +163,7 @@ pub struct WallpaperSupervisor {
     job: Option<OwnedJobObject>,
     workers: BTreeMap<String, WorkerSlot>,
     retiring: Vec<RetiringWorker>,
+    completed_network_bytes: u64,
     next_event_seq: u64,
     paused: bool,
     last_error: Option<String>,
@@ -169,6 +180,7 @@ impl WallpaperSupervisor {
             job,
             workers: BTreeMap::new(),
             retiring: Vec::new(),
+            completed_network_bytes: 0,
             next_event_seq: 1,
             paused: false,
             last_error: None,
@@ -210,24 +222,30 @@ impl WallpaperSupervisor {
         // Collect previously active children so they stay visible on the desktop while the
         // new worker initializes, then retire cleanly the instant frame 1 signals readiness.
         let mut old_children: Vec<Child> = Vec::new();
+        let mut flushed_bytes: u64 = 0;
         if key == "default" {
             for (_, mut slot) in std::mem::take(&mut self.workers) {
+                flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&slot.telemetry));
                 if let Some(c) = slot.child.take() {
                     old_children.push(c);
                 }
             }
         } else {
-            if let Some(mut old_default) = self.workers.remove("default")
-                && let Some(c) = old_default.child.take()
-            {
-                old_children.push(c);
+            if let Some(mut old_default) = self.workers.remove("default") {
+                flushed_bytes =
+                    flushed_bytes.saturating_add(take_slot_bytes(&old_default.telemetry));
+                if let Some(c) = old_default.child.take() {
+                    old_children.push(c);
+                }
             }
-            if let Some(mut old_slot) = self.workers.remove(&key)
-                && let Some(c) = old_slot.child.take()
-            {
-                old_children.push(c);
+            if let Some(mut old_slot) = self.workers.remove(&key) {
+                flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&old_slot.telemetry));
+                if let Some(c) = old_slot.child.take() {
+                    old_children.push(c);
+                }
             }
         }
+        self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed_bytes);
 
         // Only attach an overlap ready-event when there is at least one previous worker to retire.
         let (event_name, ready_event) = if old_children.is_empty() {
@@ -240,10 +258,10 @@ impl WallpaperSupervisor {
             (ev.as_ref().map(|_| name), ev)
         };
 
-        let child =
+        let (child, telemetry) =
             match self.spawn_worker_process(&key, &wallpaper_path, settings, event_name.as_deref())
             {
-                Ok(c) => c,
+                Ok(pair) => pair,
                 Err(err) => {
                     // New spawn failed immediately: tear down displaced workers cleanly.
                     for mut c in old_children {
@@ -277,6 +295,7 @@ impl WallpaperSupervisor {
                 wallpaper_path,
                 title: resolved_title,
                 child: Some(child),
+                telemetry,
             },
         );
         Ok(())
@@ -314,9 +333,10 @@ impl WallpaperSupervisor {
             let keys: Vec<String> = self.workers.keys().cloned().collect();
             for key in keys {
                 let path = self.workers[&key].wallpaper_path.clone();
-                let child = self.spawn_worker_process(&key, &path, settings, None)?;
+                let (child, telemetry) = self.spawn_worker_process(&key, &path, settings, None)?;
                 if let Some(slot) = self.workers.get_mut(&key) {
                     slot.child = Some(child);
+                    slot.telemetry = telemetry;
                 }
             }
             Ok(())
@@ -326,11 +346,14 @@ impl WallpaperSupervisor {
     /// Stops a single per-monitor worker if active (used when rescoping the default display).
     pub fn stop_monitor(&mut self, monitor_key: &str) {
         self.terminate_retiring_children(monitor_key);
-        if let Some(mut slot) = self.workers.remove(monitor_key)
-            && let Some(mut child) = slot.child.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut slot) = self.workers.remove(monitor_key) {
+            self.completed_network_bytes = self
+                .completed_network_bytes
+                .saturating_add(take_slot_bytes(&slot.telemetry));
+            if let Some(mut child) = slot.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
@@ -375,6 +398,14 @@ impl WallpaperSupervisor {
         self.paused
     }
 
+    /// Returns `true` while an active worker has reported live streaming telemetry.
+    #[must_use]
+    pub fn has_stream_telemetry(&self) -> bool {
+        self.workers
+            .values()
+            .any(|s| s.child.is_some() && s.telemetry.lock().ok().is_some_and(|g| g.is_some()))
+    }
+
     /// Returns `true` while an overlap-hotswap transition still has a previous worker waiting to retire.
     #[must_use]
     pub fn has_retiring(&self) -> bool {
@@ -392,6 +423,9 @@ impl WallpaperSupervisor {
             match child.try_wait() {
                 Ok(Some(exit)) => {
                     slot.child = None;
+                    self.completed_network_bytes = self
+                        .completed_network_bytes
+                        .saturating_add(take_slot_bytes(&slot.telemetry));
                     if !exit.success() {
                         let detail = read_last_worker_error_line();
                         let msg = detail.unwrap_or_else(|| {
@@ -516,6 +550,8 @@ impl WallpaperSupervisor {
             first.map(|s| s.title.clone())
         };
 
+        let (stream_telemetry, active_bytes) = self.aggregate_stream_telemetry();
+
         SupervisorStatus {
             state: state.to_string(),
             active_path: first.map(|s| s.wallpaper_path.to_string_lossy().into_owned()),
@@ -523,10 +559,34 @@ impl WallpaperSupervisor {
             worker_count: running_count,
             pid: first.and_then(|s| s.child.as_ref().map(Child::id)),
             memory_mb: self.worker_memory_mb(),
+            stream_telemetry,
+            session_network_bytes: self.completed_network_bytes.saturating_add(active_bytes),
             paused: self.paused,
             muted: settings.muted,
             last_error: self.last_error.clone(),
         }
+    }
+
+    fn aggregate_stream_telemetry(&self) -> (Option<StreamTelemetry>, u64) {
+        let mut active_bytes: u64 = 0;
+        let mut primary: Option<StreamTelemetry> = None;
+        for (key, slot) in &self.workers {
+            let Ok(guard) = slot.telemetry.lock() else {
+                continue;
+            };
+            let Some(ref tel) = *guard else {
+                continue;
+            };
+            active_bytes = active_bytes.saturating_add(tel.session_bytes);
+            if key == "default" || primary.is_none() {
+                primary = Some(tel.clone());
+            } else if let Some(ref mut acc) = primary {
+                acc.speed_bps = acc.speed_bps.saturating_add(tel.speed_bps);
+                acc.peak_speed_bps = acc.peak_speed_bps.max(tel.peak_speed_bps);
+                acc.session_bytes = acc.session_bytes.saturating_add(tel.session_bytes);
+            }
+        }
+        (primary, active_bytes)
     }
 
     fn spawn_worker_process(
@@ -535,7 +595,7 @@ impl WallpaperSupervisor {
         wallpaper_path: &Path,
         settings: &AppSettings,
         ready_event_name: Option<&str>,
-    ) -> Result<Child, String> {
+    ) -> Result<(Child, SharedTelemetry), String> {
         if !self.worker_exe.is_file() {
             let msg = format!(
                 "Wallpaper worker `{}` not found. Build workspace with `cargo build --release -p frame-tools -p frame-ui`.",
@@ -578,21 +638,44 @@ impl WallpaperSupervisor {
             .unwrap_or_else(Stdio::null);
         // Spawn at normal CPU priority so initial `.tex` decoding and DX12 shader setup finish
         // as fast as possible; the worker drops itself to `BELOW_NORMAL_PRIORITY_CLASS` once
-        // frame 1 has presented.
+        // frame 1 has presented. Stream workers emit `frame-net:{json}` telemetry on stdout.
+        let is_stream = frame_scene::is_stream_wallpaper_dir(wallpaper_path)
+            || wallpaper_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(frame_scene::STREAM_MANIFEST_FILE));
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if is_stream {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(stderr_stdio)
             .creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");
             self.last_error = Some(msg.clone());
             msg
         })?;
+        let telemetry: SharedTelemetry = Arc::new(Mutex::new(None));
+        if is_stream && let Some(stdout) = child.stdout.take() {
+            let sink = Arc::clone(&telemetry);
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(tel) = StreamTelemetry::parse_line(&line)
+                        && let Ok(mut guard) = sink.lock()
+                    {
+                        *guard = Some(tel);
+                    }
+                }
+            });
+        }
         if let Some(job) = &self.job {
             job.assign(&child);
         }
-        Ok(child)
+        Ok((child, telemetry))
     }
 
     /// Kills retiring workers that overlap `monitor_key` (`"default"` overlaps every display).
@@ -607,10 +690,21 @@ impl WallpaperSupervisor {
 
     fn terminate_all_children(&mut self) {
         self.terminate_retiring_children("default");
+        let mut flushed: u64 = 0;
         for slot in self.workers.values_mut() {
+            flushed = flushed.saturating_add(take_slot_bytes(&slot.telemetry));
             terminate_slot(slot);
         }
+        self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed);
     }
+}
+
+fn take_slot_bytes(telemetry: &SharedTelemetry) -> u64 {
+    telemetry
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take().map(|t| t.session_bytes))
+        .unwrap_or(0)
 }
 
 fn worker_stderr_log_path() -> PathBuf {
@@ -726,6 +820,7 @@ mod tests {
                     wallpaper_path: PathBuf::new(),
                     title: String::new(),
                     child: Some(idle_child()),
+                    telemetry: Arc::new(Mutex::new(None)),
                 },
             );
             let name = format!(
