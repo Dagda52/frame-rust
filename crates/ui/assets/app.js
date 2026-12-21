@@ -113,8 +113,14 @@
     const root = document.documentElement;
     if (platform !== "linux" || root.dataset.platform === "linux") return;
     root.dataset.platform = "linux";
+    // Loose GIF files are their own library type; without it they are counted but filtered out.
+    LIB_TYPES.push("GIF");
+    state.libFilters.types.add("GIF");
+    buildFilterDrawers();
     for (const chip of document.querySelectorAll("#app-rule-chips .quick-chip")) {
-      chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase();
+      // OBS is `obs64.exe` on Windows but `obs` here.
+      chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase()
+        .replace(/^obs64$/, "obs");
     }
     for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
     // Spanning one wallpaper across monitors is not supported on Linux yet.
@@ -2743,6 +2749,39 @@
     });
   }
 
+  // WebKitGTK titles `window.confirm` "JavaScript - frameui://…", so Linux draws its own.
+  function confirmDelete(message, onConfirm) {
+    if (document.documentElement.dataset.platform !== "linux") {
+      if (window.confirm(message)) onConfirm();
+      return;
+    }
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm-dialog";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const form = document.createElement("form");
+    form.method = "dialog";
+    for (const [value, label] of [
+      ["cancel", t("yt.cancel", "Cancel")],
+      ["delete", t("ctx.deleteFromDisk", "Delete from Disk")],
+    ]) {
+      const button = document.createElement("button");
+      button.className = value === "delete" ? "win-btn is-danger" : "win-btn";
+      button.value = value;
+      button.textContent = label;
+      form.appendChild(button);
+    }
+    dialog.append(text, form);
+    // Keep Space and Enter on the buttons; the page's shortcuts must not see them.
+    dialog.addEventListener("keydown", (e) => e.stopPropagation());
+    dialog.addEventListener("close", () => {
+      if (dialog.returnValue === "delete") onConfirm();
+      dialog.remove();
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
   function renderAppRules() {
     const list = document.getElementById("app-rules-list");
     if (!list) return;
@@ -2790,7 +2829,9 @@
     if (!exe) return;
     exe = exe.split(/[\\/]/).pop().trim().toLowerCase();
     if (!exe) return;
-    if (document.documentElement.dataset.platform !== "linux" && !exe.endsWith(".exe")) exe += ".exe";
+    if (document.documentElement.dataset.platform === "linux") exe = exe.replace(/\.exe$/, "");
+    else if (!exe.endsWith(".exe")) exe += ".exe";
+    if (!exe) return;
     const existing = state.appRulesDraft.find((r) => r.exe_name.toLowerCase() === exe);
     if (existing) {
       existing.action = action;
@@ -3306,9 +3347,10 @@
       } else if (action === "removeImported") {
         post({ cmd: "removeImported", path: wp.path });
       } else if (action === "deleteFromDisk") {
-        if (window.confirm(t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }))) {
-          post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
-        }
+        confirmDelete(
+          t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }),
+          () => post({ cmd: "deleteDownloadedWallpaper", path: wp.path })
+        );
       } else if (action === "togglePlaylist") {
         const pid = btn.dataset.playlistId;
         if (pid) toggleWallpaperInPlaylist(pid, wp);
