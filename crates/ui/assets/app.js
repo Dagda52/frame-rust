@@ -296,6 +296,8 @@
     },
   };
 
+  const EXTERNAL_SOURCE_KEYS = ["wallhaven", "nasa", "wikimedia", "motionbgs", "wallsflow"];
+
   const EXTERNAL_SOURCE_META = {
     wallhaven: {
       label: "Wallhaven (4K)",
@@ -329,6 +331,28 @@
       emptyTitle: "No Wikimedia open-license videos found",
       emptySubKey: "discover.wikimedia.emptySub",
       emptySub: "Try searching for timelapse, nature, clouds, night sky, or ocean.",
+    },
+    motionbgs: {
+      label: "MotionBGs",
+      placeholderKey: "discover.motionbgs.placeholder",
+      placeholder: "Search free 4K live wallpapers on MotionBGs (e.g. anime, nature, cyberpunk)…",
+      loadingKey: "discover.motionbgs.loading",
+      loadingText: "Loading MotionBGs live wallpapers…",
+      emptyTitleKey: "discover.motionbgs.emptyTitle",
+      emptyTitle: "No MotionBGs wallpapers found",
+      emptySubKey: "discover.motionbgs.emptySub",
+      emptySub: "Try another keyword or clear the search to browse the latest wallpapers.",
+    },
+    wallsflow: {
+      label: "Wallsflow",
+      placeholderKey: "discover.wallsflow.placeholder",
+      placeholder: "Search free live wallpapers on Wallsflow (e.g. anime, games, space)…",
+      loadingKey: "discover.wallsflow.loading",
+      loadingText: "Loading Wallsflow live wallpapers…",
+      emptyTitleKey: "discover.wallsflow.emptyTitle",
+      emptyTitle: "No Wallsflow wallpapers found",
+      emptySubKey: "discover.wallsflow.emptySub",
+      emptySub: "Try another keyword or clear the search to browse the latest wallpapers.",
     },
   };
 
@@ -414,6 +438,8 @@
       wallhaven: makeExternalSourceState(),
       nasa: makeExternalSourceState(),
       wikimedia: makeExternalSourceState(),
+      motionbgs: makeExternalSourceState(),
+      wallsflow: makeExternalSourceState(),
     },
     downloadingExternalIds: new Set(),
     externalDownloadProgress: new Map(),
@@ -576,7 +602,7 @@
     if (state.workshop.items.length > 0) {
       state.workshop.items.forEach((it) => { it.installed = ids.has(it.id); });
     }
-    for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+    for (const srcKey of EXTERNAL_SOURCE_KEYS) {
       const ext = state.external[srcKey];
       if (ext && ext.items.length > 0) {
         ext.items.forEach((it) => { it.installed = ids.has(it.id); });
@@ -665,7 +691,7 @@
       state.externalDownloadProgress.delete(id);
     }
     if (ok && id) {
-      for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+      for (const srcKey of EXTERNAL_SOURCE_KEYS) {
         const it = state.external[srcKey].items.find((x) => x.id === id);
         if (it) it.installed = true;
       }
@@ -676,7 +702,7 @@
   };
 
   function isExternalDiscoverSource(src) {
-    return src === "wallhaven" || src === "nasa" || src === "wikimedia";
+    return EXTERNAL_SOURCE_KEYS.includes(src);
   }
 
   window.__frameUpdateProgress = function (prog) {
@@ -1087,7 +1113,7 @@
   }
 
   function setDiscoverSource(src) {
-    const valid = ["workshop", "wallhaven", "nasa", "wikimedia", "free"];
+    const valid = ["workshop", ...EXTERNAL_SOURCE_KEYS, "free"];
     const next = valid.includes(src) ? src : "workshop";
     const prev = state.discoverSource;
     const searchInp = document.getElementById("ws-search-input");
@@ -1195,7 +1221,12 @@
           totalPages: Math.min(ext.totalPages, 999),
           total: formatCount(ext.totalCount),
         })
-        : t("common.page", "Page {page}", { page: ext.page });
+        : ext.totalPages > 1
+          ? t("common.pageOf", "Page {page} / {totalPages}", {
+            page: ext.page,
+            totalPages: Math.min(ext.totalPages, 999),
+          })
+          : t("common.page", "Page {page}", { page: ext.page });
 
     grid.innerHTML = "";
     if (ext.loading) {
@@ -1252,10 +1283,10 @@
         dot.title = t("discover.downloadedInInstalled", "Downloaded in Installed");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -1482,10 +1513,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -1970,10 +2001,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
