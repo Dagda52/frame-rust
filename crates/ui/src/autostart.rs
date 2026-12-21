@@ -15,8 +15,10 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_APPROVED_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const STARTUP_APPROVED_SUBKEYS: [&str; 2] = [
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+];
 const VALUE_NAME: &str = "frame-rust";
 
 /// RAII wrapper around an opened Win32 `HKEY`.
@@ -37,10 +39,13 @@ fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Formats the quoted Windows `Run` command line launching `exe_path` directly into the tray.
+/// Formats the quoted Windows `Run` command line launching `exe_path` directly into the tray,
+/// stripping any Windows extended-length `\\?\` prefix that Explorer's `Run` handler rejects.
 #[must_use]
 pub fn format_autostart_command(exe_path: &Path) -> String {
-    format!("\"{}\" --minimized", exe_path.display())
+    let raw = exe_path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{clean}\" --minimized")
 }
 
 fn read_registry_run_command() -> Option<String> {
@@ -118,62 +123,71 @@ fn is_startup_approved_bytes_disabled(bytes: &[u8]) -> bool {
 }
 
 fn is_task_manager_startup_disabled() -> bool {
-    let subkey = encode_wide(STARTUP_APPROVED_SUBKEY);
-    let mut raw = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16 and `raw` receives the opened key handle.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_QUERY_VALUE,
-            &mut raw,
-        )
-    };
-    if status.is_err() {
-        return false;
-    }
-    let key = OwnedRegKey(raw);
     let name = encode_wide(VALUE_NAME);
-    let mut buf = [0u8; 32];
-    let mut byte_len = buf.len() as u32;
-    // SAFETY: `buf` is a valid 32-byte writable buffer for `StartupApproved\Run` binary data.
-    let q = unsafe {
-        RegQueryValueExW(
-            key.0,
-            PCWSTR(name.as_ptr()),
-            None,
-            None,
-            Some(buf.as_mut_ptr()),
-            Some(&mut byte_len),
-        )
-    };
-    q.is_ok() && is_startup_approved_bytes_disabled(&buf[..(byte_len as usize).min(buf.len())])
+    for subkey_str in STARTUP_APPROVED_SUBKEYS {
+        let subkey = encode_wide(subkey_str);
+        let mut raw = HKEY::default();
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and `raw` receives the opened key handle.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut raw,
+            )
+        };
+        if status.is_err() {
+            continue;
+        }
+        let key = OwnedRegKey(raw);
+        let mut buf = [0u8; 32];
+        let mut byte_len = buf.len() as u32;
+        // SAFETY: `buf` is a valid 32-byte writable buffer for `StartupApproved\Run` binary data.
+        let q = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut byte_len),
+            )
+        };
+        if q.is_ok()
+            && is_startup_approved_bytes_disabled(&buf[..(byte_len as usize).min(buf.len())])
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Clears any stale Task Manager `StartupApproved\Run\frame-rust` disable override so enabling
+/// Clears any stale Task Manager `StartupApproved\Run*\frame-rust` disable override so enabling
 /// "Start with Windows" in Settings is never silently ignored at sign-in.
 fn clear_task_manager_startup_disable() {
-    let subkey = encode_wide(STARTUP_APPROVED_SUBKEY);
-    let mut raw = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16 and `raw` receives the opened key handle.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut raw,
-        )
-    };
-    if status.is_err() {
-        return;
-    }
-    let key = OwnedRegKey(raw);
     let name = encode_wide(VALUE_NAME);
-    // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `name` is NUL-terminated UTF-16.
-    unsafe {
-        let _ = RegDeleteValueW(key.0, PCWSTR(name.as_ptr()));
+    for subkey_str in STARTUP_APPROVED_SUBKEYS {
+        let subkey = encode_wide(subkey_str);
+        let mut raw = HKEY::default();
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and `raw` receives the opened key handle.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut raw,
+            )
+        };
+        if status.is_err() {
+            continue;
+        }
+        let key = OwnedRegKey(raw);
+        // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `name` is NUL-terminated UTF-16.
+        unsafe {
+            let _ = RegDeleteValueW(key.0, PCWSTR(name.as_ptr()));
+        }
     }
 }
 
@@ -226,6 +240,7 @@ fn set_registry_run_enabled(enabled: bool, exe_path: Option<&Path>) -> Result<()
             ));
         }
         clear_task_manager_startup_disable();
+        tracing::info!(cmd = %cmd, "enabled Windows HKCU Run auto-start entry");
     } else {
         // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `name` is NUL-terminated UTF-16.
         let res = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
@@ -235,6 +250,7 @@ fn set_registry_run_enabled(enabled: bool, exe_path: Option<&Path>) -> Result<()
                 "Failed to remove HKCU Run auto-start entry: {res:?}"
             ));
         }
+        tracing::info!("disabled Windows HKCU Run auto-start entry");
     }
     Ok(())
 }
@@ -291,6 +307,13 @@ mod tests {
         assert_eq!(
             cmd,
             r#""C:\Program Files\frame-rust\frame-ui.exe" --minimized"#
+        );
+        let verbatim = format_autostart_command(Path::new(
+            r"\\?\C:\Users\Test\AppData\Local\Programs\frame-rust\frame-rust.exe",
+        ));
+        assert_eq!(
+            verbatim,
+            r#""C:\Users\Test\AppData\Local\Programs\frame-rust\frame-rust.exe" --minimized"#
         );
     }
 

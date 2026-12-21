@@ -725,12 +725,36 @@ pub fn build_preload_shim_js_with_options(
     }},
   }};
 
+  function __detectCrossOriginIframe() {{
+    try {{
+      const frames = document.querySelectorAll("iframe");
+      for (let i = 0; i < frames.length; i++) {{
+        try {{
+          if (!frames[i].contentDocument) return true;
+        }} catch (_) {{
+          return true;
+        }}
+      }}
+    }} catch (_) {{}}
+    return false;
+  }}
+
+  function __notifyCrossOriginIframeIfAny() {{
+    if (__detectCrossOriginIframe() && window.ipc && typeof window.ipc.postMessage === "function") {{
+      window.ipc.postMessage(JSON.stringify({{ type: "crossOriginIframe" }}));
+    }}
+  }}
+
   // Notify host once the document finishes parsing so Rust knows the bridge is live.
   document.addEventListener("DOMContentLoaded", function() {{
     if (window.ipc && typeof window.ipc.postMessage === "function") {{
-      window.ipc.postMessage(JSON.stringify({{ type: "domReady" }}));
+      window.ipc.postMessage(JSON.stringify({{
+        type: "domReady",
+        hasCrossOriginIframe: __detectCrossOriginIframe(),
+      }}));
     }}
   }});
+  window.addEventListener("load", __notifyCrossOriginIframeIfAny);
 }})();
 "#
     )
@@ -949,6 +973,8 @@ mod tests {
         assert!(shim.contains("pointermove"));
         assert!(shim.contains("pointerdown"));
         assert!(shim.contains("pointerup"));
+        assert!(shim.contains("hasCrossOriginIframe"));
+        assert!(shim.contains("crossOriginIframe"));
         assert!(!shim.contains("elementFromPoint"));
 
         let samples = [0.25f32; 128];

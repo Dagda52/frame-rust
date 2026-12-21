@@ -288,7 +288,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         for msg in view.pump_ipc() {
             match msg {
                 WebIpcMessage::DomReady => saw_dom_ready = true,
-                WebIpcMessage::ListenerRegistered { .. } => {}
+                WebIpcMessage::CrossOriginIframe | WebIpcMessage::ListenerRegistered { .. } => {}
                 WebIpcMessage::RequestRandomFile { .. } => saw_random_req = true,
             }
         }

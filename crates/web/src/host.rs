@@ -36,6 +36,8 @@ use crate::shim::{
 pub enum WebIpcMessage {
     /// Page finished parsing and `window.__frameBridge` is ready.
     DomReady,
+    /// Wallpaper contains a cross-origin `<iframe>` (OOPIF) that requires native Win32 mouse routing.
+    CrossOriginIframe,
     /// Wallpaper registered a Wallpaper Engine audio (`"audio"`) or media (`"media"`) listener.
     ListenerRegistered {
         /// Listener family (`"audio"` or `"media"`).
@@ -87,6 +89,7 @@ pub struct WebWallpaperView {
     _web_context: WebContext,
     parent_hwnd: isize,
     render_host_hwnd: Cell<isize>,
+    has_cross_origin_iframe: bool,
     dpi_scale: f32,
     paused: bool,
     muted: bool,
@@ -201,7 +204,18 @@ impl WebWallpaperView {
                     if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
                         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                         let parsed = match msg_type {
-                            "domReady" => Some(WebIpcMessage::DomReady),
+                            "domReady" => {
+                                if val
+                                    .get("hasCrossOriginIframe")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                    && let Ok(mut guard) = ipc_sink.lock()
+                                {
+                                    guard.push(WebIpcMessage::CrossOriginIframe);
+                                }
+                                Some(WebIpcMessage::DomReady)
+                            }
+                            "crossOriginIframe" => Some(WebIpcMessage::CrossOriginIframe),
                             "listenerRegistered" => Some(WebIpcMessage::ListenerRegistered {
                                 kind: val
                                     .get("kind")
@@ -272,6 +286,7 @@ impl WebWallpaperView {
             _web_context: web_context,
             parent_hwnd,
             render_host_hwnd: Cell::new(0),
+            has_cross_origin_iframe: false,
             dpi_scale: config.dpi_scale.max(0.5),
             paused: false,
             muted: config.muted,
@@ -378,6 +393,14 @@ impl WebWallpaperView {
             match msg {
                 WebIpcMessage::DomReady => {
                     self.needs_media_resync = true;
+                    if self.parent_hwnd != 0 {
+                        make_webview_children_clickthrough(HWND(
+                            self.parent_hwnd as *mut core::ffi::c_void,
+                        ));
+                    }
+                }
+                WebIpcMessage::CrossOriginIframe => {
+                    self.has_cross_origin_iframe = true;
                 }
                 WebIpcMessage::ListenerRegistered { kind } => match kind.as_str() {
                     "audio" => self.wants_audio = true,
@@ -568,16 +591,23 @@ impl WebWallpaperView {
     }
 
     /// Forwards a monitor-local mouse move event with active button state (`1` = primary button held).
+    ///
+    /// Same-origin web wallpapers use the pure JS bridge (`window.__frameBridge`) so Chromium never
+    /// receives native Win32 mouse messages that could steal `SetCapture` from Explorer's desktop
+    /// icon marquee selection (`#38`). Cross-origin `<iframe>` wallpapers (OOPIF) use `PostMessageW`
+    /// into `Chrome_RenderWidgetHostHWND` so nested cross-origin frames remain interactive.
     pub fn forward_mouse_move_with_buttons(
         &self,
         local_x: i32,
         local_y: i32,
         buttons: u8,
     ) -> Result<()> {
-        const MK_LBUTTON_FLAG: usize = 0x0001;
-        let wparam = if buttons != 0 { MK_LBUTTON_FLAG } else { 0 };
-        if self.post_native_mouse_message(WM_MOUSEMOVE, wparam, local_x, local_y) {
-            return Ok(());
+        if self.has_cross_origin_iframe {
+            const MK_LBUTTON_FLAG: usize = 0x0001;
+            let wparam = if buttons != 0 { MK_LBUTTON_FLAG } else { 0 };
+            if self.post_native_mouse_message(WM_MOUSEMOVE, wparam, local_x, local_y) {
+                return Ok(());
+            }
         }
         let js = format!(
             "window.__frameBridge && window.__frameBridge.dispatchMouseMove({local_x}, {local_y}, {buttons});"
@@ -588,15 +618,21 @@ impl WebWallpaperView {
     }
 
     /// Forwards a primary mouse button press or release (plus `click` on release) into the DOM.
+    ///
+    /// Uses pure JS DOM events for standard web wallpapers so Chromium never calls Win32
+    /// `SetCapture` / `SetFocus` (which would otherwise cancel Explorer's desktop bulk icon
+    /// selection rectangle on the shared desktop input queue).
     pub fn forward_mouse_button(&self, local_x: i32, local_y: i32, is_down: bool) -> Result<()> {
-        const MK_LBUTTON_FLAG: usize = 0x0001;
-        let (msg, wparam) = if is_down {
-            (WM_LBUTTONDOWN, MK_LBUTTON_FLAG)
-        } else {
-            (WM_LBUTTONUP, 0)
-        };
-        if self.post_native_mouse_message(msg, wparam, local_x, local_y) {
-            return Ok(());
+        if self.has_cross_origin_iframe {
+            const MK_LBUTTON_FLAG: usize = 0x0001;
+            let (msg, wparam) = if is_down {
+                (WM_LBUTTONDOWN, MK_LBUTTON_FLAG)
+            } else {
+                (WM_LBUTTONUP, 0)
+            };
+            if self.post_native_mouse_message(msg, wparam, local_x, local_y) {
+                return Ok(());
+            }
         }
         let flag = if is_down { "true" } else { "false" };
         let js = format!(

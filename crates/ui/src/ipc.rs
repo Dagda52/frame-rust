@@ -245,6 +245,11 @@ pub enum UiRequest {
         #[serde(default)]
         start_with_windows: Option<bool>,
     },
+    /// Immediately toggle Windows startup (`HKCU\...\Run`) and persist `start_with_windows`.
+    SetAutostart {
+        /// Desired auto-start state.
+        enabled: bool,
+    },
     /// Permanently dismiss the Steam Workshop first-visit informational banner.
     DismissWorkshopNotice,
     /// Fetch a page of wallpapers from a keyless external free provider (`wallhaven`, `nasa`, `wikimedia`).
@@ -1272,6 +1277,13 @@ mod tests {
 
         let req4: UiRequest = serde_json::from_str(r#"{"cmd":"dismissWorkshopNotice"}"#).unwrap();
         assert!(matches!(req4, UiRequest::DismissWorkshopNotice));
+
+        let req_auto: UiRequest =
+            serde_json::from_str(r#"{"cmd":"setAutostart","enabled":true}"#).unwrap();
+        assert!(matches!(
+            req_auto,
+            UiRequest::SetAutostart { enabled: true }
+        ));
 
         let req5: UiRequest = serde_json::from_str(
             r#"{"cmd":"fetchExternalSource","query":{"source":"wallhaven","search":"cyberpunk","sort":"toplist","resolution":"3840x2160","hideAnime":true,"page":1}}"#,

@@ -27,12 +27,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED,
-    MF_ENABLED, MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE,
-    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetMenuInfo,
+    HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED, MF_ENABLED,
+    MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE, PeekMessageW,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo,
     SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DRAWITEM,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DRAWITEM, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -120,6 +120,9 @@ struct TraySharedState {
     paused: bool,
     muted: bool,
     labels: TrayLabels,
+    tooltip: String,
+    taskbar_created_msg: u32,
+    needs_readd: bool,
     queue: VecDeque<TrayCommand>,
     active_menu: Option<ActiveMenuRenderState>,
 }
@@ -298,27 +301,38 @@ impl SystemTrayIcon {
         // SAFETY: `class_name_wide` was just registered against `hinstance`.
         let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
 
+        let taskbar_created_wide = encode_wide("TaskbarCreated");
+        // SAFETY: `taskbar_created_wide` is NUL-terminated UTF-16.
+        let taskbar_created_msg =
+            unsafe { RegisterWindowMessageW(PCWSTR::from_raw(taskbar_created_wide.as_ptr())) };
+
         let state = Box::new(RefCell::new(TraySharedState {
             has_ui,
             paused: false,
             muted: false,
             labels,
+            tooltip: tooltip.to_string(),
+            taskbar_created_msg,
+            needs_readd: false,
             queue: VecDeque::new(),
             active_menu: None,
         }));
 
-        // SAFETY: Creating a message-only window (`HWND_MESSAGE`) using our registered class.
+        // Use a hidden top-level `WS_OVERLAPPED` window (never shown, 0x0) rather than
+        // `HWND_MESSAGE` so Windows delivers the `TaskbarCreated` broadcast when Explorer starts
+        // after logon or restarts, allowing the tray icon to auto-register reliably.
+        // SAFETY: Creating a hidden top-level window using our registered class.
         let raw_hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class_guard.as_pcwstr(),
                 PCWSTR::null(),
-                WINDOW_STYLE(0),
+                WS_OVERLAPPED,
                 0,
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(hinstance),
                 None,
@@ -347,7 +361,9 @@ impl SystemTrayIcon {
         // SAFETY: `nid` has `cbSize == size_of::<NOTIFYICONDATAW>()` and valid `hWnd`.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         if !added {
-            return Err(last_win32_err("Shell_NotifyIconW(NIM_ADD)"));
+            // Early Windows logon can run before `Shell_TrayWnd` is ready; keep the tray owner
+            // alive and let `TaskbarCreated` / `poll_commands()` retry `NIM_ADD` cleanly.
+            tracing::warn!("Shell_NotifyIconW(NIM_ADD) deferred; will retry when taskbar is ready");
         }
 
         Ok(Self {
@@ -355,7 +371,7 @@ impl SystemTrayIcon {
             custom_icon,
             _class_guard: class_guard,
             state,
-            icon_added: true,
+            icon_added: added,
         })
     }
 
@@ -370,14 +386,19 @@ impl SystemTrayIcon {
             let mut st = self.state.borrow_mut();
             st.paused = paused;
             st.muted = muted;
+            st.tooltip.clear();
+            st.tooltip.push_str(tooltip);
         }
         let icon_override = self.custom_icon.as_ref().map(|i| i.0);
-        if self.icon_added
-            && let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip, icon_override)
-        {
-            // SAFETY: `nid` is properly sized and references our live tray icon.
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip, icon_override) {
+            if self.icon_added {
+                // SAFETY: `nid` is properly sized and references our live tray icon.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            } else {
+                // SAFETY: `nid` is properly sized; retry `NIM_ADD` once taskbar is available.
+                self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
             }
         }
     }
@@ -390,6 +411,18 @@ impl SystemTrayIcon {
             while PeekMessageW(&mut msg, Some(self.hwnd.raw()), 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+        let (needs_readd, tooltip) = {
+            let mut st = self.state.borrow_mut();
+            let flag = std::mem::take(&mut st.needs_readd);
+            (flag || !self.icon_added, st.tooltip.clone())
+        };
+        if needs_readd {
+            let icon_override = self.custom_icon.as_ref().map(|i| i.0);
+            if let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), &tooltip, icon_override) {
+                // SAFETY: `nid` is properly sized and re-registers the icon after early boot or Explorer restart.
+                self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
             }
         }
         let mut st = self.state.borrow_mut();
@@ -586,6 +619,14 @@ unsafe extern "system" fn tray_wnd_proc(
                     return LRESULT(1);
                 }
             }
+        }
+
+        if let Ok(mut st) = state_cell.try_borrow_mut()
+            && st.taskbar_created_msg != 0
+            && msg == st.taskbar_created_msg
+        {
+            st.needs_readd = true;
+            return LRESULT(0);
         }
 
         if msg == WM_TRAY_CALLBACK {

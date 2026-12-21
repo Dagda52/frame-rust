@@ -3726,6 +3726,13 @@
       });
     });
 
+    const startWinToggle = document.getElementById("set-start-windows");
+    if (startWinToggle) {
+      startWinToggle.addEventListener("change", () => {
+        post({ cmd: "setAutostart", enabled: Boolean(startWinToggle.checked) });
+      });
+    }
+
     window.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       const typing = tag === "input" || tag === "textarea" || tag === "select";

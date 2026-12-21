@@ -424,6 +424,8 @@
   "toast.appliedWallpaper": "已应用壁纸",
   "toast.audioMuted": "音频已静音",
   "toast.audioUnmuted": "音频已取消静音",
+  "toast.autostartDisabled": "已关闭随 Windows 启动",
+  "toast.autostartEnabled": "已开启随 Windows 启动",
   "toast.checkingUpdates": "正在检查 GitHub Releases 更新…",
   "toast.copiedId": "已复制 ID：{id}",
   "toast.defaultDisplay": "默认显示器：{label}",

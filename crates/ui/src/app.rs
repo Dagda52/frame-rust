@@ -20,7 +20,7 @@ use frame_scene::{
     scan_wallpaper_library,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{
     DragDropEvent, MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder,
@@ -89,15 +89,17 @@ impl Default for UiAppConfig {
     }
 }
 
-/// RAII STA COM apartment guard required by WebView2 on the UI thread.
+/// RAII OLE STA apartment guard required by WebView2 and native Win32 OLE Drag & Drop
+/// (`RegisterDragDrop` inside `wry`'s `with_drag_drop_handler` requires `OleInitialize`,
+/// not plain `CoInitializeEx`, or drag-and-drop silently fails with `E_OUTOFMEMORY`).
 struct ComApartmentGuard {
     uninit: bool,
 }
 
 impl ComApartmentGuard {
     fn init_sta() -> Self {
-        // SAFETY: Initializing single-threaded COM apartment on the UI thread.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // SAFETY: Initializing single-threaded OLE/COM apartment on the UI thread.
+        let hr = unsafe { OleInitialize(None) };
         Self { uninit: hr.is_ok() }
     }
 }
@@ -105,9 +107,9 @@ impl ComApartmentGuard {
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.uninit {
-            // SAFETY: Matches successful `CoInitializeEx` on this same thread.
+            // SAFETY: Matches successful `OleInitialize` on this same thread.
             unsafe {
-                CoUninitialize();
+                OleUninitialize();
             }
         }
     }
@@ -648,8 +650,15 @@ impl UiApp {
         if app.config.auto_resume {
             let had_assignments = !app.settings.monitors.is_empty();
             let resumed_ok = app.try_auto_resume();
+            tracing::info!(
+                start_minimized = app.config.start_minimized,
+                had_assignments,
+                resumed_ok,
+                tray_ready = app.tray.is_some(),
+                "frame-rust startup completed"
+            );
             if had_assignments && !resumed_ok {
-                app.pending_auto_resume = Some((1, Instant::now() + Duration::from_millis(1500)));
+                app.pending_auto_resume = Some((1, Instant::now() + Duration::from_millis(2000)));
             }
         }
 
@@ -1075,16 +1084,16 @@ impl UiApp {
                 if status.last_error.is_some()
                     && self.config.auto_resume
                     && !self.settings.monitors.is_empty()
-                    && started.elapsed() < Duration::from_secs(45)
+                    && started.elapsed() < Duration::from_secs(90)
                     && self.pending_auto_resume.is_none()
-                    && self.auto_resume_retries_used < 5
+                    && self.auto_resume_retries_used < 8
                     && status.worker_count == 0
                 {
                     self.auto_resume_retries_used += 1;
                     let attempt = self.auto_resume_retries_used;
                     let delay_ms = match attempt {
-                        1 => 1500,
-                        2 => 3000,
+                        1 => 2000,
+                        2 => 4000,
                         3 => 6000,
                         _ => 10_000,
                     };
@@ -1116,11 +1125,12 @@ impl UiApp {
                     self.pending_auto_resume = None;
                     self.sync_tray_tooltip();
                     self.push_state_to_ui(None);
-                } else if attempt < 4 {
+                } else if attempt < 8 {
                     self.auto_resume_retries_used = attempt + 1;
                     let delay_ms = match attempt {
                         1 => 3000,
-                        2 => 6000,
+                        2 => 5000,
+                        3 => 8000,
                         _ => 10_000,
                     };
                     self.pending_auto_resume = Some((
@@ -1949,7 +1959,12 @@ impl UiApp {
                             &[("name", last_name.as_str())],
                         )
                     } else {
-                        let count = (added + delta).to_string();
+                        let total = if added_folders > 0 {
+                            delta.max(added)
+                        } else {
+                            added
+                        };
+                        let count = total.to_string();
                         self.tr_ui_fmt(
                             "toast.importedCount",
                             "Imported {count} wallpapers",
@@ -2078,7 +2093,7 @@ impl UiApp {
                 }
                 let mut autostart_err: Option<String> = None;
                 if let Some(sw) = start_with_windows
-                    && sw != self.settings.start_with_windows
+                    && (sw || sw != self.settings.start_with_windows)
                 {
                     match crate::autostart::set_autostart_enabled(sw) {
                         Ok(()) => self.settings.start_with_windows = sw,
@@ -2204,7 +2219,7 @@ impl UiApp {
                 }
                 let mut autostart_err: Option<String> = None;
                 if let Some(sw) = start_with_windows
-                    && sw != self.settings.start_with_windows
+                    && (sw || sw != self.settings.start_with_windows)
                 {
                     match crate::autostart::set_autostart_enabled(sw) {
                         Ok(()) => self.settings.start_with_windows = sw,
@@ -2237,6 +2252,27 @@ impl UiApp {
                     }
                 };
                 self.push_state_to_ui(toast);
+            }
+            UiRequest::SetAutostart { enabled } => {
+                let toast = match crate::autostart::set_autostart_enabled(enabled) {
+                    Ok(()) => {
+                        self.settings.start_with_windows = enabled;
+                        let _ = self.settings.save(&self.config_path);
+                        UiToast {
+                            kind: "ok".into(),
+                            message: if enabled {
+                                self.tr_ui("toast.autostartEnabled", "Start with Windows enabled")
+                            } else {
+                                self.tr_ui("toast.autostartDisabled", "Start with Windows disabled")
+                            },
+                        }
+                    }
+                    Err(err) => UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    },
+                };
+                self.push_state_to_ui(Some(toast));
             }
             UiRequest::DismissWorkshopNotice => {
                 self.settings.workshop_notice_dismissed = true;
