@@ -110,7 +110,66 @@ On GNOME (Wayland), `frame-tools run-scene`, `run-color`, `run-live2d` and
 `run-video` place wallpaper windows behind the desktop through a Wayland desktop
 host and a small GNOME Shell extension. `run-video` plays videos, GIFs and still
 images through the system `libmpv.so.2` (Ubuntu package `libmpv2`) on EGL. Install the extension and see the supported GNOME versions
-in [docs/linux/GNOME.md](linux/GNOME.md). Other desktop commands remain unsupported.
+in [docs/linux/GNOME.md](linux/GNOME.md).
+
+## Workers and diagnostics
+
+| Command | Purpose |
+| --- | --- |
+| `run-wallpaper [id-or-title-or-path]` | Resolve a wallpaper (or the saved one) and run the matching runner; this is what the manager app starts |
+| `run-stream <dir>` | YouTube stream wallpaper (`stream.json`), resolved with an external `yt-dlp` and played by `libmpv.so.2` |
+| `probe-libmpv` | Print the loaded libmpv path and client API version |
+| `probe-desktop` | Print the outputs, the selected backend and whether the GNOME extension answers |
+| `bench-video <video>` | Play on a real wallpaper window with hardware and software decoding and print statistics |
+
+```sh
+frame-tools probe-desktop
+frame-tools run-wallpaper /path/to/wallpaper --monitor eDP-1
+```
+
+`--monitor` takes a connector name (`eDP-1`, `HDMI-A-1`); an unknown name is an
+error that lists the connected ones. Ctrl+C, `SIGTERM` and `SIGHUP` stop a
+worker cleanly with exit status 0. `--ready-event <name>` is signalled once the
+first frame of a scene, Live2D, video, GIF, image or stream wallpaper is up, so
+the manager can retire the previous worker without showing an empty desktop.
+
+`run-stream` needs `yt-dlp` on `PATH` (Ubuntu: `sudo apt install yt-dlp`) or
+`FRAME_YTDLP_PATH`. YouTube changes often, so a distribution's `yt-dlp` may be
+too old; `pipx install yt-dlp` gives the current release.
+
+Web wallpapers are not supported by `run-wallpaper` yet. Application wallpapers
+are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
+Windows-only mechanisms.
+
+The live worker tests are ignored by default. They need the isolated headless
+GNOME shell and the gitignored fixtures in `tests/fixtures/linux`:
+
+```sh
+linux/scripts/headless-gnome.sh start demo
+linux/scripts/headless-gnome.sh run demo -- cargo test --locked -p frame-tools --test linux_desktop -- --ignored --test-threads=1
+linux/scripts/headless-gnome.sh stop demo
+```
+
+## Packaging
+
+```sh
+linux/packaging/build-deb.sh          # dist/frame-rust_<version>_amd64.deb
+linux/packaging/build-appimage.sh     # AppDir, plus an AppImage if appimagetool is installed
+```
+
+`--profile dev` builds a quick unoptimized package for testing. The `.deb`
+installs both programs in `/usr/lib/frame-rust/` with links in `/usr/bin`, the
+GNOME Shell extension, desktop entries, icons and AppStream metadata. It has no
+maintainer scripts: after installing, log out and back in and run
+`gnome-extensions enable frame-rust@zamiul-rashid.github.io`. Its library
+dependencies come from the machine that builds it (`dpkg-shlibdeps`), so build
+on the oldest release you want to support.
+
+The AppImage does not bundle WebKitGTK/GTK, GPU drivers, the Vulkan loader,
+EGL, libmpv or yt-dlp, and it cannot install the GNOME extension.
+
+The Linux CI job builds against WebKitGTK and GTK. `wry` needs WebKitGTK 4.1
+2.38 or newer, and the `gtk` crate GTK 3.22 or newer (Ubuntu 24.04 has both).
 
 ## Desktop wallpapers on Hyprland (experimental)
 
@@ -178,8 +237,8 @@ and live scale changes have not been verified on Hyprland.
 ## Limitations
 
 - On GNOME, scene/Live2D/color/video wallpapers run through the desktop host above.
-  WebView, tray, input forwarding, pause policies and application embedding
-  are unsupported. On layer-shell, global cursor tracking is also unavailable.
+  WebView, tray, input forwarding, pause policies, span mode and application
+  embedding are unsupported. On layer-shell, global cursor tracking is also unavailable.
   Hyprland support is experimental; see the verification coverage above.
 - Embedded MP4 scene textures are unsupported.
 - WASAPI loopback capture, other-application audio detection and SMTC media
@@ -187,7 +246,9 @@ and live scale changes have not been verified on Hyprland.
   available; physical Linux audio output is not part of this compatibility slice.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
-- No Linux UI, X11 integration, PipeWire, or packaging.
+- No X11 integration or PipeWire capture.
+- A `yt-dlp` helper process of its own (for example a JavaScript runtime) may
+  outlive a worker that was killed with `SIGKILL` until it finishes.
 
 Multi-monitor spanning and compositor-specific pause and media integration remain
 out of scope.
