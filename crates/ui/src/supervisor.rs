@@ -333,8 +333,7 @@ impl WallpaperSupervisor {
             let keys: Vec<String> = self.workers.keys().cloned().collect();
             for key in keys {
                 let path = self.workers[&key].wallpaper_path.clone();
-                let (child, telemetry) =
-                    self.spawn_worker_process(&key, &path, settings, None)?;
+                let (child, telemetry) = self.spawn_worker_process(&key, &path, settings, None)?;
                 if let Some(slot) = self.workers.get_mut(&key) {
                     slot.child = Some(child);
                     slot.telemetry = telemetry;
@@ -402,13 +401,9 @@ impl WallpaperSupervisor {
     /// Returns `true` while an active worker has reported live streaming telemetry.
     #[must_use]
     pub fn has_stream_telemetry(&self) -> bool {
-        self.workers.values().any(|s| {
-            s.child.is_some()
-                && s.telemetry
-                    .lock()
-                    .ok()
-                    .is_some_and(|g| g.is_some())
-        })
+        self.workers
+            .values()
+            .any(|s| s.child.is_some() && s.telemetry.lock().ok().is_some_and(|g| g.is_some()))
     }
 
     /// Returns `true` while an overlap-hotswap transition still has a previous worker waiting to retire.
@@ -664,9 +659,7 @@ impl WallpaperSupervisor {
             msg
         })?;
         let telemetry: SharedTelemetry = Arc::new(Mutex::new(None));
-        if is_stream
-            && let Some(stdout) = child.stdout.take()
-        {
+        if is_stream && let Some(stdout) = child.stdout.take() {
             let sink = Arc::clone(&telemetry);
             thread::spawn(move || {
                 let reader = BufReader::new(stdout);

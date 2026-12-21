@@ -173,10 +173,12 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let mut resolved = match resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls) {
         Ok(s) => s,
         Err(err) if err.kind == ResolveErrorKind::Transient && !stop.load(Ordering::Acquire) => {
-            eprintln!("HLS resolve failed ({}); retrying with HTTPS fallback.", err.message);
+            eprintln!(
+                "HLS resolve failed ({}); retrying with HTTPS fallback.",
+                err.message
+            );
             prefer_hls = false;
-            resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls)
-                .map_err(|e| e.message)?
+            resolve_stream_url(&ytdlp_path, &manifest, &stop, prefer_hls).map_err(|e| e.message)?
         }
         Err(err) => return Err(err.message),
     };

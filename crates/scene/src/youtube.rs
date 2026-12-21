@@ -79,9 +79,7 @@ impl YouTubeQuality {
                 // YouTube does not encode H.264 (`avc1`) above 1080p; do not put `avc1` ahead
                 // of VP9/AV1 or 1440p/4K silently downgrades to 1080p.
                 return (
-                    format!(
-                        "bv*[height<={h}][vcodec!^=av01]/bv*[height<={h}]/b[height<={h}]"
-                    ),
+                    format!("bv*[height<={h}][vcodec!^=av01]/bv*[height<={h}]/b[height<={h}]"),
                     false,
                 );
             }

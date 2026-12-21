@@ -373,8 +373,12 @@ mod tests {
         assert!(!silent.contains("[vcodec^=avc1]"));
         assert!(!silent.contains("+ba"));
 
-        let silent_https =
-            youtube_stream_format_selector_with_protocol(YouTubeQuality::P2160, false, false, false);
+        let silent_https = youtube_stream_format_selector_with_protocol(
+            YouTubeQuality::P2160,
+            false,
+            false,
+            false,
+        );
         assert!(silent_https.starts_with("bv*[height<=2160][protocol=https]"));
 
         let live = youtube_stream_format_selector(YouTubeQuality::P1080, true, true);
