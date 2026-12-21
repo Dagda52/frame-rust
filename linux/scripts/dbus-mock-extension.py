@@ -6,9 +6,11 @@
 # on `/io/github/frame_rust/Wallpaper`, and, once a client registered, emits `CursorMoved(1920,
 # 540, 1)` every 100 ms **unicast to the registered sender only** (like the real extension).
 #
-#   dbus-mock-extension.py [VERSION] [failregister]
+#   dbus-mock-extension.py [VERSION] [failregister|state]
 #     VERSION       value of the `Version` property (default 1; 2 makes the client refuse it)
 #     failregister  answer `Register()` with an AccessDenied error
+#     state         also serve `StateVersion`, `GetState()` (locked) and, after it, a
+#                   `StateChanged` signal (unlocked, one maximized window)
 #
 # Run it ONLY on a private bus, never on the user's session bus: `run-dbus-tests.sh` starts a
 # `dbus-run-session` bus and runs the ignored tests against this mock:
@@ -23,6 +25,9 @@ from gi.repository import Gio, GLib
 
 VERSION = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 FAIL_REGISTER = len(sys.argv) > 2 and sys.argv[2] == "failregister"
+STATE = len(sys.argv) > 2 and sys.argv[2] == "state"
+STATE_SIGNATURE = "(ba(sbb)(sbbiiiiiiu))"
+NO_FOCUS = ("", False, False, 0, 0, 0, 0, 0, 0, 0)
 registered = []
 XML = """
 <node><interface name="io.github.frame_rust.Wallpaper1">
@@ -31,7 +36,12 @@ XML = """
   <method name="GetMonitors"><arg type="a(siiiidb)" direction="out" name="monitors"/></method>
   <signal name="CursorMoved"><arg type="i" name="x"/><arg type="i" name="y"/><arg type="i" name="monitor"/></signal>
   <signal name="MonitorsChanged"/>
+  <property name="StateVersion" type="u" access="read"/>
+  <method name="GetState"><arg type="b" direction="out"/><arg type="a(sbb)" direction="out"/><arg type="(sbbiiiiiiu)" direction="out"/></method>
 </interface></node>"""
+if not STATE:
+    # An extension from before the window state: neither the property nor the method exists.
+    XML = "\n".join(line for line in XML.splitlines() if "State" not in line)
 info = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
 loop = GLib.MainLoop()
 
@@ -45,11 +55,20 @@ def on_method(conn, sender, path, iface, method, params, inv):
         print("registered", sender, flush=True)
         inv.return_value(None)
         return
+    if method == "GetState":
+        inv.return_value(GLib.Variant(STATE_SIGNATURE, (True, [], NO_FOCUS)))
+
+        def unlock():
+            conn.emit_signal(sender, path, iface, "StateChanged",
+                             GLib.Variant(STATE_SIGNATURE, (False, [("Meta-0", False, True)], NO_FOCUS)))
+            return False
+        GLib.timeout_add(200, unlock)
+        return
     if method == "GetMonitors":
         inv.return_value(GLib.Variant("(a(siiiidb))", ([("Meta-0", 0, 0, 1920, 1080, 1.0, True)],)))
 
 def on_get(conn, sender, path, iface, prop):
-    return GLib.Variant("u", VERSION)
+    return GLib.Variant("u", 1 if prop == "StateVersion" else VERSION)
 
 def on_bus(conn, name):
     conn.register_object("/io/github/frame_rust/Wallpaper", info, on_method, on_get, None)
