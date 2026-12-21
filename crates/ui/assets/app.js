@@ -92,6 +92,7 @@
 
   // English wording that differs on Linux. Other languages use `linux.<key>` catalog entries.
   const LINUX_TEXT_EN = {
+    "header.importTitle": "Add local video, image, web, scene, or Live2D (.model3.json) wallpapers",
     "inspector.openFolderTitle": "Open in File Manager",
     "settings.startWindows": "Start at login",
     "ob.startWindows": "Start at login",
@@ -119,6 +120,10 @@
     for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
     // Spanning one wallpaper across monitors is not supported on Linux yet.
     for (const el of document.querySelectorAll('[data-display-mode="span"]')) el.hidden = true;
+    // Image wallpapers play through libmpv on Linux.
+    LIB_TYPES.push("Image");
+    state.libFilters.types.add("Image");
+    buildFilterDrawers();
     const cmd = document.querySelector(".yt-cmd-chip");
     if (cmd) cmd.textContent = "pipx install yt-dlp";
     captureI18nDefaults();
@@ -210,6 +215,7 @@
         t(el.dataset.i18nAriaLabel, saved.ariaLabel != null ? saved.ariaLabel : (el.getAttribute("aria-label") || ""))
       );
     }
+    renderSetupNotice();
     if (typeof window.__frameYouTubeLanguageChanged === "function") {
       window.__frameYouTubeLanguageChanged();
     }
@@ -561,8 +567,45 @@
     el.className = `toast is-${kind || "info"}`;
     el.textContent = message;
     if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
+    // A worker's failure reason is long; on Linux it stays up long enough to read.
+    const linuxError = kind === "error" && document.documentElement.dataset.platform === "linux";
+    state.toastTimer = setTimeout(() => { el.hidden = true; }, linuxError ? 15000 : 3600);
   }
+
+  // GNOME Shell extension setup (Linux only; Rust never sends it elsewhere).
+  const SETUP_TEXT = {
+    notInstalled: ["setup.notInstalled", "Wallpapers need the frame-rust GNOME extension. Install the frame-rust package (or the extension files), then log out and back in."],
+    needsRelogin: ["setup.needsRelogin", "Log out and back in to finish setup."],
+    disabled: ["setup.disabled", "The frame-rust GNOME extension is turned off."],
+    allDisabled: ["setup.allDisabled", "All GNOME extensions are switched off. Turn them on in the Extensions app to show wallpapers."],
+    unsupported: ["setup.unsupported", "The frame-rust GNOME extension does not support this GNOME version."],
+    error: ["setup.error", "GNOME could not load the frame-rust extension. Check the Extensions app for details."],
+  };
+  let setupNotice = null;
+
+  function renderSetupNotice() {
+    const text = setupNotice && SETUP_TEXT[setupNotice.state];
+    for (const el of document.querySelectorAll("[data-setup-notice]")) {
+      el.hidden = !text;
+      if (!text) continue;
+      let message = t(text[0], text[1]);
+      if (setupNotice.enableFailed) {
+        message += " " + t("setup.enableFailed", "Enabling it did not work.");
+      }
+      el.querySelector("span").textContent = message;
+      el.querySelector("[data-setup-enable]").hidden = setupNotice.state !== "disabled";
+    }
+  }
+
+  window.__frameReceiveSetup = function (notice) {
+    setupNotice = notice;
+    renderSetupNotice();
+  };
+
+  document.addEventListener("click", (ev) => {
+    if (ev.target.closest("#btn-quit-app")) post({ cmd: "quitApp" });
+    if (ev.target.closest("[data-setup-enable]")) post({ cmd: "enableGnomeExtension" });
+  });
 
   window.__frameReceiveState = function (snapshot) {
     applyPlatform(snapshot.settings && snapshot.settings.platform);
@@ -1631,9 +1674,18 @@
     } else if (state.status.state === "error") {
       title.textContent = t("status.workerError", "Worker error");
       meta.textContent = t("status.err", "ERR");
+      if (document.documentElement.dataset.platform === "linux" && state.status.lastError) {
+        meta.textContent = state.status.lastError;
+      }
     } else {
       title.textContent = t("status.noWallpaper", "No wallpaper");
       meta.textContent = t("status.idle", "Idle");
+    }
+
+    if (document.documentElement.dataset.platform === "linux") {
+      const failure = state.status.state === "error" ? state.status.lastError || "" : "";
+      meta.classList.toggle("is-error", Boolean(failure));
+      document.getElementById("live-pill").title = failure;
     }
 
     btnPause.disabled = !hasActive;
@@ -1648,6 +1700,14 @@
     }
   }
 
+  /** The type checkbox an item belongs to; Linux also lists still images and GIFs. */
+  function filterType(type) {
+    if (document.documentElement.dataset.platform === "linux" && /^(image|gif)$/i.test(type)) {
+      return "Image";
+    }
+    return type;
+  }
+
   function getFilteredLibrary() {
     const q = state.search.trim().toLowerCase();
     const f = state.libFilters;
@@ -1658,7 +1718,7 @@
       if (f.mediaOnly && !w.mediaIntegration) return false;
       if (f.customizableOnly && (!w.properties || w.properties.length === 0)) return false;
       if (f.hideAnime && (w.tags || []).some((t) => String(t).toLowerCase() === "anime")) return false;
-      if (f.types.size > 0 && !f.types.has(w.wallpaperType)) return false;
+      if (f.types.size > 0 && !f.types.has(filterType(w.wallpaperType))) return false;
       if (f.ratings.size < WE_RATINGS.length) {
         const rating = w.contentRating || "Everyone";
         if (!f.ratings.has(rating)) return false;

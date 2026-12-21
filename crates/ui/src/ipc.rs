@@ -33,6 +33,12 @@ pub enum UiRequest {
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
     RefreshLibrary,
+    /// The setup notice's **Enable** button (GNOME Shell extension).
+    #[cfg(target_os = "linux")]
+    EnableGnomeExtension,
+    /// Settings' **Quit** button; a panel without tray icons offers no other way to quit.
+    #[cfg(target_os = "linux")]
+    QuitApp,
     /// Apply and optionally persist a wallpaper selection.
     ApplyWallpaper {
         /// Library path to launch.
