@@ -925,7 +925,7 @@
     const typeArr = [...f.types];
     const primaryType = typeArr.length === 1 ? typeArr[0] : "";
     if (typeArr.length > 1) {
-      for (const t of typeArr) extraTags.push(t);
+      for (const type of typeArr) extraTags.push(type);
     }
 
     post({
