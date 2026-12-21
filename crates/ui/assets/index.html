@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>frame-rust</title>
-  <link rel="stylesheet" href="https://frameui.localhost/styles.css" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -871,6 +871,19 @@
               </div>
               <select id="set-default-monitor" class="win-select"></select>
             </div>
+
+            <div class="win-setting-card" data-linux-only hidden>
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="6.5"/><path d="M2.5 9H15.5M9 2.5C11 4.5 11 13.5 9 15.5C7 13.5 7 4.5 9 2.5"/>
+                </svg>
+                <div>
+                  <div class="setting-title" data-i18n="settings.allowWebRedirects">Allow web wallpapers to open websites</div>
+                  <div class="setting-desc" data-i18n="settings.allowWebRedirectsDesc">Off is safer. Turn on for wallpapers that load from an https website.</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-allow-web-redirects" /><span class="win-toggle-track"></span></label>
+            </div>
           </div>
 
           <div class="settings-group-label" data-i18n="settings.group.pausePower">Pause &amp; Power</div>
@@ -1306,7 +1319,7 @@
 
       <div class="ob-head">
         <div class="ob-brand">
-          <img class="ob-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <img class="ob-logo" src="logo.png" alt="frame-rust" />
           <div>
             <h2 class="ob-title" id="ob-title" data-i18n="ob.title">Initial Setup</h2>
             <div class="ob-sub" id="ob-sub" data-i18n="ob.subtitle">Configure performance and startup defaults</div>
@@ -1456,7 +1469,7 @@
     <div class="upd-dialog">
       <div class="upd-dialog-head">
         <div class="upd-dialog-brand">
-          <img class="upd-dialog-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <img class="upd-dialog-logo" src="logo.png" alt="frame-rust" />
           <div>
             <h2 class="upd-dialog-title" id="upd-modal-title" data-i18n="update.title">Update available</h2>
             <div class="upd-version-row">
@@ -1526,7 +1539,7 @@
     </div>
   </div>
 
-  <script src="https://frameui.localhost/app.js"></script>
-  <script src="https://frameui.localhost/youtube.js"></script>
+  <script src="app.js"></script>
+  <script src="youtube.js"></script>
 </body>
 </html>

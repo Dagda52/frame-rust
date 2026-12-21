@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogItem;
+use crate::protocol::UI_ORIGIN;
 use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
@@ -183,6 +184,9 @@ pub enum UiRequest {
         close_to_tray: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
+        /// Let web wallpapers redirect to `https://` websites (Linux only; absent elsewhere).
+        #[serde(default)]
+        allow_web_redirects: Option<bool>,
         /// Automatically check GitHub Releases for updates on startup.
         #[serde(default)]
         check_for_updates: Option<bool>,
@@ -531,6 +535,8 @@ pub struct UiComboOption {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
+    /// Host operating system (`"windows"` or `"linux"`), used by the UI for platform wording.
+    pub platform: &'static str,
     /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
@@ -579,6 +585,8 @@ pub struct UiSettingsDto {
     pub active_playlist_id: Option<String>,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
+    /// Web wallpapers may redirect to `https://` websites (read by the Linux web host only).
+    pub allow_web_redirects: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
@@ -604,6 +612,7 @@ pub struct UiSettingsDto {
 impl From<&AppSettings> for UiSettingsDto {
     fn from(s: &AppSettings) -> Self {
         Self {
+            platform: std::env::consts::OS,
             language: s.language.clone(),
             quality_preset: s.quality_preset.clone(),
             target_fps: s.target_fps,
@@ -628,6 +637,7 @@ impl From<&AppSettings> for UiSettingsDto {
             playlists: s.playlists.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
             high_perf_gpu: s.high_perf_gpu,
+            allow_web_redirects: s.allow_web_redirects,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
             check_for_updates: s.check_for_updates,
@@ -723,13 +733,13 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
     match stamp {
         Some(v) => (
-            format!("https://frameui.localhost/preview/{key}?v={v}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb&v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb&v={v}"),
             is_animated,
         ),
         None => (
-            format!("https://frameui.localhost/preview/{key}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb"),
+            format!("{UI_ORIGIN}/preview/{key}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb"),
             is_animated,
         ),
     }
@@ -1304,6 +1314,58 @@ mod tests {
         assert_eq!(a, a_again);
         assert_ne!(a, b);
         assert!(a.starts_with("wp_"));
+    }
+
+    #[test]
+    fn web_redirect_toggle_round_trips_from_request_to_settings_file_and_back() {
+        let request: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveSettings","target_fps":30,"master_volume":50,"muted":false,"pause_on_fullscreen":true,"pause_on_maximized":false,"pause_on_battery_saver":true,"high_perf_gpu":false,"allow_web_redirects":true,"extra_library_dirs":[]}"#,
+        )
+        .unwrap();
+        let UiRequest::SaveSettings {
+            allow_web_redirects,
+            ..
+        } = request
+        else {
+            panic!("not a saveSettings request");
+        };
+        assert_eq!(allow_web_redirects, Some(true));
+
+        let mut settings = AppSettings::default();
+        assert!(!UiSettingsDto::from(&settings).allow_web_redirects);
+        settings.allow_web_redirects = true;
+        let path = std::env::temp_dir().join(format!(
+            "frame-ui-redirect-setting-{}.json",
+            std::process::id()
+        ));
+        settings.save(&path).unwrap();
+        let loaded = AppSettings::load_or_default(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let dto = UiSettingsDto::from(&loaded);
+        assert!(dto.allow_web_redirects);
+        assert_eq!(
+            serde_json::to_value(dto).unwrap()["allowWebRedirects"],
+            true
+        );
+    }
+
+    #[test]
+    fn preview_urls_use_the_platform_origin() {
+        let (full, thumb, animated) = format_preview_urls("wp_1", Path::new("missing.gif"));
+        #[cfg(windows)]
+        assert_eq!(full, "https://frameui.localhost/preview/wp_1");
+        #[cfg(target_os = "linux")]
+        assert_eq!(full, "frameui://localhost/preview/wp_1");
+        assert_eq!(thumb, format!("{full}?mode=thumb"));
+        assert!(animated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_deletable_path_blocks_linux_system_paths() {
+        for path in ["/", "/etc", "/usr/bin", "/tmp/.."] {
+            assert!(!is_managed_deletable_path(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
