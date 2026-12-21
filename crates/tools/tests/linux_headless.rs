@@ -155,10 +155,8 @@ fn linux_headless_cli_smoke() {
         "--size",
         "64x64",
     ]);
-    assert!(
-        error.contains("embedded MP4 video textures are unsupported"),
-        "{error}"
-    );
+    // The bytes are not a real video; the message depends on whether libmpv is installed.
+    assert!(error.contains("GPU texture upload error: bg:"), "{error}");
     assert!(!root.join("video.png").exists());
 }
 
