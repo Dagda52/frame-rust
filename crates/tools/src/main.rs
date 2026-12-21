@@ -788,6 +788,15 @@ fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), Stri
     }
 }
 
+// Linux always uses the libmpv render API on EGL; only the decoder preference varies.
+#[cfg(target_os = "linux")]
+fn linux_video_backend_label(backend: MpvRenderBackend) -> &'static str {
+    match backend {
+        MpvRenderBackend::SoftwareFallback => "libmpv/EGL (hwdec=no)",
+        _ => "libmpv/EGL (hwdec=auto-safe)",
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let input = args
@@ -946,15 +955,19 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     }
 
     let (api_maj, api_min) = mpv_lib.api_version();
+    #[cfg(windows)]
+    let backend_label = format!("{backend:?}");
+    #[cfg(target_os = "linux")]
+    let backend_label = linux_video_backend_label(backend);
     println!(
-        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={:?}, scale={:?}). Press Ctrl-C to stop.",
+        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={}, scale={:?}). Press Ctrl-C to stop.",
         players.len(),
         project_title.as_deref().unwrap_or("<direct file>"),
         media_path.display(),
         api_maj,
         api_min,
         mpv_lib.loaded_path().display(),
-        backend,
+        backend_label,
         scale_mode,
     );
 
@@ -1470,10 +1483,10 @@ fn print_help() {
           compare <ref> <cand> [--diff-out <png>]
           list-library [--extra-dir <path>] [--type <kind>] [--we-assets <path>]
           show-config [--config <path>]
-        Desktop commands (GNOME on Wayland, see docs/linux/GNOME.md):
+        Desktop commands (Wayland, see docs/linux.md):
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
-          run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
-          run-live2d <model3-or-dir> [--fps N] [--seconds N] [--high-perf] [--no-pause] [--no-tray]
+          run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
+          run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
         Unsupported commands:
           probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, run-web,
@@ -1484,6 +1497,25 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_video_diagnostics_describe_egl_and_decoder_preference() {
+        for backend in [
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            MpvRenderBackend::GpuNextD3d11Copy,
+            MpvRenderBackend::GpuD3d11,
+        ] {
+            assert_eq!(
+                linux_video_backend_label(backend),
+                "libmpv/EGL (hwdec=auto-safe)"
+            );
+        }
+        assert_eq!(
+            linux_video_backend_label(MpvRenderBackend::SoftwareFallback),
+            "libmpv/EGL (hwdec=no)"
+        );
+    }
 
     #[test]
     fn cli_flag_parsing_works() {
