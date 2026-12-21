@@ -15,14 +15,17 @@
 //! windows that are already mapped; when it goes away the loss is logged once.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
+use zbus::blocking::connection::Builder;
 use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, Proxy};
 use zbus::names::BusName;
 
 use super::backend::{BackendKind, BackendMonitor, LogicalRect, ShellBackend};
+use super::signals::{AppIdentity, FocusedWindow, MonitorWindows, ShellState};
 use crate::{CursorSnapshot, DesktopHostError, MonitorInfo, Result};
 
 /// Well-known bus name owned by the extension.
@@ -33,6 +36,118 @@ const OBJECT_PATH: &str = "/io/github/frame_rust/Wallpaper";
 const INTERFACE: &str = "io.github.frame_rust.Wallpaper1";
 /// Protocol version this client speaks.
 const PROTOCOL_VERSION: u32 = 1;
+
+/// Revision of the window-state additions (`StateVersion`, `GetState`, `StateChanged`). They
+/// are optional: an extension without them still works, without pausing for windows.
+const STATE_VERSION: u32 = 1;
+/// Upper bound for any call to the extension, so a hung shell cannot stall the caller forever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `(locked, [(connector, fullscreen, maximized)], focused window)` of `GetState` and
+/// `StateChanged`. The focused window is `(connector, fullscreen, maximized, covers, pid)` with
+/// an empty connector when there is none.
+type RawState = (
+    bool,
+    Vec<(String, bool, bool)>,
+    (String, bool, bool, bool, u32),
+);
+
+/// Converts the wire state into the backend-neutral one.
+fn parse_state((locked, monitors, focus): RawState) -> ShellState {
+    let (connector, fullscreen, maximized, covers, pid) = focus;
+    ShellState {
+        locked,
+        monitors: monitors
+            .into_iter()
+            .map(|(connector, fullscreen, maximized)| MonitorWindows {
+                connector,
+                fullscreen,
+                maximized,
+            })
+            .collect(),
+        focus: (!connector.is_empty()).then_some(FocusedWindow {
+            connector,
+            fullscreen,
+            maximized,
+            covers,
+            app: AppIdentity::Pid(pid),
+        }),
+    }
+}
+
+/// Latest window state written by the signal and owner threads.
+#[derive(Debug, Default)]
+struct StateSlot {
+    inner: Mutex<SlotInner>,
+    changed: AtomicBool,
+}
+
+/// What [`StateSlot`] guards: the state and whose reports may update it.
+#[derive(Debug, Default)]
+struct SlotInner {
+    /// Unique bus name of the current extension owner; `None` while it is off the bus.
+    owner: Option<String>,
+    state: Option<ShellState>,
+}
+
+impl StateSlot {
+    fn lock(&self) -> MutexGuard<'_, SlotInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace(&self, inner: &mut SlotInner, state: Option<ShellState>) {
+        if inner.state != state {
+            inner.state = state;
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records the new owner. Without one the state is cleared, as nothing could report an
+    /// unlock or un-maximize any more.
+    fn set_owner(&self, owner: Option<String>) {
+        let mut inner = self.lock();
+        inner.owner = owner;
+        if inner.owner.is_none() {
+            self.replace(&mut inner, None);
+        }
+    }
+
+    /// Stores a report of `sender`, unless it is not (or no longer) the owner: a signal still
+    /// queued when the extension left must not bring back a stale state.
+    fn store_from(&self, sender: Option<&str>, state: Option<ShellState>) {
+        let mut inner = self.lock();
+        if sender.is_some() && inner.owner.as_deref() == sender {
+            self.replace(&mut inner, state);
+        }
+    }
+
+    fn state(&self) -> Option<ShellState> {
+        self.lock().state.clone()
+    }
+}
+
+/// Reads the state with `GetState`; `None` when the extension predates it or the call fails.
+fn fetch_state(connection: &Connection) -> Option<ShellState> {
+    let proxy = Proxy::new(connection, BUS_NAME, OBJECT_PATH, INTERFACE).ok()?;
+    match proxy.get_property::<u32>("StateVersion") {
+        Ok(STATE_VERSION) => {}
+        other => {
+            tracing::warn!(
+                state_version = other.ok(),
+                "the GNOME Shell extension reports no usable window state (update it and log \
+                 in again); fullscreen and maximized windows do not pause the wallpaper"
+            );
+            return None;
+        }
+    }
+    match proxy.call::<_, _, RawState>("GetState", &()) {
+        Ok(raw) => Some(parse_state(raw)),
+        Err(err) => {
+            tracing::warn!(error = %err, "GetState failed");
+            None
+        }
+    }
+}
 
 /// A monitor's physical description paired with its logical stage rectangle.
 ///
@@ -154,6 +269,7 @@ type CursorSlot = Arc<Mutex<Option<(i32, i32, i32)>>>;
 pub(crate) struct GnomeShellBackend {
     cursor: CursorSlot,
     layout_changed: Arc<AtomicBool>,
+    window_state: Arc<StateSlot>,
     connection: Connection,
     proxy: Proxy<'static>,
     stop: Arc<AtomicBool>,
@@ -180,6 +296,18 @@ impl ShellBackend for GnomeShellBackend {
 
     fn latest_cursor(&self) -> Option<(i32, i32, i32)> {
         *self.cursor.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn window_state(&self) -> Option<ShellState> {
+        self.window_state.state()
+    }
+
+    fn window_state_pending(&self) -> bool {
+        self.window_state.changed.load(Ordering::Acquire)
+    }
+
+    fn take_window_state_changed(&self) -> bool {
+        self.window_state.changed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -280,7 +408,9 @@ fn missing(reason: &dyn std::fmt::Display) -> DesktopHostError {
 /// [`DesktopHostError::GnomeExtensionMissing`] when the session bus is unreachable, the name has
 /// no owner, `Version` differs from 1, or `Register()` fails.
 pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
-    let connection = Connection::session().map_err(|err| missing(&err))?;
+    let connection = Builder::session()
+        .and_then(|builder| builder.method_timeout(CALL_TIMEOUT).build())
+        .map_err(|err| missing(&err))?;
     let bus_name = BusName::try_from(BUS_NAME).map_err(|err| missing(&err))?;
     let dbus = DBusProxy::new(&connection).map_err(|err| missing(&err))?;
     if !dbus.name_has_owner(bus_name).map_err(|err| missing(&err))? {
@@ -305,7 +435,17 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
 
     let cursor: CursorSlot = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
+    // Read after subscribing and before the signal thread starts: signals queued meanwhile are
+    // applied in order on top of this.
+    let window_state = Arc::new(StateSlot::default());
+    let owner = BusName::try_from(BUS_NAME)
+        .ok()
+        .and_then(|name| dbus.get_name_owner(name).ok())
+        .map(|owner| owner.to_string());
+    window_state.set_owner(owner.clone());
+    window_state.store_from(owner.as_deref(), fetch_state(&connection));
     let worker = {
+        let window_state = Arc::clone(&window_state);
         let cursor = Arc::clone(&cursor);
         let layout_changed = Arc::clone(&layout_changed);
         let stop = Arc::clone(&stop);
@@ -331,6 +471,16 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                             }
                         }
                         Some("MonitorsChanged") => layout_changed.store(true, Ordering::Release),
+                        Some("StateChanged") => match message.body().deserialize::<RawState>() {
+                            Ok(raw) => window_state.store_from(
+                                header.sender().map(|sender| sender.as_str()),
+                                Some(parse_state(raw)),
+                            ),
+                            Err(err) => tracing::warn!(
+                                error = %err,
+                                "ignoring a malformed StateChanged signal"
+                            ),
+                        },
                         _ => {}
                     }
                 }
@@ -340,6 +490,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     let owner_watch = {
         let connection = connection.clone();
         let layout_changed = Arc::clone(&layout_changed);
+        let window_state = Arc::clone(&window_state);
         let stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("frame-gnome-owner".to_owned())
@@ -349,6 +500,8 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let owner = owner.map(|owner| owner.to_string());
+                    window_state.set_owner(owner.clone());
                     match tracker.observe(owner.is_some()) {
                         OwnerAction::Ignore => {}
                         OwnerAction::WarnGone => tracing::warn!(
@@ -360,6 +513,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                                 tracing::info!("registered again with the GNOME Shell extension");
                                 // The layout may have changed while the extension was away.
                                 layout_changed.store(true, Ordering::Release);
+                                window_state.store_from(owner.as_deref(), fetch_state(&connection));
                             }
                             Err(err) => tracing::warn!(
                                 error = %err,
@@ -374,6 +528,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     Ok(GnomeShellBackend {
         cursor,
         layout_changed,
+        window_state,
         connection,
         proxy,
         stop,
@@ -410,6 +565,70 @@ mod tests {
                 height: logical.3,
             },
         })
+    }
+
+    #[test]
+    fn reports_queued_before_the_extension_left_are_dropped() {
+        let slot = StateSlot::default();
+        let locked = || {
+            Some(ShellState {
+                locked: true,
+                ..ShellState::default()
+            })
+        };
+        slot.set_owner(Some(":1.5".to_owned()));
+        slot.store_from(Some(":1.5"), locked());
+        assert_eq!(slot.state(), locked());
+        slot.set_owner(None);
+        assert_eq!(slot.state(), None);
+        slot.store_from(Some(":1.5"), locked());
+        assert_eq!(slot.state(), None, "stale report restored the lock");
+        slot.set_owner(Some(":1.9".to_owned()));
+        slot.store_from(Some(":1.5"), locked());
+        slot.store_from(None, locked());
+        assert_eq!(slot.state(), None);
+    }
+
+    #[test]
+    fn wire_state_maps_to_the_shell_state() {
+        let empty = (String::new(), false, false, false, 0);
+        let state = parse_state((true, vec![("DP-1".to_owned(), true, false)], empty));
+        assert!(state.locked);
+        assert!(state.focus.is_none());
+        assert!(state.monitors[0].fullscreen && !state.monitors[0].maximized);
+        let focus = ("DP-2".to_owned(), false, true, false, 42);
+        let focus = parse_state((false, Vec::new(), focus))
+            .focus
+            .expect("focus");
+        assert!(!focus.covers);
+        assert_eq!(focus.app, AppIdentity::Pid(42));
+        assert!(focus.maximized && !focus.fullscreen);
+    }
+
+    /// Manual check: the mock has no `StateVersion`, like an older extension.
+    #[test]
+    #[ignore = "needs a private D-Bus session with the mock service (see linux/scripts/run-dbus-tests.sh)"]
+    fn old_extension_connects_without_window_state() {
+        let backend = connect_gnome_backend().expect("connect");
+        assert!(backend.window_state().is_none());
+    }
+
+    /// Manual check against the mock's `state` mode.
+    #[test]
+    #[ignore = "needs a private D-Bus session with the state mock (see linux/scripts/run-dbus-tests.sh)"]
+    fn window_state_is_read_and_followed() {
+        let backend = connect_gnome_backend().expect("connect");
+        let state = backend.window_state().expect("initial state");
+        assert!(state.locked);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.window_state().is_some_and(|s| s.locked)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let state = backend.window_state().expect("state");
+        assert!(!state.locked);
+        assert!(state.monitors[0].maximized);
     }
 
     #[test]
