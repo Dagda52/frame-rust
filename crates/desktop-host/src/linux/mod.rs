@@ -13,6 +13,10 @@ mod gnome;
 mod host;
 mod layer_shell;
 mod monitor;
+mod process;
+mod signals;
+mod system;
+mod toplevel;
 mod tray;
 mod unsupported;
 mod wayland;
@@ -26,6 +30,10 @@ use crate::{DesktopHostError, Result};
 pub use event::{NamedEvent, signal_named_event};
 pub use host::DesktopHost;
 pub use monitor::enumerate_monitors;
+pub use process::{
+    lower_process_priority_below_normal, lower_process_tree_priority_below_normal,
+    trim_process_tree_working_sets, trim_process_working_set,
+};
 pub use tray::{SystemTrayIcon, set_tray_wake_handler, take_tray_activation_token};
 pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host};
 pub use window::WallpaperWindow;
@@ -115,20 +123,9 @@ pub fn enable_per_monitor_dpi_awareness() -> bool {
     false
 }
 
-/// No-op: working-set trimming is a Windows memory-manager hint.
-pub fn trim_process_working_set() {}
-
-/// No-op: working-set trimming is a Windows memory-manager hint.
-pub fn trim_process_tree_working_sets() {}
-
-/// No-op: working-set trimming is a Windows memory-manager hint.
+/// No-op: working-set trimming is a Windows memory-manager hint and the WebKit children
+/// manage their own memory.
 pub fn trim_webview_children_working_sets() {}
-
-/// No-op: priority lowering is decided in a later slice.
-pub fn lower_process_priority_below_normal() {}
-
-/// No-op: priority lowering is decided in a later slice.
-pub fn lower_process_tree_priority_below_normal() {}
 
 #[cfg(test)]
 mod tests {
