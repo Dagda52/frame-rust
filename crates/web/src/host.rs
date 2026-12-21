@@ -758,6 +758,16 @@ pub fn resolve_web_wallpaper_input(
             let entry_abs = project
                 .resolve_entry_path(input)
                 .map_err(|e| WebError::WebView(e.to_string()))?;
+            // Windows-authored `file` values may differ in case or use backslashes.
+            #[cfg(target_os = "linux")]
+            if !entry_abs.is_file()
+                && let Some(found) = crate::linux::paths::find_in_root(input, &project.file)
+                && found.is_file()
+                && let Ok(relative) = found.strip_prefix(input)
+            {
+                let entry = relative.to_string_lossy().into_owned();
+                return Ok((input.to_path_buf(), entry, Some(project)));
+            }
             if !entry_abs.is_file() {
                 return Err(WebError::EntryNotFound(entry_abs));
             }

@@ -1,19 +1,21 @@
 //! Secure local custom-protocol asset server for WebView2 (`https://frame.localhost/...`),
 //! avoiding `file://` CORS restrictions while blocking path traversal outside the wallpaper root.
 
+#[cfg(windows)]
 use std::borrow::Cow;
+#[cfg(windows)]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(windows)]
 use wry::http::{Request, Response, StatusCode, header};
 
+#[cfg(windows)]
 /// Custom URI scheme registered with WebView2 (`https://frame.localhost/...`).
 pub const WALLPAPER_PROTOCOL_SCHEME: &str = "frame";
 
+#[cfg(windows)]
 /// Builds the full entry URL for `relative_entry` (e.g. `"index.html"` -> `"https://frame.localhost/index.html"`).
-///
-/// WebKitGTK has no `https` workaround for custom schemes: on Linux the URL is
-/// `frame://localhost/index.html`.
 #[must_use]
 pub fn build_entry_url(relative_entry: &str) -> String {
     let clean = relative_entry
@@ -21,16 +23,10 @@ pub fn build_entry_url(relative_entry: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string();
-    #[cfg(windows)]
-    {
-        format!("https://{WALLPAPER_PROTOCOL_SCHEME}.localhost/{clean}")
-    }
-    #[cfg(not(windows))]
-    {
-        format!("{WALLPAPER_PROTOCOL_SCHEME}://localhost/{clean}")
-    }
+    format!("https://{WALLPAPER_PROTOCOL_SCHEME}.localhost/{clean}")
 }
 
+#[cfg(windows)]
 /// Resolves an incoming HTTP request path safely under `root_dir` and returns an HTTP response.
 #[must_use]
 pub fn serve_local_asset(
@@ -49,10 +45,6 @@ pub fn serve_local_asset(
     let Some(safe_path) = resolve_safe_path(root_dir, rel) else {
         return text_response(StatusCode::FORBIDDEN, "Forbidden path");
     };
-    #[cfg(not(windows))]
-    if escapes_root(root_dir, &safe_path) {
-        return text_response(StatusCode::FORBIDDEN, "Forbidden path");
-    }
 
     match fs::read(&safe_path) {
         Ok(bytes) => {
@@ -71,15 +63,7 @@ pub fn serve_local_asset(
     }
 }
 
-/// Returns `true` when an existing `path` resolves (through symlinks) outside `root_dir`.
-#[cfg(not(windows))]
-fn escapes_root(root_dir: &Path, path: &Path) -> bool {
-    let Ok(real) = fs::canonicalize(path) else {
-        return false; // Missing files are reported as not found by the read.
-    };
-    !fs::canonicalize(root_dir).is_ok_and(|root| real.starts_with(root))
-}
-
+#[cfg(windows)]
 fn text_response(status: StatusCode, body: &'static str) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(status)
@@ -186,37 +170,6 @@ mod tests {
             build_entry_url(r".\sub\index.html"),
             "https://frame.localhost/sub/index.html"
         );
-        #[cfg(not(windows))]
-        assert_eq!(
-            build_entry_url(r".\sub\index.html"),
-            "frame://localhost/sub/index.html"
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn symlinks_may_not_leave_the_wallpaper_root() {
-        let base = std::env::temp_dir().join(format!("frame_web_symlink_{}", std::process::id()));
-        let root = base.join("root");
-        fs::create_dir_all(&root).expect("create root");
-        fs::write(base.join("secret.txt"), "s").expect("write secret");
-        fs::write(root.join("ok.txt"), "o").expect("write ok");
-        std::os::unix::fs::symlink(base.join("secret.txt"), root.join("leak.txt")).expect("link");
-        let status = |uri: &str| {
-            let request = Request::builder()
-                .uri(uri)
-                .body(Vec::new())
-                .expect("request");
-            serve_local_asset(&root, &request).status()
-        };
-        assert_eq!(status("frame://localhost/ok.txt"), StatusCode::OK);
-        assert_eq!(status("frame://localhost/leak.txt"), StatusCode::FORBIDDEN);
-        assert_eq!(
-            status("frame://localhost/%2e%2e/secret.txt"),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(status("frame://localhost/none.txt"), StatusCode::NOT_FOUND);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

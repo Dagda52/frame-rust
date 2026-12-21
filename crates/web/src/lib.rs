@@ -23,7 +23,7 @@ pub use linux::pump_events_for;
 pub use media_host::MEDIA_PROTOCOL_SCHEME;
 #[cfg(any(windows, target_os = "linux"))]
 pub use media_host::{MediaWallpaperConfig, MediaWallpaperView, is_image_media_path};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 pub use protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url};
 pub use shim::{MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent};
 

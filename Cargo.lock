@@ -1131,6 +1131,7 @@ dependencies = [
  "libloading 0.9.1",
  "raw-window-handle",
  "serde_json",
+ "sha2",
  "tracing",
  "webkit2gtk",
  "windows 0.62.2",
