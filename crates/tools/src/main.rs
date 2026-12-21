@@ -670,6 +670,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     let start = Instant::now();
     let mut last_pause_check = Instant::now();
     let mut rendered_frames: u64 = 0;
+    let mut unpainted = unpainted_monitors(&host);
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -691,6 +692,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
 
         if !events.topology_diff.is_empty() || events.explorer_reattached {
             bundle.sync_with_host(&host)?;
+            unpainted = unpainted_monitors(&host);
         }
 
         if bundle.gpu.is_device_lost() {
@@ -699,7 +701,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
             bundle = RenderBundle::build(&host, gpu_cfg)?;
         }
 
-        if events.all_monitors_paused() {
+        if events.all_monitors_paused() && unpainted.is_empty() {
             // Zero GPU submission and kernel-level sleep when every monitor is paused.
             host.wait_for_events(250);
             continue;
@@ -711,7 +713,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         for win in host.windows() {
             let name = &win.monitor().device_name;
             let paused = events.pause_states.get(name).is_some_and(|r| r.is_paused());
-            if paused {
+            if paused && !unpainted.contains(name) {
                 continue;
             }
             let cursor_norm = cursor.as_ref().and_then(|c| {
@@ -721,15 +723,18 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
                     None
                 }
             });
-            if let Some(surface) = bundle.surfaces.get(name)
-                && let Err(err) = surface.render_animated_frame(
+            if let Some(surface) = bundle.surfaces.get(name) {
+                match surface.render_animated_frame(
                     &bundle.gpu,
                     &bundle.pipeline,
                     elapsed_sec,
                     cursor_norm,
-                )
-            {
-                eprintln!("Render warning on {name}: {err}");
+                ) {
+                    Ok(()) => {
+                        unpainted.remove(name);
+                    }
+                    Err(err) => eprintln!("Render warning on {name}: {err}"),
+                }
             }
         }
         rendered_frames += 1;
@@ -751,6 +756,20 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         start.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+/// Monitors owed one frame even while paused: all of them at the start and after every monitor
+/// change, because a new or resized Wayland surface shows nothing (or a stale picture) until it
+/// is painted. Always empty on Windows, where the runners behave as before.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn unpainted_monitors(host: &DesktopHost) -> std::collections::HashSet<String> {
+    if !cfg!(target_os = "linux") {
+        return std::collections::HashSet::new();
+    }
+    host.windows()
+        .iter()
+        .map(|w| w.monitor().device_name.clone())
+        .collect()
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -875,6 +894,14 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let scale_str = parse_str_flag(flag_args, "--scale").unwrap_or("fill");
     let scale_mode = VideoScaleMode::parse(scale_str)
         .ok_or_else(|| format!("invalid --scale `{scale_str}` (use fill|fit|stretch|center)"))?;
+
+    #[cfg(target_os = "linux")]
+    if linux::is_animated_webp(&media_path) {
+        let page = linux::animated_webp_page(&media_path, scale_str)?;
+        let mut web_args = vec![page.to_string_lossy().into_owned()];
+        web_args.extend_from_slice(flag_args);
+        return phase3::cmd_run_web(&web_args);
+    }
 
     let backend_str = parse_str_flag(flag_args, "--backend").unwrap_or("gpu-next-zero-copy");
     let backend = MpvRenderBackend::parse(backend_str).ok_or_else(|| {
@@ -1020,7 +1047,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     }
     // Linux windows map with their first frame, so the ready event waits for it.
     #[cfg(target_os = "linux")]
-    let mut first_frame = linux::FirstFrameGate::new(ready_event.clone());
+    let mut first_frame = linux::FirstFrameGate::new(ready_event.clone(), &media_path);
     frame_desktop_host::lower_process_priority_below_normal();
 
     let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);

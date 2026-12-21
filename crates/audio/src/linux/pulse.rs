@@ -5,6 +5,7 @@
 //! a hung server can never stall a shutdown. Struct layouts follow the public headers
 //! `pulse/introspect.h`, `pulse/sample.h`, `pulse/channelmap.h` and `pulse/volume.h`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -110,6 +111,32 @@ struct SinkInputInfo {
     has_volume: c_int,
 }
 
+/// Leading fields of `pa_client_info`.
+#[repr(C)]
+struct ClientInfo {
+    index: u32,
+    name: *const c_char,
+    owner_module: u32,
+    driver: *const c_char,
+    proplist: *const c_void,
+}
+
+/// Who a stream or client says it is, and who the server saw connect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Identity {
+    /// `application.process.id`, set by the client itself (a namespaced pid in a sandbox).
+    pub pid: Option<u32>,
+    /// `pipewire.sec.pid`, set by the server from the socket credentials. For clients of the
+    /// PulseAudio protocol this is the `pipewire-pulse` server itself.
+    pub peer_pid: Option<u32>,
+    /// `application.name`.
+    pub app_name: String,
+    /// `pipewire.access.portal.app_id`, set for sandboxed clients.
+    pub portal_app_id: String,
+    /// `pipewire.access` is `flatpak`.
+    pub sandboxed: bool,
+}
+
 /// One playback stream as reported by the server.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SinkInput {
@@ -119,10 +146,11 @@ pub(super) struct SinkInput {
     pub muted: bool,
     /// The stream volume is exactly zero on every channel.
     pub zero_volume: bool,
-    /// `application.process.id`, set by the client itself.
-    pub pid: Option<u32>,
-    /// `pipewire.sec.pid`, set by the server from the socket credentials.
-    pub peer_pid: Option<u32>,
+    /// Index of the client that owns the stream (see [`Connection::clients`]).
+    pub client: u32,
+    /// Identity properties of the stream itself. Native PipeWire streams carry few of them;
+    /// the rest are on the owning client.
+    pub identity: Identity,
     /// `media.role`.
     pub role: String,
 }
@@ -170,6 +198,7 @@ pulse_api! {
     context_get_sink_info_by_name: fn(*mut c_void, *const c_char, SinkCb, *mut c_void) -> *mut c_void;
     context_get_sink_info_by_index: fn(*mut c_void, u32, SinkCb, *mut c_void) -> *mut c_void;
     context_get_sink_input_info_list: fn(*mut c_void, SinkInputCb, *mut c_void) -> *mut c_void;
+    context_get_client_info_list: fn(*mut c_void, ClientCb, *mut c_void) -> *mut c_void;
     operation_get_state: fn(*mut c_void) -> c_int;
     operation_cancel: fn(*mut c_void);
     operation_unref: fn(*mut c_void);
@@ -186,6 +215,7 @@ pulse_api! {
 
 type ServerCb = unsafe extern "C" fn(*mut c_void, *const ServerInfo, *mut c_void);
 type SinkCb = unsafe extern "C" fn(*mut c_void, *const SinkInfo, c_int, *mut c_void);
+type ClientCb = unsafe extern "C" fn(*mut c_void, *const ClientInfo, c_int, *mut c_void);
 type SinkInputCb = unsafe extern "C" fn(*mut c_void, *const SinkInputInfo, c_int, *mut c_void);
 
 /// Loads `libpulse.so.0` once per process; a missing library is logged once.
@@ -275,10 +305,8 @@ unsafe extern "C" fn sink_input_cb(
     ) else {
         return;
     };
-    let prop = |key: &CStr| {
-        // SAFETY: `info.proplist` is the valid property list of this sink input.
-        owned(unsafe { (list.api.proplist_gets)(info.proplist, key.as_ptr()) })
-    };
+    // SAFETY: `info.proplist` is the valid property list of this sink input.
+    let prop = |key: &CStr| owned(unsafe { (list.api.proplist_gets)(info.proplist, key.as_ptr()) });
     let channels = usize::from(info.volume.channels).min(32);
     list.items.push(SinkInput {
         index: info.index,
@@ -286,10 +314,48 @@ unsafe extern "C" fn sink_input_cb(
         corked: info.corked != 0,
         muted: info.mute != 0,
         zero_volume: info.has_volume != 0 && info.volume.values[..channels].iter().all(|v| *v == 0),
-        pid: prop(c"application.process.id").and_then(|v| v.parse().ok()),
-        peer_pid: prop(c"pipewire.sec.pid").and_then(|v| v.parse().ok()),
+        client: info.client,
+        identity: identity(prop),
         role: prop(c"media.role").unwrap_or_default(),
     });
+}
+
+/// Reads an [`Identity`] out of a property list through `prop`.
+fn identity(prop: impl Fn(&CStr) -> Option<String>) -> Identity {
+    Identity {
+        pid: prop(c"application.process.id").and_then(|v| v.parse().ok()),
+        peer_pid: prop(c"pipewire.sec.pid").and_then(|v| v.parse().ok()),
+        app_name: prop(c"application.name").unwrap_or_default(),
+        portal_app_id: prop(c"pipewire.access.portal.app_id").unwrap_or_default(),
+        sandboxed: prop(c"pipewire.access").is_some_and(|v| v == "flatpak"),
+    }
+}
+
+/// Context for [`client_cb`].
+struct ClientList<'a> {
+    api: &'a Api,
+    items: HashMap<u32, Identity>,
+}
+
+unsafe extern "C" fn client_cb(
+    _c: *mut c_void,
+    info: *const ClientInfo,
+    eol: c_int,
+    data: *mut c_void,
+) {
+    if eol != 0 {
+        return;
+    }
+    // SAFETY: `data` is the `ClientList` passed to `context_get_client_info_list`, alive until
+    // the operation is finished or cancelled; `info` is null or valid for this call.
+    let (Some(list), Some(info)) = (unsafe { data.cast::<ClientList<'_>>().as_mut() }, unsafe {
+        info.as_ref()
+    }) else {
+        return;
+    };
+    // SAFETY: `info.proplist` is the valid property list of this client.
+    let prop = |key: &CStr| owned(unsafe { (list.api.proplist_gets)(info.proplist, key.as_ptr()) });
+    list.items.insert(info.index, identity(prop));
 }
 
 /// Parameters of a `float32le` record stream.
@@ -498,6 +564,24 @@ impl Connection {
         Ok(list.items)
     }
 
+    /// Returns the identity of every client, keyed by client index.
+    pub(super) fn clients(&self, signal: &Signal) -> Result<HashMap<u32, Identity>, String> {
+        let mut list = ClientList {
+            api: &self.api,
+            items: HashMap::new(),
+        };
+        // SAFETY: `list` outlives the operation, which `finish` completes or cancels.
+        let op = unsafe {
+            (self.api.context_get_client_info_list)(
+                self.context,
+                client_cb,
+                std::ptr::from_mut(&mut list).cast(),
+            )
+        };
+        self.finish(op, signal)?;
+        Ok(list.items)
+    }
+
     /// Opens a record stream on `source` as described by `params`.
     pub(super) fn record(
         &self,
@@ -630,5 +714,6 @@ mod tests {
         assert_eq!(offset_of!(SinkInfo, monitor_source_name), 312);
         assert_eq!(offset_of!(SinkInputInfo, volume), 172);
         assert_eq!(offset_of!(SinkInputInfo, proplist), 344);
+        assert_eq!(offset_of!(ClientInfo, proplist), 32);
     }
 }

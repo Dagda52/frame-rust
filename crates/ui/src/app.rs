@@ -356,6 +356,15 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    #[cfg(target_os = "linux")]
+    fn push_setup(&self, notice: crate::linux::setup::SetupNotice) {
+        let Ok(json) = serde_json::to_string(&notice) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveSetup && window.__frameReceiveSetup({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
     fn push_status_only(&self, status: &crate::supervisor::SupervisorStatus) {
         let Ok(json) = serde_json::to_string(status) else {
             return;
@@ -525,6 +534,13 @@ pub struct UiApp {
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
     single_instance: Option<SingleInstanceGuard>,
+    #[cfg(target_os = "linux")]
+    setup: Option<crate::linux::setup::SetupWatcher>,
+    #[cfg(target_os = "linux")]
+    assignments: crate::linux::setup::AssignmentHistory,
+    /// When to match the workers to the monitors again after they changed.
+    #[cfg(target_os = "linux")]
+    monitors_due: Option<Instant>,
     pending_auto_resume: Option<(u8, Instant)>,
     auto_resume_retries_used: u8,
     running: bool,
@@ -705,6 +721,12 @@ impl UiApp {
             watcher,
             accent,
             single_instance: None,
+            #[cfg(target_os = "linux")]
+            setup: crate::linux::setup::SetupWatcher::start(),
+            #[cfg(target_os = "linux")]
+            assignments: Default::default(),
+            #[cfg(target_os = "linux")]
+            monitors_due: None,
             pending_auto_resume: None,
             auto_resume_retries_used: 0,
             running: true,
@@ -721,6 +743,14 @@ impl UiApp {
 
         app.rescan_library();
         trim_process_working_set();
+        #[cfg(target_os = "linux")]
+        {
+            app.assignments =
+                crate::linux::setup::AssignmentHistory::new(app.settings.monitors.clone());
+        }
+
+        #[cfg(target_os = "linux")]
+        crate::linux::monitors::watch();
 
         if app.config.auto_resume {
             let had_assignments = !app.settings.monitors.is_empty();
@@ -793,6 +823,16 @@ impl UiApp {
                         has_host || self.single_instance.is_some()
                     });
                     if self.settings.close_to_tray && tray_reachable {
+                        #[cfg(target_os = "linux")]
+                        if !self.tray.as_ref().is_some_and(SystemTrayIcon::has_host) {
+                            crate::linux::notify::show_close_hint_once(
+                                self.tr_ui("notify.stillRunningTitle", "frame-rust is still running"),
+                                self.tr_ui(
+                                    "notify.stillRunningBody",
+                                    "Open frame-rust again to show the window. To quit, use Settings, Quit frame-rust.",
+                                ),
+                            );
+                        }
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
                         self.session = None;
                         trim_process_working_set();
@@ -1176,13 +1216,24 @@ impl UiApp {
                 self.advance_playlist();
             }
 
+            #[cfg(target_os = "linux")]
+            self.follow_setup();
+            #[cfg(target_os = "linux")]
+            self.follow_monitors();
+
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 let status = self.supervisor.status(&self.settings);
+                // A failed change or a missing extension is reported at once, not retried.
+                #[cfg(target_os = "linux")]
+                let retry = !self.handle_failed_worker(status.last_error.is_some());
+                #[cfg(windows)]
+                let retry = true;
                 // If an auto-resumed worker fails right after Windows logon (e.g. Explorer
                 // `Progman` not ready yet or transient WebView2 lock), schedule a quiet retry.
-                if status.last_error.is_some()
+                if retry
+                    && status.last_error.is_some()
                     && self.config.auto_resume
                     && !self.settings.monitors.is_empty()
                     && started.elapsed() < Duration::from_secs(90)
@@ -1305,6 +1356,114 @@ impl UiApp {
             }
         }
         Ok(())
+    }
+
+    /// Applies the wallpaper that was waiting for the extension and updates the notice.
+    #[cfg(target_os = "linux")]
+    fn follow_setup(&mut self) {
+        if crate::window::take_accent_update() {
+            self.accent = read_windows_accent_palette();
+            self.push_state_to_ui(None);
+        }
+        self.assignments.observe(&self.settings.monitors);
+        let Some(notice) = self.setup.as_ref().and_then(|s| s.take_change()) else {
+            return;
+        };
+        use crate::linux::setup::SetupState;
+        // Without the extension a running wallpaper is an ordinary fullscreen window covering
+        // the desktop, so stop it until the extension is back.
+        let unloaded = matches!(
+            notice.state,
+            SetupState::Disabled
+                | SetupState::AllDisabled
+                | SetupState::Unsupported
+                | SetupState::Error
+        );
+        if unloaded && self.supervisor.status(&self.settings).worker_count > 0 {
+            self.supervisor.stop();
+            self.assignments.waiting = true;
+            self.sync_tray_tooltip();
+            self.push_state_to_ui(None);
+        } else if notice.state == SetupState::Ready && std::mem::take(&mut self.assignments.waiting)
+        {
+            self.try_auto_resume();
+            self.sync_tray_tooltip();
+            self.push_state_to_ui(None);
+        } else if let Some(session) = &self.session {
+            session.push_setup(notice);
+        }
+    }
+
+    /// Keeps the assignment when the extension is the problem, and otherwise restores the one
+    /// from before a change that failed. Returns `true` if the failure was handled.
+    #[cfg(target_os = "linux")]
+    fn handle_failed_worker(&mut self, failed: bool) -> bool {
+        if !failed {
+            return false;
+        }
+        if self
+            .setup
+            .as_ref()
+            .is_some_and(|s| s.notice().state != crate::linux::setup::SetupState::Ready)
+        {
+            self.assignments.waiting = true;
+            return true;
+        }
+        if !self.assignments.recently_changed() {
+            return false;
+        }
+        self.settings.monitors = self.assignments.roll_back();
+        self.supervisor.forget_exited();
+        if let Err(err) = self.settings.save(&self.config_path) {
+            tracing::warn!("could not restore the previous wallpaper assignment: {err}");
+        }
+        true
+    }
+
+    /// Starts the wallpapers of monitors that were plugged in and stops those of monitors that
+    /// are gone, without changing the saved assignments.
+    #[cfg(target_os = "linux")]
+    fn follow_monitors(&mut self) {
+        if crate::linux::monitors::take_change() {
+            // The outputs settle shortly after the signal.
+            self.monitors_due = Some(Instant::now() + Duration::from_millis(500));
+        }
+        if self.monitors_due.is_none_or(|due| Instant::now() < due) || self.supervisor.is_paused() {
+            return;
+        }
+        self.monitors_due = None;
+        if let Some(running) = self.supervisor.worker_keys()
+            && !self.assignments.waiting
+        {
+            let assignments = self
+                .settings
+                .monitors
+                .iter()
+                .filter(|(_, a)| a.wallpaper_path.exists())
+                .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
+                .collect();
+            let desired = crate::linux::monitors::desired_workers(
+                &assignments,
+                self.settings.resolved_default_monitor(),
+                &crate::linux::monitors::connected(),
+            );
+            for (key, path) in desired.iter().filter(|(k, _)| !running.contains(k)) {
+                let title = self.find_title_for_path(path);
+                if let Err(err) =
+                    self.supervisor
+                        .apply_on_monitor(key, path.clone(), title, &self.settings)
+                {
+                    tracing::warn!("could not start the wallpaper on {key}: {err}");
+                }
+            }
+            for key in self.supervisor.worker_keys().unwrap_or_default() {
+                if !desired.contains_key(&key) {
+                    self.supervisor.stop_monitor(&key);
+                }
+            }
+            self.sync_tray_tooltip();
+        }
+        self.push_state_to_ui(None);
     }
 
     fn try_auto_resume(&mut self) -> bool {
@@ -1451,6 +1610,10 @@ impl UiApp {
             toast,
         };
         session.push_state(&snapshot);
+        #[cfg(target_os = "linux")]
+        if let Some(setup) = &self.setup {
+            session.push_setup(setup.notice());
+        }
     }
 
     fn handle_tray(&mut self, cmd: TrayCommand) {
@@ -1595,6 +1758,14 @@ impl UiApp {
                     }),
                 };
                 self.push_state_to_ui(toast);
+            }
+            #[cfg(target_os = "linux")]
+            UiRequest::QuitApp => self.running = false,
+            #[cfg(target_os = "linux")]
+            UiRequest::EnableGnomeExtension => {
+                if let Some(setup) = &self.setup {
+                    setup.request_enable();
+                }
             }
             UiRequest::StopWallpaper => {
                 self.supervisor.stop();
@@ -2584,6 +2755,21 @@ impl UiApp {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 let language = self.settings.language.clone();
                 if let Some(chosen) = pick_wallpaper_file_dialog(owner, &language) {
+                    // GTK hands back whatever was typed, even if there is no such file.
+                    #[cfg(target_os = "linux")]
+                    if !chosen.is_file() {
+                        let path = chosen.display().to_string();
+                        let message = self.tr_ui_fmt(
+                            "toast.importMissing",
+                            "No such file: {path}",
+                            &[("path", path.as_str())],
+                        );
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message,
+                        }));
+                        return;
+                    }
                     if crate::archive::is_supported_archive(&chosen) {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
                             Ok(extracted) => {

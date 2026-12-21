@@ -1,35 +1,35 @@
-//! The mpv options applied when [`crate::VideoPlayerConfig::stream_mode`] is set, shared by the
-//! Windows (`wid`) and Linux (render API) players: silent logging so signed URLs never reach
+//! The mpv options of stream mode in the Linux player: silent logging so signed URLs never reach
 //! stderr, a bounded network cache, the FFmpeg `protocol_whitelist` for sub-resources, HTTP
-//! reconnection and, outside Windows, TLS certificate verification against the system CA bundle.
+//! reconnection and TLS certificate verification against the system CA bundle. The Windows player
+//! keeps its own inline list in `player.rs`.
 //!
 //! mpv hands `tls-verify` and `tls-ca-file` on to FFmpeg for HLS playlists, segments and
 //! external audio tracks as well as for the file that is loaded.
 
-use crate::error::Result;
-#[cfg(not(windows))]
-use crate::error::VideoError;
+use crate::error::{Result, VideoError};
 use crate::mpv_ffi::MpvHandle;
 
-/// Restricts the protocols the FFmpeg demuxer may open (for example HLS segments).
+/// Restricts the protocols the FFmpeg demuxer may open (for example HLS segments). mpv splits
+/// key/value list options at commas, so the protocol list has to be bracketed.
 ///
-/// mpv splits key/value list options at commas, so the protocol list has to be bracketed.
-/// Windows keeps its original unbracketed value, which libmpv rejects, leaving the demuxer
-/// default in place; changing that is a separate Windows fix.
-#[cfg(not(windows))]
+/// This does not stop an HTTPS server from redirecting to plain HTTP.
 const PROTOCOL_WHITELIST: &str = "protocol_whitelist=[https,tls,tcp,hls,crypto]";
-#[cfg(windows)]
-const PROTOCOL_WHITELIST: &str = "protocol_whitelist=https,tls,tcp,hls,crypto";
 
-/// Pre-init options of stream mode.
-const STREAM_OPTIONS: [(&str, &str); 8] = [
+/// [`PROTOCOL_WHITELIST`] plus `httpproxy`, through which FFmpeg tunnels HTTPS when a proxy is
+/// configured. A playlist can then also name `httpproxy://` URLs, so it is only added then.
+const PROXY_PROTOCOL_WHITELIST: &str = "protocol_whitelist=[https,tls,tcp,hls,crypto,httpproxy]";
+
+/// Environment variables that configure a proxy.
+const PROXY_VARIABLES: [&str; 4] = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"];
+
+/// Pre-init options of stream mode that may be skipped when libmpv rejects them.
+const STREAM_OPTIONS: [(&str, &str); 7] = [
     ("terminal", "no"),
     ("msg-level", "all=no"),
     ("cache", "yes"),
     ("demuxer-max-bytes", "64MiB"),
     ("demuxer-max-back-bytes", "16MiB"),
     ("demuxer-readahead-secs", "25"),
-    ("demuxer-lavf-o", PROTOCOL_WHITELIST),
     (
         "stream-lavf-o",
         "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
@@ -37,15 +37,10 @@ const STREAM_OPTIONS: [(&str, &str); 8] = [
 ];
 
 /// Forces FFmpeg's demuxers. Without this, when the whitelist makes FFmpeg refuse a playlist,
-/// mpv re-reads it with its own playlist demuxer and opens the refused entries itself. Windows
-/// keeps its original option set.
-#[cfg(not(windows))]
+/// mpv re-reads it with its own playlist demuxer and opens the refused entries itself.
 const FORCED_DEMUXERS: [(&str, &str); 2] = [("demuxer", "lavf"), ("audio-demuxer", "lavf")];
-#[cfg(windows)]
-const FORCED_DEMUXERS: [(&str, &str); 0] = [];
 
 /// Where distributions keep the system CA bundle (Debian, Fedora, then the OpenSSL default).
-#[cfg(not(windows))]
 const CA_BUNDLES: [&str; 3] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -53,7 +48,6 @@ const CA_BUNDLES: [&str; 3] = [
 ];
 
 /// Returns the first of `candidates` that is a non-empty file.
-#[cfg(not(windows))]
 fn find_ca_bundle<'a>(candidates: &[&'a str]) -> Result<&'a str> {
     candidates
         .iter()
@@ -62,47 +56,44 @@ fn find_ca_bundle<'a>(candidates: &[&'a str]) -> Result<&'a str> {
         .ok_or(VideoError::NoCaBundle)
 }
 
-/// Turns on certificate verification, which mpv leaves off by default.
-#[cfg(not(windows))]
-fn verify_tls(handle: &MpvHandle) -> Result<()> {
-    let bundle = find_ca_bundle(&CA_BUNDLES)?;
-    handle.set_option_string("tls-ca-file", bundle)?;
-    handle.set_option_string("tls-verify", "yes")
-}
-
-/// Windows keeps its original option set.
-#[cfg(windows)]
-fn verify_tls(_handle: &MpvHandle) -> Result<()> {
-    Ok(())
-}
-
 /// Applies stream mode to `handle`; call before `mpv_initialize`.
 ///
 /// # Errors
 ///
-/// Outside Windows, fails when the protocol whitelist, the forced demuxers or certificate
-/// verification cannot be set (including when there is no CA bundle): playing a remote stream
-/// without them is not acceptable. Other rejected options are only logged.
+/// Fails when the protocol whitelist, the forced demuxers or certificate verification cannot be
+/// set (including when there is no CA bundle): playing a remote stream without them is not
+/// acceptable. Other rejected options are only logged.
 pub(crate) fn apply(handle: &MpvHandle, include_audio: bool) -> Result<()> {
     for (opt, val) in STREAM_OPTIONS {
         if let Err(err) = handle.set_option_string(opt, val) {
-            if cfg!(not(windows)) && opt == "demuxer-lavf-o" {
-                return Err(err);
-            }
             tracing::debug!(option = opt, error = %err, "optional stream mpv option skipped");
         }
     }
+    let proxy = PROXY_VARIABLES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    handle.set_option_string(
+        "demuxer-lavf-o",
+        if proxy {
+            PROXY_PROTOCOL_WHITELIST
+        } else {
+            PROTOCOL_WHITELIST
+        },
+    )?;
     for (opt, val) in FORCED_DEMUXERS {
         handle.set_option_string(opt, val)?;
     }
-    verify_tls(handle)?;
+    handle.set_option_string("tls-ca-file", find_ca_bundle(&CA_BUNDLES)?)?;
+    handle.set_option_string("tls-verify", "yes")?;
+    // Only used to recognize certificate failures; the text may hold signed URLs and is dropped.
+    handle.request_log_messages("error")?;
     if !include_audio {
         let _ = handle.set_option_string("aid", "no");
     }
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -185,10 +176,10 @@ mod tests {
         let Some(handle) = handle(true, None) else {
             return;
         };
-        assert_eq!(
-            handle.get_property_string("demuxer-lavf-o").as_deref(),
-            Some("protocol_whitelist=https,tls,tcp,hls,crypto")
-        );
+        let whitelist = handle
+            .get_property_string("demuxer-lavf-o")
+            .unwrap_or_default();
+        assert!(whitelist.starts_with("protocol_whitelist=https,tls,tcp,hls,crypto"));
         assert_eq!(
             handle.get_property_string("demuxer").as_deref(),
             Some("lavf")
@@ -429,7 +420,6 @@ server.serve_forever()
         assert!(!loads(None, selfsigned.url("seg.ts")), "self-signed file");
         assert!(!loads(None, selfsigned.url("good.m3u8")), "self-signed HLS");
         assert!(!loads(None, good.url("seg.ts")), "private CA not supplied");
-
         assert!(loads(Some(&ca), good.url("seg.ts")), "trusted file");
         assert!(loads(Some(&ca), good.url("good.m3u8")), "trusted HLS");
         assert!(
@@ -450,6 +440,117 @@ server.serve_forever()
         );
         add(good.url("audio.aac")).expect("trusted audio");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const PROXY: &str = "
+import select, socket, socketserver, sys
+class Connect(socketserver.BaseRequestHandler):
+    def handle(self):
+        head = b''
+        while b'\\r\\n\\r\\n' not in head:
+            data = self.request.recv(4096)
+            if not data: return
+            head += data
+        verb, target = head.split()[:2]
+        with open(sys.argv[1], 'a') as log: log.write(target.decode() + '\\n')
+        if verb != b'CONNECT': return
+        host, port = target.decode().rsplit(':', 1)
+        upstream = socket.create_connection((host, int(port)))
+        self.request.sendall(b'HTTP/1.1 200 OK\\r\\n\\r\\n')
+        ends = {self.request: upstream, upstream: self.request}
+        while True:
+            for end in select.select(list(ends), [], [])[0]:
+                data = end.recv(65536)
+                if not data: return
+                ends[end].sendall(data)
+socketserver.ThreadingTCPServer.daemon_threads = True
+server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Connect)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+";
+
+    /// The proxy is configured through the environment, so the playback runs in a child process.
+    #[test]
+    fn hls_plays_through_a_connect_proxy_with_verification() {
+        let dir = scratch("proxy");
+        let Some((good, selfsigned)) = tls_fixtures(&dir) else {
+            eprintln!("SKIPPED: openssl, ffmpeg or python3 is not available");
+            return;
+        };
+        for (name, segment) in [
+            ("good", good.url("seg.ts")),
+            ("bad", selfsigned.url("seg.ts")),
+        ] {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{segment}\n\
+                 #EXT-X-ENDLIST\n"
+            );
+            std::fs::write(dir.join(format!("{name}.m3u8")), text).unwrap();
+        }
+        let log = dir.join("connects");
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", PROXY])
+            .arg(&log)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let proxy = TlsServer {
+            child,
+            port: line.trim().parse().unwrap(),
+        };
+
+        // Captured so the child's test report does not mix into this one.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stream_options::tests::proxy_child", "--ignored"])
+            .env("http_proxy", format!("http://127.0.0.1:{}", proxy.port))
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .env("FRAME_TEST_CA", dir.join("ca.pem"))
+            .env("FRAME_TEST_GOOD", good.url("good.m3u8"))
+            .env("FRAME_TEST_BAD", good.url("bad.m3u8"))
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        let connects = std::fs::read_to_string(&log).unwrap_or_default();
+        for port in [good.port, selfsigned.port] {
+            assert!(
+                connects.contains(&format!("localhost:{port}")),
+                "{connects}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "run by hls_plays_through_a_connect_proxy_with_verification"]
+    fn proxy_child() {
+        let var = |name| std::env::var(name).expect(name);
+        let ca = PathBuf::from(var("FRAME_TEST_CA"));
+        let Some(handle) = stream_handle(Some(&ca)) else {
+            return;
+        };
+        assert!(
+            plays(&handle, Path::new(&var("FRAME_TEST_GOOD"))),
+            "HLS through proxy"
+        );
+        // libmpv sends FFmpeg's messages to one core at a time, and no other test runs in
+        // this process, so the next core receives them.
+        drop(handle);
+        let handle = stream_handle(Some(&ca)).unwrap();
+        assert!(
+            !plays(&handle, Path::new(&var("FRAME_TEST_BAD"))),
+            "bad certificate"
+        );
+        assert!(handle.certificate_failed());
     }
 
     /// Needs the network: `FRAME_TLS_CHECK_URL` names a public HTTPS media file or playlist.

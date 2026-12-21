@@ -129,12 +129,22 @@ frame-tools run-wallpaper /path/to/wallpaper --monitor eDP-1
 ```
 
 `--monitor` takes a connector name (`eDP-1`, `HDMI-A-1`); an unknown name is an
-error that lists the connected ones. Ctrl+C, `SIGTERM` and `SIGHUP` stop a
+error that lists the connected ones. A default monitor saved in the settings
+that is not connected (an undocked laptop, or settings written on Windows) is not
+an error: `run-wallpaper` warns and covers the connected monitors. Ctrl+C, `SIGTERM` and `SIGHUP` stop a
 worker cleanly with exit status 0. `--ready-event <name>` is signalled once the
 first frame of a scene, Live2D, video, GIF, image or stream wallpaper is up, so
 the manager can retire the previous worker without showing an empty desktop. A
-video, GIF, image or stream that shows no frame within 8 seconds is signalled
-anyway, with a warning.
+stream that shows no frame within 8 seconds is signalled anyway, with a warning;
+so is a video or image once at least one monitor shows a picture. A video, GIF or
+image file that shows no picture at all (damaged, audio only, or a format
+`libmpv` cannot decode) is an error: the worker exits with status 1 without
+signalling the event.
+
+Animated WebP is shown through the web view, because `libmpv` cannot decode it.
+It therefore needs WebKitGTK and uses more memory than other media, ignores
+`--speed` and `--fps`, and keeps a copy of the file under
+`$XDG_CACHE_HOME/frame-rust/animated-webp/` that is not removed automatically.
 
 `--span` shows one copy of the wallpaper per monitor and logs a warning; one
 picture stretched over all monitors is not implemented on Linux.
@@ -151,11 +161,17 @@ too old; `pipx install yt-dlp` gives the current release.
 
 Known limits of stream wallpapers on Linux:
 
-- Stream playlists and their segments may only be named with HTTPS, but an HTTPS
-  server that redirects to plain HTTP is followed.
+- Stream addresses, playlist entries and segments are restricted to HTTPS as
+  written, but redirects are not: an HTTPS server that redirects to plain HTTP,
+  including a loopback address, is followed.
 - TLS certificates are verified against the system CA bundle
-  (`ca-certificates`); without a bundle a stream does not start.
-- HLS streams do not play when `http_proxy` is set.
+  (`ca-certificates`). Without a bundle a stream does not start; a refused
+  certificate is reported on stderr.
+- With a proxy variable set (`http_proxy` or `https_proxy`), a playlist can also
+  make the player send a tunnel (`CONNECT`) request to a host it names. FFmpeg
+  itself only reads `http_proxy`.
+- A stream that resolves but does not play is resolved again after 5 to 60
+  seconds, and the worker exits with an error after six retries.
 - `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
   that moves itself to another process group or session is not covered.
 

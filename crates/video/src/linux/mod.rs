@@ -201,7 +201,8 @@ mod tests {
             configure(&handle, &config).unwrap();
             handle.initialize().unwrap();
             let get = |name| handle.get_property_string(name).unwrap_or_default();
-            assert_eq!(get("demuxer-lavf-o"), whitelist);
+            // `httpproxy` is appended when the caller has a proxy configured.
+            assert_eq!(get("demuxer-lavf-o").replace(",httpproxy", ""), whitelist);
             assert_eq!(get("cache"), cache);
             assert_eq!(get("aid") == "no", stream_mode);
         }
