@@ -9,7 +9,7 @@ pub mod mpv_ffi;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod player;
 pub mod scaling;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod stream_options;
 
 pub use error::{Result, VideoError};

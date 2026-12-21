@@ -244,6 +244,17 @@ impl VideoPlayer {
             .is_some_and(crate::linux::RenderThread::first_frame_presented)
     }
 
+    /// Returns `true` once a stream connection was refused because its TLS certificate could not
+    /// be verified. Updated while events are drained.
+    ///
+    /// libmpv routes FFmpeg's messages to only one of the cores in a process, so with several
+    /// players only one of them reports this.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn certificate_failed(&self) -> bool {
+        self.handle.certificate_failed()
+    }
+
     /// Resizes the drawing surface to `width` x `height` physical pixels.
     ///
     /// No-op on Windows (mpv follows its window); on Linux the render thread resizes the
@@ -319,7 +330,29 @@ impl VideoPlayer {
         }
 
         if config.stream_mode {
-            crate::stream_options::apply(&handle, config.stream_include_audio)?;
+            for (opt, val) in [
+                ("terminal", "no"),
+                ("msg-level", "all=no"),
+                ("cache", "yes"),
+                ("demuxer-max-bytes", "64MiB"),
+                ("demuxer-max-back-bytes", "16MiB"),
+                ("demuxer-readahead-secs", "25"),
+                (
+                    "demuxer-lavf-o",
+                    "protocol_whitelist=https,tls,tcp,hls,crypto",
+                ),
+                (
+                    "stream-lavf-o",
+                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                ),
+            ] {
+                if let Err(err) = handle.set_option_string(opt, val) {
+                    tracing::debug!(option = opt, error = %err, "optional stream mpv option skipped");
+                }
+            }
+            if !config.stream_include_audio {
+                let _ = handle.set_option_string("aid", "no");
+            }
         }
 
         // Apply selected D3D11 / hardware decoding backend options.
