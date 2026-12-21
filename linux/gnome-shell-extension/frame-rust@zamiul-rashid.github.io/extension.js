@@ -2,11 +2,15 @@
 //
 // Pins frame-rust wallpaper windows (ordinary xdg toplevels with app id
 // `io.github.frame_rust.Wallpaper` and title `frame-rust-wallpaper@<connector>`) behind the
-// desktop, hides them from Alt-Tab / overview / dash, and exposes the cursor and the monitor
-// layout to the wallpaper worker over D-Bus (`io.github.frame_rust.Wallpaper1`).
+// desktop, hides them from Alt-Tab / overview / dash, and exposes the cursor, the monitor
+// layout and the window state used for auto-pause to the wallpaper worker over D-Bus
+// (`io.github.frame_rust.Wallpaper1`).
 //
 // Only windows owned by a process that called `Register()` on the D-Bus interface are adopted, and
-// the cursor and layout signals are sent (unicast) to registered workers only.
+// the cursor, layout and state signals are sent (unicast) to registered workers only.
+//
+// Versioning: `Version` is the base protocol and stays 1, so older workers keep working.
+// The window state (`StateVersion`, `GetState`, `StateChanged`) is an optional addition.
 //
 // Two adoption paths:
 //  * `Meta.Window.set_type` exists (GNOME 50 verified): make the window a DESKTOP-type window.
@@ -31,6 +35,17 @@ const TITLE_PREFIX = 'frame-rust-wallpaper@';
 const BUS_NAME = 'io.github.frame_rust.Wallpaper';
 const OBJECT_PATH = '/io/github/frame_rust/Wallpaper';
 const PROTOCOL_VERSION = 1;
+const STATE_VERSION = 1;
+const STATE_DELAY_MS = 100;
+// (locked, [(connector, fullscreen, maximized)], focused window:
+// (connector, fullscreen, maximized, x, y, width, height, monitor width, monitor height, pid))
+const STATE_SIGNATURE = '(ba(sbb)(sbbiiiiiiu))';
+const NO_FOCUS = ['', false, false, 0, 0, 0, 0, 0, 0, 0];
+// Desktop icon windows cover the whole desktop and take focus when it is clicked.
+const DESKTOP_ICON_APPS = ['com.rastersoft.ding', 'com.desktop.ding'];
+const STATE_WINDOW_SIGNALS = ['notify::minimized', 'notify::fullscreen',
+    'notify::maximized-horizontally', 'notify::maximized-vertically',
+    'position-changed', 'size-changed', 'workspace-changed'];
 const CURSOR_MIN_INTERVAL_US = 33333; // <= 30 Hz
 const INTERFACE_NAME = 'io.github.frame_rust.Wallpaper1';
 
@@ -47,6 +62,17 @@ const DBUS_XML = `<node>
       <arg type="i" name="monitor"/>
     </signal>
     <signal name="MonitorsChanged"/>
+    <property name="StateVersion" type="u" access="read"/>
+    <method name="GetState">
+      <arg type="b" direction="out" name="locked"/>
+      <arg type="a(sbb)" direction="out" name="monitors"/>
+      <arg type="(sbbiiiiiiu)" direction="out" name="focus"/>
+    </method>
+    <signal name="StateChanged">
+      <arg type="b" name="locked"/>
+      <arg type="a(sbb)" name="monitors"/>
+      <arg type="(sbbiiiiiiu)" name="focus"/>
+    </signal>
   </interface>
 </node>`;
 
@@ -83,6 +109,10 @@ export default class FrameRustWallpaper extends Extension {
         this._cursorLast = 0;
         this._cursorPending = null;
         this._handlers = [];
+        this._stateHandlers = [];    // only while at least one worker is registered
+        this._stateSource = 0;
+        this._lastState = null;      // printed form of the last state sent
+        this._connectors = null;     // Map monitor index -> connector
 
         if (!this._useDesktopType)
             this._installFallbackPatches();
@@ -92,6 +122,7 @@ export default class FrameRustWallpaper extends Extension {
         this._connect(global.display, 'window-created', (_d, w) => this._watch(w));
         this._connect(global.display, 'notify::focus-window', () => this._onFocusChanged());
         this._connect(Main.layoutManager, 'monitors-changed', () => this._onMonitorsChanged());
+        this._connect(global.display, 'window-created', () => this._scheduleState());
         if (this._useDesktopType)
             this._connect(global.display, 'restacked', () => this._scheduleLower());
         // Windows that exist already (extension enabled after the worker started, or re-enabled
@@ -115,6 +146,7 @@ export default class FrameRustWallpaper extends Extension {
 
         this._clearPrevFocus();
         this._disconnectCursor();
+        this._disconnectState();
         for (const [, worker] of this._workers)
             Gio.bus_unwatch_name(worker.watchId);
         this._workers.clear();
@@ -177,6 +209,7 @@ export default class FrameRustWallpaper extends Extension {
             Gio.BusNameWatcherFlags.NONE, null, () => this._removeWorker(name));
         this._workers.set(name, {pid, watchId});
         this._syncCursor();
+        this._syncState();
         // The worker registers before it maps its windows, but a window may already be waiting.
         for (const w of this._watched.keys())
             this._check(w);
@@ -189,6 +222,7 @@ export default class FrameRustWallpaper extends Extension {
         this._workers.delete(name);
         Gio.bus_unwatch_name(worker.watchId);
         this._syncCursor();
+        this._syncState();
     }
 
     _isRegisteredPid(pid) {
@@ -218,6 +252,26 @@ export default class FrameRustWallpaper extends Extension {
                     m.index === Main.layoutManager.primaryIndex]);
             }
             invocation.return_value(new GLib.Variant('(a(siiiidb))', [rows]));
+        }).catch(e => {
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', `${e.message}`);
+        });
+    }
+
+    get StateVersion() {
+        return STATE_VERSION;
+    }
+
+    GetStateAsync(_params, invocation) {
+        if (!this._workers.has(invocation.get_sender())) {
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
+                'call Register() first');
+            return;
+        }
+        this._refreshConnectors().then(() => {
+            invocation.return_value(new GLib.Variant(STATE_SIGNATURE, this._state()));
+            // The caller may now be ahead of the last broadcast: send the next one anyway.
+            this._lastState = null;
+            this._scheduleState();
         }).catch(e => {
             invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', `${e.message}`);
         });
@@ -259,7 +313,10 @@ export default class FrameRustWallpaper extends Extension {
     _emit(name, signature, args) {
         if (this._workers.size === 0 || this._isLocked())
             return;
-        const params = signature ? new GLib.Variant(signature, args) : null;
+        this._emitVariant(name, signature ? new GLib.Variant(signature, args) : null);
+    }
+
+    _emitVariant(name, params) {
         for (const worker of [...this._workers.keys()]) {
             try {
                 Gio.DBus.session.emit_signal(worker, OBJECT_PATH, INTERFACE_NAME, name, params);
@@ -267,6 +324,119 @@ export default class FrameRustWallpaper extends Extension {
                 console.warn(`frame-rust: emitting ${name} failed: ${e.message}`);
             }
         }
+    }
+
+    // ---------------------------------------------------------------- window state
+
+    _refreshConnectors() {
+        return this._fetchConnectors().then(connectors => {
+            this._connectors = connectors;
+        });
+    }
+
+    // State tracking only runs while at least one worker is registered.
+    _syncState() {
+        if (this._workers.size === 0) {
+            this._disconnectState();
+            return;
+        }
+        if (this._stateHandlers.length > 0)
+            return;
+        const listen = (obj, signal) => {
+            // `signal_lookup` rejects detailed names such as `notify::focus-window`.
+            if (obj && hasSignal(obj, signal.split('::')[0]))
+                this._stateHandlers.push([obj, obj.connect(signal, () => this._scheduleState())]);
+        };
+        listen(global.display, 'notify::focus-window');
+        listen(global.workspace_manager, 'active-workspace-changed');
+        // These two are plain JS signal emitters, without GObject signal lookup.
+        for (const [obj, signal] of [[Main.sessionMode, 'updated'],
+            [Main.screenShield, 'locked-changed']]) {
+            if (obj)
+                this._stateHandlers.push([obj, obj.connect(signal, () => this._scheduleState())]);
+        }
+        this._lastState = null;
+        this._refreshConnectors().then(() => this._scheduleState())
+            .catch(e => console.warn(`frame-rust: reading connectors failed: ${e.message}`));
+    }
+
+    _disconnectState() {
+        for (const [obj, id] of this._stateHandlers)
+            this._safeDisconnect(obj, id);
+        this._stateHandlers = [];
+        if (this._stateSource)
+            GLib.source_remove(this._stateSource);
+        this._stateSource = 0;
+        this._lastState = null;
+    }
+
+    // Coalesces bursts (dragging, workspace animations) into one signal.
+    _scheduleState() {
+        if (this._stateSource || this._stateHandlers.length === 0)
+            return;
+        this._stateSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, STATE_DELAY_MS, () => {
+            this._stateSource = 0;
+            this._sendState();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Unlike the cursor and layout signals this one is also sent while locked: it is how the
+    // worker learns about the lock. A locked state carries no window information.
+    _sendState() {
+        const params = new GLib.Variant(STATE_SIGNATURE, this._state());
+        const printed = params.print(false);
+        if (printed === this._lastState)
+            return;
+        this._lastState = printed;
+        this._emitVariant('StateChanged', params);
+    }
+
+    // Application windows that can hide the wallpaper; never our own or the desktop's.
+    _countsForPause(w) {
+        const types = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
+            Meta.WindowType.MODAL_DIALOG, Meta.WindowType.UTILITY];
+        return types.includes(w.get_window_type()) &&
+            w.get_wm_class() !== APP_ID &&
+            !DESKTOP_ICON_APPS.includes(w.get_wm_class()) &&
+            !w.skip_taskbar &&
+            !this._isRegisteredPid(w.get_pid()) &&
+            !w.minimized &&
+            w.located_on_workspace(global.workspace_manager.get_active_workspace());
+    }
+
+    _state() {
+        if (this._isLocked())
+            return [true, [], NO_FOCUS];
+        const connectors = this._connectors ?? new Map();
+        const monitors = new Map(); // connector -> [connector, fullscreen, maximized]
+        for (const actor of global.get_window_actors()) {
+            const w = actor.meta_window;
+            if (!w || !this._countsForPause(w))
+                continue;
+            const connector = connectors.get(w.get_monitor());
+            if (!connector)
+                continue;
+            const row = monitors.get(connector) ?? [connector, false, false];
+            row[1] ||= w.is_fullscreen();
+            row[2] ||= isMaximized(w);
+            monitors.set(connector, row);
+        }
+
+        let focus = NO_FOCUS;
+        const f = global.display.focus_window;
+        if (f && this._countsForPause(f)) {
+            const index = f.get_monitor();
+            const m = Main.layoutManager.monitors[index];
+            const connector = connectors.get(index);
+            if (m && connector) {
+                const r = f.get_frame_rect();
+                focus = [connector, f.is_fullscreen(), isMaximized(f),
+                    r.x - m.x, r.y - m.y, r.width, r.height, m.width, m.height,
+                    Math.max(0, f.get_pid())];
+            }
+        }
+        return [false, [...monitors.values()], focus];
     }
 
     // ---------------------------------------------------------------- cursor
@@ -366,6 +536,8 @@ export default class FrameRustWallpaper extends Extension {
         entry.ids.push(w.connect('notify::wm-class', check));
         entry.ids.push(w.connect('shown', check));
         entry.ids.push(w.connect('unmanaged', () => this._forget(w)));
+        for (const signal of STATE_WINDOW_SIGNALS)
+            entry.ids.push(w.connect(signal, () => this._scheduleState()));
         check();
     }
 
@@ -374,6 +546,7 @@ export default class FrameRustWallpaper extends Extension {
         if (!entry)
             return;
         this._watched.delete(w);
+        this._scheduleState();
         // The adopted state dies with the window; nothing to restore.
         if (entry.adopted)
             this._dropAdoptedSignals(entry.adopted);
@@ -588,6 +761,10 @@ export default class FrameRustWallpaper extends Extension {
         for (const st of this._adoptedStates())
             this._place(st);
         this._emit('MonitorsChanged', null, null);
+        if (this._stateHandlers.length > 0) {
+            this._refreshConnectors().then(() => this._scheduleState())
+                .catch(e => console.warn(`frame-rust: reading connectors failed: ${e.message}`));
+        }
     }
 
     // ---------------------------------------------------------------- GNOME 46 fallback patches
@@ -603,6 +780,10 @@ export default class FrameRustWallpaper extends Extension {
                 return original.apply(this, args).filter(app => !isWallpaperApp(app));
             });
     }
+}
+
+function isMaximized(w) {
+    return w.maximized_horizontally && w.maximized_vertically;
 }
 
 // `unmanaging` (emitted before the window is torn down) exists on newer Mutter only.
