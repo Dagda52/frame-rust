@@ -22,14 +22,32 @@ fn entry_path() -> Option<PathBuf> {
     )
 }
 
-/// The running executable, without the ` (deleted)` mark `/proc/self/exe` gets after an upgrade.
+/// What to start at login: the running executable, without the ` (deleted)` mark
+/// `/proc/self/exe` gets after an upgrade, or the `AppImage` it was started from.
 fn current_exe() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let text = exe.to_string_lossy();
-    Ok(match text.strip_suffix(" (deleted)") {
+    let exe = match text.strip_suffix(" (deleted)") {
         Some(stripped) => PathBuf::from(stripped),
         None => exe,
-    })
+    };
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    Ok(prefer_appimage(exe, var("APPIMAGE"), var("APPDIR")))
+}
+
+/// An `AppImage` runs from a temporary mount (`APPDIR`), so the image file itself must be
+/// started. `APPIMAGE` inherited from another application's image is ignored.
+fn prefer_appimage(exe: PathBuf, image: Option<PathBuf>, appdir: Option<PathBuf>) -> PathBuf {
+    match image {
+        Some(image)
+            if image.is_absolute()
+                && image.is_file()
+                && appdir.is_none_or(|dir| exe.starts_with(dir)) =>
+        {
+            image
+        }
+        _ => exe,
+    }
 }
 
 /// Formats the `Exec` value launching `exe_path` hidden. The argument is quoted and escaped per
@@ -54,6 +72,17 @@ pub fn format_autostart_command(exe_path: &Path) -> String {
     }
     out.push_str("\" --minimized");
     out
+}
+
+/// The `TryExec` value: the bare program path with only the string escapes. The session skips
+/// the entry once that program is gone, for example after the package was removed.
+fn format_try_exec(exe_path: &Path) -> String {
+    exe_path
+        .to_string_lossy()
+        .replace('\\', r"\\")
+        .replace('\n', r"\n")
+        .replace('\t', r"\t")
+        .replace('\r', r"\r")
 }
 
 /// Recovers the executable path from an `Exec` value.
@@ -117,7 +146,8 @@ fn is_blocked(text: &str) -> bool {
 fn render_entry(exe: &Path, previous: Option<&str>) -> String {
     let mut text = format!(
         "{GROUP}\nType=Application\nName=frame-rust\nComment=Animated wallpaper manager\n\
-         Exec={}\nTerminal=false\nStartupNotify=false\n",
+         TryExec={}\nExec={}\nTerminal=false\nStartupNotify=false\n",
+        format_try_exec(exe),
         format_autostart_command(exe)
     );
     for key in ["Hidden", "X-GNOME-Autostart-enabled"] {
@@ -129,6 +159,12 @@ fn render_entry(exe: &Path, previous: Option<&str>) -> String {
 }
 
 fn write_entry(path: &Path, exe: &Path, previous: Option<&str>) -> io::Result<()> {
+    // The specification's `%%` is not honoured by GLib or systemd when they look for the file.
+    if exe.to_string_lossy().contains('%') {
+        return Err(io::Error::other(
+            "the desktop cannot start a program whose path contains `%`",
+        ));
+    }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -202,6 +238,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appimage_is_started_instead_of_its_mount() {
+        let exe = PathBuf::from("/tmp/.mount_x/usr/bin/frame-ui");
+        let image = Some(PathBuf::from("/bin/sh"));
+        let inside = Some(PathBuf::from("/tmp/.mount_x"));
+        let other = Some(PathBuf::from("/tmp/.mount_y"));
+        assert_eq!(
+            prefer_appimage(exe.clone(), image.clone(), inside.clone()),
+            Path::new("/bin/sh")
+        );
+        assert_eq!(prefer_appimage(exe.clone(), image, other), exe);
+        let missing = Some(PathBuf::from("/no/such.AppImage"));
+        assert_eq!(prefer_appimage(exe.clone(), missing, inside), exe);
+    }
+
+    #[test]
     fn exec_quoting_round_trips() {
         assert_eq!(
             format_autostart_command(Path::new(r#"/a"$\%"#)),
@@ -224,6 +275,8 @@ mod tests {
         set_enabled_at(&path, true, exe).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!is_blocked(&text) && target_exists(&text));
+        assert_eq!(entry_value(&text, "TryExec"), Some("/bin/sh"));
+        assert_eq!(format_try_exec(Path::new(r"/a b\c")), r"/a b\\c");
         let disabled = format!("{text}Hidden=true\n");
         assert!(is_blocked(&disabled));
         assert!(is_blocked(&render_entry(exe, Some(&disabled))));
