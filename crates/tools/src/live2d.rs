@@ -370,7 +370,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         span_all_monitors: has_flag(args, "--span"),
         start_hidden: true,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::host_error(e, parse_str_flag(args, "--monitor")))?;
     let dx12_presentation =
         crate::phase4b::resolve_dx12_presentation(presentation_flag, host.embed_target().mode)?;
 
@@ -436,6 +436,10 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     println!("Target FPS   : {fps} | Monitors: {}", host.windows().len());
 
     let ready_event = parse_str_flag(args, "--ready-event");
+    // On Linux the event is sent from the loop, once the first frame is on screen.
+    #[cfg(target_os = "linux")]
+    let mut pending_ready = ready_event;
+    #[cfg(windows)]
     if let Some(ev) = ready_event {
         frame_desktop_host::signal_named_event(ev);
     }
@@ -593,6 +597,12 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         if !windows_revealed {
             host.reveal_windows();
             windows_revealed = true;
+        }
+        #[cfg(target_os = "linux")]
+        if rendered_frames > 0
+            && let Some(ev) = pending_ready.take()
+        {
+            frame_desktop_host::signal_named_event(ev);
         }
         if need_rebuild {
             bundle = Live2DRenderBundle::build(
