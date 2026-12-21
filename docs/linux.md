@@ -151,11 +151,17 @@ too old; `pipx install yt-dlp` gives the current release.
 
 Known limits of stream wallpapers on Linux:
 
-- Stream playlists and their segments may only be named with HTTPS, but an HTTPS
-  server that redirects to plain HTTP is followed.
+- Stream addresses, playlist entries and segments are restricted to HTTPS as
+  written, but redirects are not: an HTTPS server that redirects to plain HTTP,
+  including a loopback address, is followed.
 - TLS certificates are verified against the system CA bundle
-  (`ca-certificates`); without a bundle a stream does not start.
-- HLS streams do not play when `http_proxy` is set.
+  (`ca-certificates`). Without a bundle a stream does not start; a refused
+  certificate is reported on stderr.
+- With a proxy variable set (`http_proxy` or `https_proxy`), a playlist can also
+  make the player send a tunnel (`CONNECT`) request to a host it names. FFmpeg
+  itself only reads `http_proxy`.
+- A stream that resolves but does not play is resolved again after 5 to 60
+  seconds, and the worker exits with an error after six retries.
 - `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
   that moves itself to another process group or session is not covered.
 
