@@ -2,14 +2,20 @@
   "use strict";
 
   const DEFAULT_LANGUAGE = "en";
+  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr"]);
   const i18n = {
     language: DEFAULT_LANGUAGE,
     requested: DEFAULT_LANGUAGE,
     translations: null,
-    loading: null,
+    catalogs: Object.create(null),
+    loading: Object.create(null),
     defaults: new WeakMap(),
     captured: false,
   };
+
+  function normalizeLanguage(language) {
+    return SUPPORTED_LANGUAGES.has(language) ? language : DEFAULT_LANGUAGE;
+  }
 
   const TYPE_KEYS = {
     Scene: "type.scene",
@@ -75,6 +81,8 @@
     }
     return out;
   }
+
+  window.__frameT = t;
 
   function typeLabel(value) {
     const key = TYPE_KEYS[value];
@@ -161,49 +169,56 @@
         t(el.dataset.i18nAriaLabel, saved.ariaLabel != null ? saved.ariaLabel : (el.getAttribute("aria-label") || ""))
       );
     }
+    if (typeof window.__frameYouTubeLanguageChanged === "function") {
+      window.__frameYouTubeLanguageChanged();
+    }
   }
 
-  function loadZhCnCatalog() {
-    if (!i18n.loading) {
-      i18n.loading = fetch("https://frameui.localhost/i18n/zh-CN.json")
+  function loadCatalog(language) {
+    if (i18n.catalogs[language]) {
+      return Promise.resolve(i18n.catalogs[language]);
+    }
+    if (!i18n.loading[language]) {
+      i18n.loading[language] = fetch(`https://frameui.localhost/i18n/${language}.json`)
         .then((res) => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
         })
         .then((data) => {
-          i18n.translations = data && typeof data === "object" ? data : {};
+          const catalog = data && typeof data === "object" ? data : {};
+          i18n.catalogs[language] = catalog;
+          return catalog;
         })
-        .catch(() => {
-          i18n.translations = {};
-        })
+        .catch(() => ({}))
         .finally(() => {
-          i18n.loading = null;
+          delete i18n.loading[language];
         });
     }
-    return i18n.loading;
+    return i18n.loading[language];
   }
 
   async function applyLanguage(language) {
-    const target = language === "zh-CN" ? "zh-CN" : DEFAULT_LANGUAGE;
+    const target = normalizeLanguage(language);
     i18n.requested = target;
     if (target === DEFAULT_LANGUAGE) {
       i18n.language = DEFAULT_LANGUAGE;
       i18n.translations = null;
-      document.documentElement.lang = "en";
+      document.documentElement.lang = DEFAULT_LANGUAGE;
       applyTranslations();
       if (state.settings) renderAll();
       return;
     }
-    document.documentElement.lang = "zh-CN";
-    await loadZhCnCatalog();
-    if (i18n.requested !== "zh-CN") return;
-    i18n.language = "zh-CN";
+    document.documentElement.lang = target;
+    const catalog = await loadCatalog(target);
+    if (i18n.requested !== target) return;
+    i18n.language = target;
+    i18n.translations = catalog;
     applyTranslations();
     if (state.settings) renderAll();
   }
 
   function syncLanguageFromSettings() {
-    const desired = (state.settings && state.settings.language) === "zh-CN" ? "zh-CN" : DEFAULT_LANGUAGE;
+    const desired = normalizeLanguage(state.settings && state.settings.language);
     if (desired === i18n.requested) return;
     applyLanguage(desired);
   }
@@ -2600,7 +2615,7 @@
     document.getElementById("set-check-updates").checked = state.settings.checkForUpdates !== false;
     const langSel = document.getElementById("set-language");
     if (langSel) {
-      langSel.value = state.settings.language === "zh-CN" ? "zh-CN" : "en";
+      langSel.value = normalizeLanguage(state.settings.language);
     }
     document.getElementById("set-we-assets").value = state.settings.weAssetsOverride || "";
     const updDesc = document.getElementById("update-status-desc");
@@ -3425,7 +3440,7 @@
     const languageSelect = document.getElementById("set-language");
     if (languageSelect) {
       languageSelect.addEventListener("change", () => {
-        post({ cmd: "setLanguage", language: languageSelect.value === "zh-CN" ? "zh-CN" : "en" });
+        post({ cmd: "setLanguage", language: normalizeLanguage(languageSelect.value) });
       });
     }
 

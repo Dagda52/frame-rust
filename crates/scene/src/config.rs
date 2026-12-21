@@ -104,7 +104,7 @@ pub struct MonitorWallpaperAssignment {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"` or `"zh-CN"`).
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, or `"tr"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -526,6 +526,7 @@ impl AppSettings {
         self.language = match language.as_str() {
             "auto" => "auto".to_string(),
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
+            "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);
@@ -830,6 +831,16 @@ mod tests {
         assert_eq!(cfg.language, "zh-CN");
         let roundtrip: AppSettings = serde_json::from_str(&cfg.to_pretty_json().unwrap()).unwrap();
         assert_eq!(roundtrip.language, "zh-CN");
+
+        let mut tr_cfg = AppSettings {
+            language: "tr-TR".to_string(),
+            ..AppSettings::default()
+        };
+        tr_cfg.sanitize();
+        assert_eq!(tr_cfg.language, "tr");
+        let tr_roundtrip: AppSettings =
+            serde_json::from_str(&tr_cfg.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(tr_roundtrip.language, "tr");
 
         let mut invalid = AppSettings {
             language: "français".to_string(),

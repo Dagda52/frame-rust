@@ -27,7 +27,7 @@ pub enum UiRequest {
     Bootstrap,
     /// Persist and apply the selected UI language immediately.
     SetLanguage {
-        /// Language code (`"en"` or `"zh-CN"`).
+        /// Language code (`"en"`, `"zh-CN"`, or `"tr"`).
         language: String,
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
@@ -192,7 +192,7 @@ pub enum UiRequest {
         playlist_favorites_only: Option<bool>,
         /// Shuffle playlist rotation order.
         playlist_shuffle: Option<bool>,
-        /// UI language code (`"en"` or `"zh-CN"`).
+        /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
         #[serde(default)]
         language: Option<String>,
         /// Optional manual WE `assets/` path override.
@@ -531,7 +531,7 @@ pub struct UiComboOption {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
-    /// UI language code (`"en"` or `"zh-CN"`).
+    /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -1265,6 +1265,10 @@ mod tests {
         let lang: UiRequest =
             serde_json::from_str(r#"{"cmd":"setLanguage","language":"zh-CN"}"#).unwrap();
         assert!(matches!(lang, UiRequest::SetLanguage { language } if language == "zh-CN"));
+
+        let lang_tr: UiRequest =
+            serde_json::from_str(r#"{"cmd":"setLanguage","language":"tr"}"#).unwrap();
+        assert!(matches!(lang_tr, UiRequest::SetLanguage { language } if language == "tr"));
 
         let req2: UiRequest = serde_json::from_str(r#"{"cmd":"togglePause"}"#).unwrap();
         assert!(matches!(req2, UiRequest::TogglePause));
