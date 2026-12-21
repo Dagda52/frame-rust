@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod live2d;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
 mod phase4b;
@@ -108,9 +108,9 @@ fn main() -> ExitCode {
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-web" => phase3::cmd_run_web(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "probe-audio" => cmd_probe_audio(&args[1..]),
@@ -141,10 +141,6 @@ fn main() -> ExitCode {
             "{cmd} is unsupported on this platform. {}",
             linux::APP_UNSUPPORTED
         )),
-        #[cfg(target_os = "linux")]
-        "run-web" | "test-web-shim" => {
-            Err(format!("{cmd} is unsupported on this platform for now"))
-        }
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -1667,12 +1663,14 @@ fn print_help() {
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--scale fill|fit|stretch|center] [--backend software] [--unmute] [--volume 0..100] [--no-pause]
           run-stream <stream-project-dir> [--monitor NAME] [--unmute] [--seconds N] (needs yt-dlp)
+          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
+          test-web-shim [--seconds N]
           probe-desktop
           bench-video <video> [--seconds N] [--monitor NAME]
         Diagnostics:
           probe-audio [--seconds N]
         Unsupported commands:
-          test-gdi-embed, bench-wgpu-24h2, run-web, test-web-shim, run-app"
+          test-gdi-embed, bench-wgpu-24h2, run-app"
     );
 }
 

@@ -25,11 +25,11 @@ use frame_scene::{AppSettings, scan_wallpaper_library};
 #[cfg(any(windows, target_os = "linux"))]
 use frame_scene::{WallpaperProject, WallpaperType};
 
+#[cfg(windows)]
+use crate::install_ctrlc_flag;
 use crate::parse_str_flag;
 #[cfg(any(windows, target_os = "linux"))]
-use crate::{cmd_run_video, has_flag, live2d, parse_opt_u64_flag, phase4b};
-#[cfg(windows)]
-use crate::{install_ctrlc_flag, phase3};
+use crate::{cmd_run_video, has_flag, live2d, parse_opt_u64_flag, phase3, phase4b};
 
 /// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
 pub(crate) fn cmd_list_library(args: &[String]) -> Result<(), String> {
@@ -467,14 +467,9 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run_web(args: &[String]) -> Result<(), String> {
     phase3::cmd_run_web(args)
-}
-
-#[cfg(target_os = "linux")]
-fn run_web(_args: &[String]) -> Result<(), String> {
-    Err("Web wallpapers are not supported on Linux yet.".to_string())
 }
 
 #[cfg(windows)]

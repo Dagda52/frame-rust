@@ -229,19 +229,15 @@ fn linux_headless_reports_unsupported_and_invalid_commands() {
         "run-live2d",
         "run-video",
         "run-stream",
+        "run-web",
+        "test-web-shim",
         "probe-desktop",
         "bench-video",
     ] {
         assert!(help.contains(command), "{command} absent from help");
     }
     let unsupported_help = help.split_once("Unsupported commands:").unwrap().1;
-    for unsupported in [
-        "test-gdi-embed",
-        "bench-wgpu-24h2",
-        "run-web",
-        "test-web-shim",
-        "run-app",
-    ] {
+    for unsupported in ["test-gdi-embed", "bench-wgpu-24h2", "run-app"] {
         assert!(unsupported_help.contains(unsupported));
         let error = dir.failure(&[unsupported]);
         assert!(error.contains("unsupported on this platform"), "{error}");
@@ -267,10 +263,8 @@ fn linux_headless_reports_unsupported_and_invalid_commands() {
 fn linux_headless_run_wallpaper_dispatch_reports_unsupported_types() {
     let dir = FixtureDir::new();
     let root = &dir.0;
-    fs::write(root.join("index.html"), "<p>web</p>").unwrap();
     fs::write(root.join("tool.exe"), "MZ").unwrap();
     for (input, expected) in [
-        ("index.html", "Web wallpapers are not supported on Linux"),
         (
             "tool.exe",
             "Application wallpapers are not supported on Linux",

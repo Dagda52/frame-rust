@@ -158,8 +158,8 @@ Known limits of stream wallpapers on Linux:
 - `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
   that moves itself to another process group or session is not covered.
 
-Web wallpapers are not supported by `run-wallpaper` yet. Application wallpapers
-are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
+Web wallpapers run in WebKitGTK behind the desktop. They see the cursor move, but
+clicks and drags never reach them. Application wallpapers are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
 Windows-only mechanisms.
 
 The live worker tests are ignored by default. They need the isolated headless
@@ -267,11 +267,10 @@ and live scale changes have not been verified on Hyprland.
 
 ## Limitations
 
-- On GNOME, scene, Live2D, video, image and stream wallpapers run through the
-  desktop host above, with the auto-pause rules in
-  [docs/linux/GNOME.md](linux/GNOME.md). Span mode, web wallpapers in
-  `run-wallpaper` and application wallpapers are unsupported, and clicks on the
-  wallpaper are ignored.
+- On GNOME, scene, Live2D, video, image, stream and web wallpapers run
+  through the desktop host above, with the auto-pause rules in
+  [docs/linux/GNOME.md](linux/GNOME.md). Span mode and application wallpapers
+  are unsupported, and clicks on the wallpaper are ignored.
 - On layer-shell compositors, global cursor tracking is unavailable and
   auto-pause sees only the focused window. Hyprland support is experimental; see
   the verification coverage above.
