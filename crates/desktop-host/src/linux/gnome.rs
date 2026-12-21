@@ -38,8 +38,9 @@ const INTERFACE: &str = "io.github.frame_rust.Wallpaper1";
 const PROTOCOL_VERSION: u32 = 1;
 
 /// Revision of the window-state additions (`StateVersion`, `GetState`, `StateChanged`). They
-/// are optional: an extension without them still works, without pausing for windows.
-const STATE_VERSION: u32 = 1;
+/// are optional: with an extension without them, or with another revision, the wallpaper still
+/// works but windows and the shell's lock screen do not pause it.
+const STATE_VERSION: u32 = 2;
 /// Upper bound for any call to the extension, so a hung shell cannot stall the caller forever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -75,11 +76,52 @@ fn parse_state((locked, monitors, focus): RawState) -> ShellState {
     }
 }
 
+/// Whether the loaded extension's window state can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateSupport {
+    /// Same revision as this client.
+    Current,
+    /// No `StateVersion` or a lower one: the shell still runs an older extension.
+    Older(Option<u32>),
+    /// A higher revision: the shell runs a newer extension than this program expects.
+    Newer(u32),
+}
+
+impl StateSupport {
+    /// Classifies the `StateVersion` property; `None` when the extension has none.
+    const fn of(version: Option<u32>) -> Self {
+        match version {
+            Some(STATE_VERSION) => Self::Current,
+            Some(newer) if newer > STATE_VERSION => Self::Newer(newer),
+            older => Self::Older(older),
+        }
+    }
+
+    /// The warning for the user, `None` when the state is usable.
+    const fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Current => None,
+            Self::Older(_) => Some(
+                "the running GNOME Shell extension is older than frame-rust: log out and in \
+                 again (after installing the matching extension). Until then windows and the \
+                 shell's lock screen do not pause the wallpaper",
+            ),
+            Self::Newer(_) => Some(
+                "the running GNOME Shell extension is newer than frame-rust: update frame-rust, \
+                 or log out and in again. Until then windows and the shell's lock screen do \
+                 not pause the wallpaper",
+            ),
+        }
+    }
+}
+
 /// Latest window state written by the signal and owner threads.
 #[derive(Debug, Default)]
 struct StateSlot {
     inner: Mutex<SlotInner>,
     changed: AtomicBool,
+    /// The version warning was logged.
+    warned: AtomicBool,
 }
 
 /// What [`StateSlot`] guards: the state and whose reports may update it.
@@ -87,6 +129,8 @@ struct StateSlot {
 struct SlotInner {
     /// Unique bus name of the current extension owner; `None` while it is off the bus.
     owner: Option<String>,
+    /// The owner's `StateVersion` matches, so its reports can be decoded.
+    compatible: bool,
     state: Option<ShellState>,
 }
 
@@ -102,21 +146,36 @@ impl StateSlot {
         }
     }
 
-    /// Records the new owner. Without one the state is cleared, as nothing could report an
-    /// unlock or un-maximize any more.
+    /// Records the new owner and forgets the old one's state, so that nothing stays paused
+    /// that the new owner will not report.
     fn set_owner(&self, owner: Option<String>) {
         let mut inner = self.lock();
         inner.owner = owner;
-        if inner.owner.is_none() {
-            self.replace(&mut inner, None);
-        }
+        inner.compatible = false;
+        self.replace(&mut inner, None);
     }
 
-    /// Stores a report of `sender`, unless it is not (or no longer) the owner: a signal still
-    /// queued when the extension left must not bring back a stale state.
+    /// Accepts reports of the current owner if its revision matches; returns the warning to
+    /// log, only the first time there is one.
+    fn negotiate(&self, support: StateSupport) -> Option<&'static str> {
+        self.lock().compatible = support == StateSupport::Current;
+        support
+            .warning()
+            .filter(|_| !self.warned.swap(true, Ordering::AcqRel))
+    }
+
+    /// Returns `true` if a report of `sender` can be used: it is the current owner, which is
+    /// still on the bus (a signal queued before it left must not restore a stale state) and
+    /// speaks this revision.
+    fn accepts(&self, sender: Option<&str>) -> bool {
+        let inner = self.lock();
+        inner.compatible && sender.is_some() && inner.owner.as_deref() == sender
+    }
+
+    /// Stores a report of `sender` if [`Self::accepts`] it.
     fn store_from(&self, sender: Option<&str>, state: Option<ShellState>) {
         let mut inner = self.lock();
-        if sender.is_some() && inner.owner.as_deref() == sender {
+        if inner.compatible && sender.is_some() && inner.owner.as_deref() == sender {
             self.replace(&mut inner, state);
         }
     }
@@ -126,26 +185,23 @@ impl StateSlot {
     }
 }
 
-/// Reads the state with `GetState`; `None` when the extension predates it or the call fails.
-fn fetch_state(connection: &Connection) -> Option<ShellState> {
-    let proxy = Proxy::new(connection, BUS_NAME, OBJECT_PATH, INTERFACE).ok()?;
-    match proxy.get_property::<u32>("StateVersion") {
-        Ok(STATE_VERSION) => {}
-        other => {
-            tracing::warn!(
-                state_version = other.ok(),
-                "the GNOME Shell extension reports no usable window state (update it and log \
-                 in again); fullscreen and maximized windows do not pause the wallpaper"
-            );
-            return None;
-        }
+/// Checks the `StateVersion` of `owner` and, if it matches, reads its state with `GetState`.
+/// Otherwise the state stays empty (no window or shell-lock pause) and one warning is logged.
+fn refresh_state(connection: &Connection, slot: &StateSlot, owner: Option<&str>) {
+    let Ok(proxy) = Proxy::new(connection, BUS_NAME, OBJECT_PATH, INTERFACE) else {
+        return;
+    };
+    let version = proxy.get_property::<u32>("StateVersion").ok();
+    let support = StateSupport::of(version);
+    if let Some(warning) = slot.negotiate(support) {
+        tracing::warn!(extension = ?version, expected = STATE_VERSION, "{warning}");
+    }
+    if support != StateSupport::Current {
+        return;
     }
     match proxy.call::<_, _, RawState>("GetState", &()) {
-        Ok(raw) => Some(parse_state(raw)),
-        Err(err) => {
-            tracing::warn!(error = %err, "GetState failed");
-            None
-        }
+        Ok(raw) => slot.store_from(owner, Some(parse_state(raw))),
+        Err(err) => tracing::warn!(error = %err, "GetState failed"),
     }
 }
 
@@ -443,7 +499,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
         .and_then(|name| dbus.get_name_owner(name).ok())
         .map(|owner| owner.to_string());
     window_state.set_owner(owner.clone());
-    window_state.store_from(owner.as_deref(), fetch_state(&connection));
+    refresh_state(&connection, &window_state, owner.as_deref());
     let worker = {
         let window_state = Arc::clone(&window_state);
         let cursor = Arc::clone(&cursor);
@@ -471,16 +527,20 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                             }
                         }
                         Some("MonitorsChanged") => layout_changed.store(true, Ordering::Release),
-                        Some("StateChanged") => match message.body().deserialize::<RawState>() {
-                            Ok(raw) => window_state.store_from(
-                                header.sender().map(|sender| sender.as_str()),
-                                Some(parse_state(raw)),
-                            ),
-                            Err(err) => tracing::warn!(
-                                error = %err,
-                                "ignoring a malformed StateChanged signal"
-                            ),
-                        },
+                        Some("StateChanged") => {
+                            let sender = header.sender().map(|sender| sender.as_str());
+                            // Another revision's signals are not even decoded.
+                            if !window_state.accepts(sender) {
+                                continue;
+                            }
+                            match message.body().deserialize::<RawState>() {
+                                Ok(raw) => window_state.store_from(sender, Some(parse_state(raw))),
+                                Err(err) => tracing::warn!(
+                                    error = %err,
+                                    "ignoring a malformed StateChanged signal"
+                                ),
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -513,7 +573,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                                 tracing::info!("registered again with the GNOME Shell extension");
                                 // The layout may have changed while the extension was away.
                                 layout_changed.store(true, Ordering::Release);
-                                window_state.store_from(owner.as_deref(), fetch_state(&connection));
+                                refresh_state(&connection, &window_state, owner.as_deref());
                             }
                             Err(err) => tracing::warn!(
                                 error = %err,
@@ -577,6 +637,7 @@ mod tests {
             })
         };
         slot.set_owner(Some(":1.5".to_owned()));
+        assert_eq!(slot.negotiate(StateSupport::Current), None);
         slot.store_from(Some(":1.5"), locked());
         assert_eq!(slot.state(), locked());
         slot.set_owner(None);
@@ -584,8 +645,43 @@ mod tests {
         slot.store_from(Some(":1.5"), locked());
         assert_eq!(slot.state(), None, "stale report restored the lock");
         slot.set_owner(Some(":1.9".to_owned()));
+        assert_eq!(slot.negotiate(StateSupport::Current), None);
         slot.store_from(Some(":1.5"), locked());
         slot.store_from(None, locked());
+        assert_eq!(slot.state(), None);
+    }
+
+    #[test]
+    fn state_versions_are_classified() {
+        assert_eq!(StateSupport::of(Some(2)), StateSupport::Current);
+        assert_eq!(StateSupport::of(None), StateSupport::Older(None));
+        assert_eq!(StateSupport::of(Some(1)), StateSupport::Older(Some(1)));
+        assert_eq!(StateSupport::of(Some(0)), StateSupport::Older(Some(0)));
+        assert_eq!(StateSupport::of(Some(3)), StateSupport::Newer(3));
+        assert_eq!(StateSupport::Current.warning(), None);
+        for support in [StateSupport::Older(None), StateSupport::Newer(9)] {
+            let warning = support.warning().expect("warning");
+            assert!(warning.contains("log out and in again"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn a_mismatch_warns_once_ignores_reports_and_never_keeps_a_pause() {
+        let slot = StateSlot::default();
+        let locked = Some(ShellState {
+            locked: true,
+            ..ShellState::default()
+        });
+        slot.set_owner(Some(":1.5".to_owned()));
+        assert_eq!(slot.negotiate(StateSupport::Current), None);
+        slot.store_from(Some(":1.5"), locked.clone());
+        // The extension is replaced by an older one while paused.
+        slot.set_owner(Some(":1.5".to_owned()));
+        assert_eq!(slot.state(), None);
+        assert!(slot.negotiate(StateSupport::Older(Some(1))).is_some());
+        assert_eq!(slot.negotiate(StateSupport::Older(Some(1))), None);
+        assert!(!slot.accepts(Some(":1.5")));
+        slot.store_from(Some(":1.5"), locked);
         assert_eq!(slot.state(), None);
     }
 
@@ -603,6 +699,15 @@ mod tests {
         assert!(!focus.covers);
         assert_eq!(focus.app, AppIdentity::Pid(42));
         assert!(focus.maximized && !focus.fullscreen);
+    }
+
+    /// Manual check: the mock reports `StateVersion` 1 or 3, whose `GetState` must not be used.
+    #[test]
+    #[ignore = "needs a private D-Bus session with a mismatching state mock (see linux/scripts/run-dbus-tests.sh)"]
+    fn other_state_version_connects_without_window_state() {
+        let backend = connect_gnome_backend().expect("connect");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(backend.window_state().is_none());
     }
 
     /// Manual check: the mock has no `StateVersion`, like an older extension.

@@ -10,7 +10,10 @@
 // the cursor, layout and state signals are sent (unicast) to registered workers only.
 //
 // Versioning: `Version` is the base protocol and stays 1, so older workers keep working.
-// The window state (`StateVersion`, `GetState`, `StateChanged`) is an optional addition.
+// The window state (`StateVersion`, `GetState`, `StateChanged`) is an optional addition. A
+// package upgrade leaves the old extension loaded until the next login, so any change of the
+// state's format must raise `StateVersion`, and `StateChanged` goes only to workers that have
+// called `GetState` (which they do after checking the version).
 //
 // Two adoption paths:
 //  * `Meta.Window.set_type` exists (GNOME 50 verified): make the window a DESKTOP-type window.
@@ -35,7 +38,8 @@ const TITLE_PREFIX = 'frame-rust-wallpaper@';
 const BUS_NAME = 'io.github.frame_rust.Wallpaper';
 const OBJECT_PATH = '/io/github/frame_rust/Wallpaper';
 const PROTOCOL_VERSION = 1;
-const STATE_VERSION = 1;
+// 1: focused window as geometry (development builds only). 2: a "covers the monitor" flag.
+const STATE_VERSION = 2;
 const STATE_DELAY_MS = 100;
 // (locked, [(connector, fullscreen, maximized)], focused window:
 // (connector, fullscreen, maximized, covers the whole monitor, pid))
@@ -272,7 +276,9 @@ export default class FrameRustWallpaper extends Extension {
                 'call Register() first');
             return;
         }
+        const worker = this._workers.get(invocation.get_sender());
         this._refreshConnectors().then(() => {
+            worker.wantsState = true;
             invocation.return_value(new GLib.Variant(STATE_SIGNATURE, this._state()));
             // The caller may now be ahead of the last broadcast: send the next one anyway.
             this._lastState = null;
@@ -321,8 +327,10 @@ export default class FrameRustWallpaper extends Extension {
         this._emitVariant(name, signature ? new GLib.Variant(signature, args) : null);
     }
 
-    _emitVariant(name, params) {
-        for (const worker of [...this._workers.keys()]) {
+    _emitVariant(name, params, wanted = () => true) {
+        for (const [worker, info] of [...this._workers]) {
+            if (!wanted(info))
+                continue;
             try {
                 Gio.DBus.session.emit_signal(worker, OBJECT_PATH, INTERFACE_NAME, name, params);
             } catch (e) {
@@ -415,7 +423,7 @@ export default class FrameRustWallpaper extends Extension {
         if (printed === this._lastState)
             return;
         this._lastState = printed;
-        this._emitVariant('StateChanged', params);
+        this._emitVariant('StateChanged', params, worker => worker.wantsState);
     }
 
     // Application windows that can hide the wallpaper; never our own or the desktop's.

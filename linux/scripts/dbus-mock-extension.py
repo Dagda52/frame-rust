@@ -6,7 +6,7 @@
 # on `/io/github/frame_rust/Wallpaper`, and, once a client registered, emits `CursorMoved(1920,
 # 540, 1)` every 100 ms **unicast to the registered sender only** (like the real extension).
 #
-#   dbus-mock-extension.py [VERSION] [failregister|state]
+#   dbus-mock-extension.py [VERSION] [failregister|state [STATE_VERSION]]
 #     VERSION       value of the `Version` property (default 1; 2 makes the client refuse it)
 #     failregister  answer `Register()` with an AccessDenied error
 #     state         also serve `StateVersion`, `GetState()` (locked) and, after it, a
@@ -26,6 +26,7 @@ from gi.repository import Gio, GLib
 VERSION = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 FAIL_REGISTER = len(sys.argv) > 2 and sys.argv[2] == "failregister"
 STATE = len(sys.argv) > 2 and sys.argv[2] == "state"
+STATE_VERSION = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 STATE_SIGNATURE = "(ba(sbb)(sbbbu))"
 NO_FOCUS = ("", False, False, False, 0)
 registered = []
@@ -68,7 +69,7 @@ def on_method(conn, sender, path, iface, method, params, inv):
         inv.return_value(GLib.Variant("(a(siiiidb))", ([("Meta-0", 0, 0, 1920, 1080, 1.0, True)],)))
 
 def on_get(conn, sender, path, iface, prop):
-    return GLib.Variant("u", 1 if prop == "StateVersion" else VERSION)
+    return GLib.Variant("u", STATE_VERSION if prop == "StateVersion" else VERSION)
 
 def on_bus(conn, name):
     conn.register_object("/io/github/frame_rust/Wallpaper", info, on_method, on_get, None)

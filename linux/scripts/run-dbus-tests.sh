@@ -27,6 +27,8 @@ echo "== no service"; run missing_extension_is_reported_on_a_private_bus
 mock 1;               echo "== mock v1"; run receives_cursor_reports_from_the_service
                       echo "== extension without window state"; run old_extension_connects_without_window_state; stop
 mock 1 state;         echo "== window state"; run window_state_is_read_and_followed; stop
+mock 1 state 1;       echo "== older state version"; run other_state_version_connects_without_window_state; stop
+mock 1 state 3;       echo "== newer state version"; run other_state_version_connects_without_window_state; stop
 mock 1 failregister;  echo "== mock Register fails"; run register_failure_is_reported; stop
 mock 2;               echo "== mock v2"; run wrong_protocol_version_is_rejected; stop
 
