@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use zbus::blocking::{Connection, MessageIterator, Proxy};
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -62,52 +62,39 @@ fn request_path(unique_name: &str, token: &str) -> String {
 
 type Queue = Arc<Mutex<VecDeque<HotkeyAction>>>;
 
+/// What [`GlobalHotkeys`] shares with its thread.
+#[derive(Default)]
+struct Session {
+    connection: Option<Connection>,
+    dropped: bool,
+}
+
 /// RAII portal shortcut session; dropping it closes the connection, which ends the session.
 pub struct GlobalHotkeys {
-    connection: Connection,
+    session: Arc<Mutex<Session>>,
     queue: Queue,
 }
 
 impl GlobalHotkeys {
-    /// Binds the default shortcuts in the background. Fails without a usable portal.
+    /// Binds the default shortcuts on a background thread, which does all talking to the portal
+    /// so that a stuck one never delays the caller. Fails only if no thread can be started; a
+    /// desktop without the portal is logged once.
     pub fn register_default() -> Result<Self, String> {
-        match Self::connect() {
-            Ok(hotkeys) => Ok(hotkeys),
-            Err(err) => {
-                if !LOGGED_UNAVAILABLE.swap(true, Ordering::Relaxed) {
-                    tracing::warn!("global shortcuts are unavailable on this desktop: {err}");
-                }
-                Err(format!("global shortcuts are unavailable: {err}"))
-            }
-        }
-    }
-
-    fn connect() -> zbus::Result<Self> {
-        let connection = zbus::blocking::connection::Builder::session()?
-            .method_timeout(Duration::from_secs(3))
-            .build()?;
-        // Lets the portal attribute the session to our desktop file; absent on older portals.
-        let options: HashMap<&str, Value<'_>> = HashMap::new();
-        let _ = connection.call_method(
-            Some(PORTAL),
-            PATH,
-            Some("org.freedesktop.host.portal.Registry"),
-            "Register",
-            &(crate::window::APP_ID, options),
-        );
-        Proxy::new(&connection, PORTAL, PATH, SHORTCUTS)?.get_property::<u32>("version")?;
+        let session = Arc::new(Mutex::new(Session::default()));
         let queue = Queue::default();
+        let worker_session = Arc::clone(&session);
         let worker_queue = Arc::clone(&queue);
-        let worker_connection = connection.clone();
         std::thread::Builder::new()
             .name("frame-hotkeys".into())
             .spawn(move || {
-                if let Err(err) = run_session(&worker_connection, &worker_queue) {
-                    tracing::debug!("global shortcut session ended: {err}");
+                if let Err(err) = serve(&worker_session, &worker_queue)
+                    && !LOGGED_UNAVAILABLE.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!("global shortcuts are unavailable on this desktop: {err}");
                 }
             })
-            .map_err(|e| zbus::Error::Failure(e.to_string()))?;
-        Ok(Self { connection, queue })
+            .map_err(|e| format!("global shortcuts are unavailable: {e}"))?;
+        Ok(Self { session, queue })
     }
 
     /// Drains the shortcut actions received since the last call.
@@ -122,9 +109,45 @@ impl GlobalHotkeys {
 
 impl Drop for GlobalHotkeys {
     fn drop(&mut self) {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        session.dropped = true;
         // Ends the listener thread's message stream and the portal session.
-        let _ = self.connection.clone().close();
+        if let Some(connection) = session.connection.take() {
+            let _ = connection.close();
+        }
     }
+}
+
+/// Connects, checks for the portal and runs the session until the connection closes.
+fn serve(session: &Mutex<Session>, queue: &Queue) -> zbus::Result<()> {
+    let connection = zbus::blocking::connection::Builder::session()?
+        .method_timeout(Duration::from_secs(3))
+        .build()?;
+    {
+        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        if session.dropped {
+            return Ok(());
+        }
+        session.connection = Some(connection.clone());
+    }
+    // Lets the portal attribute the session to our desktop file; absent on older portals.
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let _ = connection.call_method(
+        Some(PORTAL),
+        PATH,
+        Some("org.freedesktop.host.portal.Registry"),
+        "Register",
+        &(crate::window::APP_ID, options),
+    );
+    // A plain call, which the method timeout covers; a caching proxy would not be.
+    connection.call_method(
+        Some(PORTAL),
+        PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(SHORTCUTS, "version"),
+    )?;
+    run_session(&connection, queue)
 }
 
 fn signals(connection: &Connection) -> zbus::Result<MessageIterator> {

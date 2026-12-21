@@ -1341,6 +1341,10 @@ impl UiApp {
     /// Applies the wallpaper that was waiting for the extension and updates the notice.
     #[cfg(target_os = "linux")]
     fn follow_setup(&mut self) {
+        if crate::window::take_accent_update() {
+            self.accent = read_windows_accent_palette();
+            self.push_state_to_ui(None);
+        }
         self.assignments.observe(&self.settings.monitors);
         let Some(notice) = self.setup.as_ref().and_then(|s| s.take_change()) else {
             return;

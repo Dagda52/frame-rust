@@ -7,9 +7,9 @@ use std::cell::Cell;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::Duration;
 
 use gtk::gdk_pixbuf::Pixbuf;
@@ -427,23 +427,51 @@ fn accent_from_unit_rgb(r: f64, g: f64, b: f64) -> Option<(f32, f32, f32)> {
     ))
 }
 
-/// Derives the dark-mode palette from the desktop accent colour, falling back to `#60cdff`.
+static PORTAL_ACCENT: Mutex<Option<WindowsAccentPalette>> = Mutex::new(None);
+static ACCENT_CHANGED: AtomicBool = AtomicBool::new(false);
+static ACCENT_QUERY: Once = Once::new();
+
+/// The dark-mode palette of the desktop accent colour, `#60cdff` until the portal has answered.
+/// The portal is asked on its own thread, so this never blocks.
 #[must_use]
 pub fn read_windows_accent_palette() -> WindowsAccentPalette {
-    if let Some((r, g, b)) = portal_accent_color() {
-        // Skip muddy near-gray or near-black accents so dark-mode UI remains crisp.
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        if max_c - min_c >= 24.0 && max_c >= 48.0 {
-            return build_dark_mode_accent(r, g, b);
+    ACCENT_QUERY.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("frame-accent".into())
+            .spawn(|| {
+                let Some(palette) = portal_accent_color().and_then(palette_for) else {
+                    return;
+                };
+                *PORTAL_ACCENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(palette);
+                ACCENT_CHANGED.store(true, Ordering::Release);
+                wake_main_loop();
+            });
+        if let Err(err) = spawned {
+            tracing::debug!("accent colour unavailable: {err}");
         }
-    }
-    WindowsAccentPalette {
-        base: "#60cdff".to_string(),
-        hover: "#7ad6ff".to_string(),
-        subtle: "rgba(96, 205, 255, 0.14)".to_string(),
-        text_on_accent: "#081018".to_string(),
-    }
+    });
+    PORTAL_ACCENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| WindowsAccentPalette {
+            base: "#60cdff".to_string(),
+            hover: "#7ad6ff".to_string(),
+            subtle: "rgba(96, 205, 255, 0.14)".to_string(),
+            text_on_accent: "#081018".to_string(),
+        })
+}
+
+/// Returns `true` once after the portal's answer arrived.
+pub(crate) fn take_accent_update() -> bool {
+    ACCENT_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+/// Skips muddy near-gray or near-black accents so the dark UI remains crisp.
+fn palette_for((r, g, b): (f32, f32, f32)) -> Option<WindowsAccentPalette> {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    (max_c - min_c >= 24.0 && max_c >= 48.0).then(|| build_dark_mode_accent(r, g, b))
 }
 
 fn build_dark_mode_accent(r: f32, g: f32, b: f32) -> WindowsAccentPalette {
