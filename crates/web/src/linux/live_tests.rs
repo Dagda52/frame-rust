@@ -157,14 +157,22 @@ fn media_plays_and_seeks(view: &mut WebWallpaperView) {
             view,
             &format!("{element}.pause(); {element}.currentTime = {element}.duration * 0.75; 0"),
         );
-        run(view, 700);
+        // A software-decoded seek can take a while on a busy machine.
+        let start = Instant::now();
+        while query(view, &format!("{element}.seeking")) != "false" {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "{id} never finished seeking"
+            );
+            run(view, 50);
+        }
+        run(view, 100);
         let duration = number(view, &format!("{element}.duration"));
         let sought = number(view, &format!("{element}.currentTime"));
         assert!(
             (sought - duration * 0.75).abs() < 0.3,
             "{id} seek {sought} of {duration}"
         );
-        assert_eq!(query(view, &format!("{element}.seeking")), "false");
         query(view, &format!("{element}.play(); 0"));
         run(view, 500);
         assert!(number(view, &format!("{element}.currentTime")) != sought);

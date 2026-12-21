@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use gtk::glib;
@@ -88,8 +88,14 @@ fn sandbox_enabled() -> Result<bool> {
     });
     let opted_out = std::env::var_os(OPT_OUT_VARIABLE).is_some_and(|v| v == "1");
     let enabled = sandbox_policy(works, opted_out)?;
+    static WARNED: Once = Once::new();
     if !enabled {
-        tracing::warn!("{OPT_OUT_VARIABLE}=1: web wallpapers run WITHOUT the WebKit sandbox");
+        WARNED.call_once(|| {
+            let message = format!("{OPT_OUT_VARIABLE}=1: web wallpapers run WITHOUT the sandbox");
+            tracing::warn!("{message}");
+            // `frame-tools` installs no log subscriber.
+            eprintln!("Warning: {message}");
+        });
     }
     Ok(enabled)
 }
