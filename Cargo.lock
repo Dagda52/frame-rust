@@ -1151,6 +1151,7 @@ dependencies = [
  "gtk",
  "libloading 0.9.1",
  "raw-window-handle",
+ "rustix",
  "serde_json",
  "sha2",
  "tracing",
