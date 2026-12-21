@@ -338,38 +338,78 @@ impl SceneAssetSource {
     /// -> `"materials/FPE Sunny School Day .tex"`), falling back to a trimmed lookup if needed.
     #[must_use]
     pub fn read_texture_bytes(&self, tex_ref: &str) -> Option<(String, Vec<u8>)> {
-        let raw = tex_ref
-            .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
-            .replace('\\', "/");
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("_rt_") || trimmed.starts_with("_alias_") {
-            return None;
-        }
-        let mut variants = Vec::with_capacity(2);
-        variants.push(raw.as_str());
-        if trimmed != raw.as_str() {
-            variants.push(trimmed);
-        }
-        let mut candidates = Vec::with_capacity(8);
-        for v in variants {
-            if v.to_ascii_lowercase().ends_with(".tex") {
-                candidates.push(v.to_string());
-                if !v.to_ascii_lowercase().starts_with("materials/") {
-                    candidates.push(format!("materials/{v}"));
-                }
-            } else {
-                candidates.push(format!("materials/{v}.tex"));
-                candidates.push(format!("{v}.tex"));
-                candidates.push(v.to_string());
-            }
-        }
-        for c in candidates {
-            if let Some(bytes) = self.read_bytes(&c) {
-                return Some((c, bytes));
-            }
-        }
-        None
+        texture_candidates(tex_ref)
+            .into_iter()
+            .find_map(|candidate| self.read_bytes(&candidate).map(|bytes| (candidate, bytes)))
     }
+
+    /// Resolves a `.tex` texture reference to the first virtual path that exists without reading
+    /// its bytes, so callers can deduplicate references and stream payloads one at a time.
+    #[must_use]
+    pub fn resolve_texture_path(&self, tex_ref: &str) -> Option<String> {
+        texture_candidates(tex_ref)
+            .into_iter()
+            .find(|candidate| self.has_bytes(candidate))
+    }
+
+    /// Returns whether `virtual_path` is servable from the `.pkg`, scene directory, or WE assets
+    /// directory, mirroring [`Self::read_bytes`] without copying any payload.
+    fn has_bytes(&self, virtual_path: &str) -> bool {
+        let Some(norm) = normalize_virtual_path(virtual_path) else {
+            return false;
+        };
+        if let Some(pkg) = &self.pkg
+            && (pkg.get_bytes(&norm).is_some()
+                || pkg
+                    .entries()
+                    .iter()
+                    .any(|e| e.normalized_path.eq_ignore_ascii_case(&norm)))
+        {
+            return true;
+        }
+        if let Some(dir) = &self.scene_dir
+            && find_asset_file(dir, &norm).is_some()
+        {
+            return true;
+        }
+        if let Some(dir) = &self.we_assets_dir
+            && find_asset_file(dir, &norm).is_some()
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Builds the ordered candidate virtual paths for a `.tex` reference, preserving meaningful
+/// leading/trailing spaces in texture stems.
+fn texture_candidates(tex_ref: &str) -> Vec<String> {
+    let raw = tex_ref
+        .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
+        .replace('\\', "/");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("_rt_") || trimmed.starts_with("_alias_") {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(2);
+    variants.push(raw.as_str());
+    if trimmed != raw.as_str() {
+        variants.push(trimmed);
+    }
+    let mut candidates = Vec::with_capacity(8);
+    for v in variants {
+        if v.to_ascii_lowercase().ends_with(".tex") {
+            candidates.push(v.to_string());
+            if !v.to_ascii_lowercase().starts_with("materials/") {
+                candidates.push(format!("materials/{v}"));
+            }
+        } else {
+            candidates.push(format!("materials/{v}.tex"));
+            candidates.push(format!("{v}.tex"));
+            candidates.push(v.to_string());
+        }
+    }
+    candidates
 }
 
 /// Resolve virtual WE asset filenames without changing the native scene or Steam root path.
@@ -504,6 +544,12 @@ mod tests {
         let (path, bytes) = src.read_texture_bytes("bg").unwrap();
         assert_eq!(path, "materials/bg.tex");
         assert_eq!(bytes, b"TEXDATA");
+        assert_eq!(
+            src.resolve_texture_path("bg").as_deref(),
+            Some("materials/bg.tex")
+        );
+        assert_eq!(src.resolve_texture_path("missing"), None);
+        assert_eq!(src.resolve_texture_path("../secret"), None);
         assert!(src.read_bytes("../secret.txt").is_none());
         assert!(src.read_bytes("C:/Windows/win.ini").is_none());
     }

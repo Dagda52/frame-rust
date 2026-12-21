@@ -9903,13 +9903,14 @@ fn preload_scene_textures_parallel(
         return;
     }
 
-    // Read raw compressed bytes sequentially from `SceneAssetSource` (fast memory/file I/O),
-    // deduplicating by canonical resolved asset path so differently spelled refs to the same
-    // file (e.g. with/without `.tex`) are decoded and uploaded to VRAM only once.
+    // Resolve texture refs without reading their payloads, deduplicating by canonical resolved
+    // asset path so differently spelled refs to the same file (e.g. with/without `.tex`) are
+    // decoded and uploaded to VRAM only once. Workers read one texture at a time so the whole
+    // scene's compressed texture set never sits in RAM at once during load.
     let mut job_idx_by_resolved: HashMap<String, usize> = HashMap::new();
-    let mut jobs: Vec<(Vec<String>, String, String, Vec<u8>)> = Vec::new();
+    let mut jobs: Vec<(Vec<String>, String, String)> = Vec::new();
     for tex_ref in refs {
-        let Some((resolved, bytes)) = assets.read_texture_bytes(&tex_ref) else {
+        let Some(resolved) = assets.resolve_texture_path(&tex_ref) else {
             continue;
         };
         let canonical = crate::texture::normalize_texture_cache_key(&resolved);
@@ -9918,7 +9919,7 @@ fn preload_scene_textures_parallel(
         } else {
             let idx = jobs.len();
             job_idx_by_resolved.insert(canonical.clone(), idx);
-            jobs.push((vec![tex_ref], canonical, resolved, bytes));
+            jobs.push((vec![tex_ref], canonical, resolved));
         }
     }
     if jobs.len() < 2 {
@@ -9943,9 +9944,17 @@ fn preload_scene_textures_parallel(
                     if i >= jobs.len() {
                         break;
                     }
-                    let (ref aliases, ref canonical, ref resolved, ref bytes) = jobs[i];
-                    let Ok(tf) = TexFile::from_bytes(bytes) else {
-                        continue;
+                    let (ref aliases, ref canonical, ref resolved) = jobs[i];
+                    // Drop the raw bytes as soon as the texture is parsed so only the decoded
+                    // mip payloads of in-flight jobs stay resident.
+                    let tf = {
+                        let Some(bytes) = assets.read_bytes(resolved) else {
+                            continue;
+                        };
+                        let Ok(tf) = TexFile::from_bytes(&bytes) else {
+                            continue;
+                        };
+                        tf
                     };
                     // Leave embedded MP4 video streams (COM STA Media Foundation) and
                     // spritesheets for the main layer loader.
