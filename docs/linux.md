@@ -120,6 +120,7 @@ in [docs/linux/GNOME.md](linux/GNOME.md).
 | `run-stream <dir>` | YouTube stream wallpaper (`stream.json`), resolved with an external `yt-dlp` and played by `libmpv.so.2` |
 | `probe-libmpv` | Print the loaded libmpv path and client API version |
 | `probe-desktop` | Print the outputs, the selected backend and whether the GNOME extension answers |
+| `probe-audio [--seconds N]` | Check capture of the computer's audio output |
 | `bench-video <video>` | Play on a real wallpaper window with hardware and software decoding and print statistics |
 
 ```sh
@@ -131,11 +132,28 @@ frame-tools run-wallpaper /path/to/wallpaper --monitor eDP-1
 error that lists the connected ones. Ctrl+C, `SIGTERM` and `SIGHUP` stop a
 worker cleanly with exit status 0. `--ready-event <name>` is signalled once the
 first frame of a scene, Live2D, video, GIF, image or stream wallpaper is up, so
-the manager can retire the previous worker without showing an empty desktop.
+the manager can retire the previous worker without showing an empty desktop. A
+video, GIF, image or stream that shows no frame within 8 seconds is signalled
+anyway, with a warning.
+
+`--span` shows one copy of the wallpaper per monitor and logs a warning; one
+picture stretched over all monitors is not implemented on Linux.
+
+Workers write warnings and errors to stderr, with the fatal error last.
+`FRAME_LOG` (or `RUST_LOG`) changes the level, for example `FRAME_LOG=debug`.
 
 `run-stream` needs `yt-dlp` on `PATH` (Ubuntu: `sudo apt install yt-dlp`) or
 `FRAME_YTDLP_PATH`. YouTube changes often, so a distribution's `yt-dlp` may be
 too old; `pipx install yt-dlp` gives the current release.
+
+Known limits of stream wallpapers on Linux:
+
+- Stream playlists and their segments may only be named with HTTPS, but an HTTPS
+  server that redirects to plain HTTP is followed.
+- TLS certificates are not verified.
+- HLS streams do not play when `http_proxy` is set.
+- `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
+  that moves itself to another process group or session is not covered.
 
 Web wallpapers are not supported by `run-wallpaper` yet. Application wallpapers
 are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
@@ -150,6 +168,14 @@ linux/scripts/headless-gnome.sh run demo -- cargo test --locked -p frame-tools -
 linux/scripts/headless-gnome.sh stop demo
 ```
 
+## Audio
+
+Visualizers and muting on other applications' audio need `libpulse0` with
+`pipewire-pulse` or PulseAudio; without them the wallpaper still runs and
+visualizers stay silent. Media information comes from MPRIS, without album art.
+Video textures in scenes, including embedded MP4, need `libmpv2`.
+`frame-tools probe-audio [--seconds N]` checks capture.
+
 ## Packaging
 
 ```sh
@@ -163,7 +189,9 @@ GNOME Shell extension, desktop entries, icons and AppStream metadata. It has no
 maintainer scripts: after installing, log out and back in and run
 `gnome-extensions enable frame-rust@zamiul-rashid.github.io`. Its library
 dependencies come from the machine that builds it (`dpkg-shlibdeps`), so build
-on the oldest release you want to support.
+on the oldest release you want to support. In particular, packages built on
+Ubuntu 26.04 do not install on 24.04, because they require its newer `libc6`.
+`libpulse0` and `yt-dlp` are only recommended dependencies.
 
 The AppImage does not bundle WebKitGTK/GTK, GPU drivers, the Vulkan loader,
 EGL, libmpv or yt-dlp, and it cannot install the GNOME extension.
@@ -236,19 +264,14 @@ and live scale changes have not been verified on Hyprland.
 
 ## Limitations
 
-- On GNOME, scene/Live2D/color/video wallpapers run through the desktop host above.
-  WebView, tray, input forwarding, pause policies, span mode and application
-  embedding are unsupported. On layer-shell, global cursor tracking is also unavailable.
-  Hyprland support is experimental; see the verification coverage above.
-- Embedded MP4 scene textures are unsupported.
-- WASAPI loopback capture, other-application audio detection and SMTC media
-  metadata are unsupported. FFT processing and scene sound decoding remain
-  available; physical Linux audio output is not part of this compatibility slice.
+- On GNOME, scene, Live2D, video, image and stream wallpapers run through the
+  desktop host above, with the auto-pause rules in
+  [docs/linux/GNOME.md](linux/GNOME.md). Span mode, web wallpapers in
+  `run-wallpaper` and application wallpapers are unsupported, and clicks on the
+  wallpaper are ignored.
+- On layer-shell compositors, global cursor tracking is unavailable and
+  auto-pause sees only the focused window. Hyprland support is experimental; see
+  the verification coverage above.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
-- No X11 integration or PipeWire capture.
-- A `yt-dlp` helper process of its own (for example a JavaScript runtime) may
-  outlive a worker that was killed with `SIGKILL` until it finishes.
-
-Multi-monitor spanning and compositor-specific pause and media integration remain
-out of scope.
+- No X11 integration.

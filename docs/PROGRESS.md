@@ -198,7 +198,7 @@
   - **Embedded MP4 `.tex` Video Textures (`crates/pkg/src/tex.rs`, `crates/render/src/video_tex.rs`)**: Added `TexFile::video_mp4_bytes()` and OS-native Windows Media Foundation (`IMFSourceReader` + in-memory `SHCreateMemStream` + BGRX->RGBA + seamless EOF looping) decoding directly into `GpuTexture` (`0` extra DLLs, `0` temp files).
   - **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**: Added `SceneObject::castshadow`, single-pass dynamic-offset `1024×1024` `Rgba16Float`+`Depth32Float` shadow map rendering for primary shadow-casting 3D lights, and 9-tap PCF soft shadow sampling in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_ShadowMatrix` + `g_Texture7`). Zero VRAM overhead when no shadow-casting lights are active.
 - **Linux port: workers and packaging**:
-  - `frame-tools run-wallpaper` and `run-stream` run on Wayland with the flags the manager passes; ready events are sent after the first frame, `SIGTERM` stops workers cleanly and an unknown `--monitor` lists the connectors. `probe-desktop` and `bench-video` work; web and application wallpapers report unsupported.
+  - `frame-tools run-wallpaper` and `run-stream` run on Wayland with the flags the manager passes; ready events are sent after the first presented frame, `SIGTERM` stops workers cleanly and an unknown `--monitor` lists the connectors. `probe-desktop` and `bench-video` work; web and application wallpapers report unsupported.
   - `linux/packaging/build-deb.sh` and `build-appimage.sh`, the manager desktop entry and AppStream metadata.
   - Verified in an isolated headless GNOME 50 shell with scene, video, GIF, image and stream (fake `yt-dlp`, loopback proxy) wallpapers. Real YouTube, Live2D, multiple monitors and a real `.deb` installation were not tested.
 
