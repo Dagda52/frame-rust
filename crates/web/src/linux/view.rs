@@ -14,13 +14,14 @@ use serde_json::Value;
 use webkit2gtk::{
     HardwareAccelerationPolicy, LoadEvent, PermissionRequestExt, PolicyDecisionExt,
     PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, SettingsExt,
-    URIResponseExt, WebViewExt,
+    SnapshotOptions, SnapshotRegion, URIResponseExt, WebViewExt,
 };
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use super::context::seed_view;
-use super::server::AssetServer;
-use super::{init_gtk, layer, pump_events_for};
+use super::server::{AssetServer, random_token};
+use super::store::{self, Store};
+use super::{init_gtk, layer, pump_events_for, require_isolated_audio};
 use crate::error::{Result, WebError};
 use crate::host::{WebIpcMessage, WebWallpaperConfig};
 use crate::shim::{
@@ -39,8 +40,16 @@ const MAX_CRASH_RELOADS: u32 = 3;
 const HOST_PRELOAD_JS: &str = r#"
 (function() {
   if (window.__frameNativeRaf) return;
-  window.__frameNativeRaf = window.requestAnimationFrame.bind(window);
-  window.ipc && window.ipc.postMessage(JSON.stringify({ type: "frameHost", dpr: window.devicePixelRatio }));
+  var nativeRaf = window.requestAnimationFrame.bind(window);
+  window.__frameNativeRaf = nativeRaf;
+  window.ipc.postMessage(JSON.stringify({ type: "frameHost", dpr: window.devicePixelRatio }));
+  window.__frameReportPresented = function() {
+    nativeRaf(function() {
+      nativeRaf(function() {
+        window.ipc.postMessage(JSON.stringify({ type: "frameHost", presented: true }));
+      });
+    });
+  };
   document.addEventListener("play", function(e) {
     if (window.__frameHostPaused && e.target && e.target.pause) {
       e.target.dataset.__frameWasPlaying = "1";
@@ -51,13 +60,11 @@ const HOST_PRELOAD_JS: &str = r#"
 "#;
 
 /// Asks the page to report once it has drawn a frame.
-const PRESENTED_PROBE_JS: &str = r#"
-window.__frameNativeRaf && window.__frameNativeRaf(function() {
-  window.__frameNativeRaf(function() {
-    window.ipc.postMessage(JSON.stringify({ type: "frameHost", presented: true }));
-  });
-});
-"#;
+const PRESENTED_PROBE_JS: &str =
+    "window.__frameReportPresented && window.__frameReportPresented();";
+
+/// Largest IPC message accepted: a whole `localStorage`, JSON-escaped.
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Largest distance, in logical pixels, between a monitor origin and its GDK counterpart.
 const MONITOR_MATCH_TOLERANCE: i32 = 8;
@@ -108,6 +115,117 @@ fn only_on_origin(origin: &str, js: &str) -> String {
     format!("if (window.location.origin === \"{origin}\") {{\n{js}\n}}")
 }
 
+/// Pauses or resumes `<video>` and `<audio>` of a page without the shim; carries no host data.
+fn remote_media_js(paused: bool) -> String {
+    let action = if paused {
+        r#"if (!m.paused) { m.dataset.frameResume = "1"; m.pause(); }"#
+    } else {
+        r#"if (m.dataset.frameResume) { delete m.dataset.frameResume; m.play().catch(function() {}); }"#
+    };
+    format!("document.querySelectorAll(\"video,audio\").forEach(function(m) {{ {action} }});")
+}
+
+/// Pauses pages the shim does not reach (after a redirect to a website), from the host side: the
+/// web view is hidden, so WebKit stops animating it, and its window shows a still of it instead.
+#[derive(Clone)]
+struct Freezer {
+    view: webkit2gtk::WebView,
+    window: gtk::Window,
+    still: Rc<RefCell<Option<gtk::cairo::ImageSurface>>>,
+    /// Whether the host wants the page paused.
+    paused: Rc<Cell<bool>>,
+    muted: Rc<Cell<bool>>,
+}
+
+impl Freezer {
+    fn new(view: webkit2gtk::WebView, window: gtk::Window, muted: bool) -> Self {
+        let still: Rc<RefCell<Option<gtk::cairo::ImageSurface>>> = Rc::default();
+        // Lets the handler below paint where the theme would draw the window background.
+        window.set_app_paintable(true);
+        let painted = Rc::clone(&still);
+        window.connect_draw(move |window, cr| {
+            if let Some(still) = painted.borrow().as_ref() {
+                let (scale_x, scale_y) = still.device_scale();
+                let allocation = window.allocation();
+                cr.scale(
+                    f64::from(allocation.width()) * scale_x / f64::from(still.width().max(1)),
+                    f64::from(allocation.height()) * scale_y / f64::from(still.height().max(1)),
+                );
+                if cr.set_source_surface(still, 0.0, 0.0).is_ok() {
+                    let _ = cr.paint();
+                }
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        Self {
+            view,
+            window,
+            still,
+            paused: Rc::default(),
+            muted: Rc::new(Cell::new(muted)),
+        }
+    }
+
+    /// Returns whether the page is a website, out of the shim's reach.
+    fn is_remote(&self) -> bool {
+        self.view.uri().is_some_and(|u| u.starts_with("https://"))
+    }
+
+    /// Freezes a remote page if the host wants it paused; does nothing for the wallpaper's own.
+    fn freeze(&self) {
+        if !self.paused.get() || !self.is_remote() {
+            return;
+        }
+        self.view.set_is_muted(true);
+        run_unguarded(&self.view, &remote_media_js(true));
+        let this = self.clone();
+        self.view.snapshot(
+            SnapshotRegion::Visible,
+            SnapshotOptions::NONE,
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                if !this.paused.get() {
+                    return;
+                }
+                let still = result
+                    .ok()
+                    .and_then(|s| gtk::cairo::ImageSurface::try_from(s).ok());
+                // A view that is already hidden has nothing to snapshot; keep the older still.
+                if still.is_some() {
+                    *this.still.borrow_mut() = still;
+                }
+                this.view.hide();
+                this.window.queue_draw();
+            },
+        );
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.set(paused);
+        if paused {
+            self.freeze();
+        } else {
+            if !self.view.is_visible() {
+                self.view.show();
+                self.still.borrow_mut().take();
+            }
+            self.view.set_is_muted(self.muted.get());
+            run_unguarded(&self.view, &remote_media_js(false));
+        }
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.set(muted);
+        self.view
+            .set_is_muted(muted || (self.paused.get() && self.is_remote()));
+    }
+}
+
+/// Runs `js` in whatever page `view` shows; for scripts that carry no host data.
+fn run_unguarded(view: &webkit2gtk::WebView, js: &str) {
+    view.evaluate_javascript(js, None, None, gtk::gio::Cancellable::NONE, |_| {});
+}
+
 /// The monitor a Linux web wallpaper window is placed on.
 #[derive(Debug, Clone)]
 pub struct LinuxMonitorTarget {
@@ -133,6 +251,28 @@ fn logical_extent(physical: u32, dpi_scale: f32) -> i32 {
 fn shim_coordinate(physical: i32, physical_extent: u32, css_extent: i32, page_dpr: f64) -> i32 {
     let fraction = f64::from(physical) / f64::from(physical_extent.max(1));
     (fraction * f64::from(css_extent) * page_dpr).round() as i32
+}
+
+/// Assembles the preload script of a view. Every frame of a page can post to WebKit's message
+/// handler, so what our scripts send starts with `secret`, which only this closure holds: they get
+/// a private `__frameIpc` in place of `window.ipc`. `shim_js` must not contain `window.ipc` in
+/// its data (see [`hide_ipc_name`]).
+fn guarded_preload(secret: &str, shim_js: &str) -> String {
+    let scripts = format!("{}{HOST_PRELOAD_JS}{shim_js}", store::PRELOAD_JS)
+        .replace("window.ipc", "__frameIpc");
+    format!(
+        r#"const __frameIpc = (function() {{
+  const handler = window.webkit.messageHandlers.ipc;
+  const post = handler.postMessage.bind(handler);
+  return {{ postMessage: function(body) {{ post("{secret}" + body); }} }};
+}})();
+{scripts}"#
+    )
+}
+
+/// Spells `window.ipc` inside JSON data so that [`guarded_preload`] leaves it alone.
+fn hide_ipc_name(json: &str) -> String {
+    json.replace("window.ipc", "window\\u002eipc")
 }
 
 /// Parses one `window.ipc.postMessage` body from the shim.
@@ -169,6 +309,31 @@ fn parse_ipc_message(body: &str) -> Vec<WebIpcMessage> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// Returns the message our own script sent, if `raw` carries the view's `secret`.
+fn authentic_body<'a>(raw: &'a str, secret: &str) -> Option<&'a str> {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return None;
+    }
+    raw.strip_prefix(secret)
+}
+
+/// Consumes a `frameStorage` message; returns `false` for anything else.
+fn save_storage(store: Option<&Store>, body: &str) -> bool {
+    // Cheap test first: every other message is parsed by `parse_ipc_message`.
+    if !body.starts_with(r#"{"type":"frameStorage""#) {
+        return false;
+    }
+    let ops = serde_json::from_str::<Value>(body).ok();
+    if let Some(store) = store
+        && let Some(ops) = ops.as_ref().and_then(|v| v.get("ops")?.as_array())
+        && let Err(err) = store.apply(ops)
+    {
+        tracing::warn!(error = %err, "cannot save the wallpaper's localStorage");
+        eprintln!("Warning: cannot save the web wallpaper's localStorage: {err}");
+    }
+    true
 }
 
 /// Returns whether the top-level page may navigate to `uri`: the wallpaper's own `origin` (which
@@ -215,6 +380,7 @@ pub struct WebWallpaperView {
     _seed: webkit2gtk::WebView,
     _assets: Arc<AssetServer>,
     window: gtk::Window,
+    freezer: Freezer,
     /// Physical size of the monitor, the space cursor positions are in.
     width: Cell<u32>,
     height: Cell<u32>,
@@ -255,6 +421,7 @@ impl WebWallpaperView {
         if !entry_disk.is_file() {
             return Err(WebError::EntryNotFound(entry_disk));
         }
+        require_isolated_audio()?;
         init_gtk()?;
 
         let user_props = config
@@ -271,7 +438,7 @@ impl WebWallpaperView {
         }))
         .map_err(|e| WebError::Serialization(e.to_string()))?;
         let shim_js = build_preload_shim_js_with_options(
-            &user_json,
+            &hide_ipc_name(&user_json),
             &general_json,
             f32::from(config.render_scale_percent.clamp(50, 100)) / 100.0,
             !config.high_perf_gpu,
@@ -298,13 +465,16 @@ impl WebWallpaperView {
         }
 
         let origin = assets.origin();
+        let secret = random_token()
+            .map_err(|e| WebError::WebView(format!("cannot read random bytes: {e}")))?;
         let preload_js = only_on_origin(
             origin.trim_end_matches('/'),
-            &format!("{HOST_PRELOAD_JS}{shim_js}"),
+            &guarded_preload(&secret, &shim_js),
         );
         let page: Arc<PageState> = Arc::default();
         let page_sink = Arc::clone(&page);
         let ipc_origin = origin.clone();
+        let store = assets.store().cloned();
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::default();
         let ipc_sink = Arc::clone(&ipc_inbox);
@@ -323,16 +493,20 @@ impl WebWallpaperView {
                 if !req.uri().to_string().starts_with(&ipc_origin) {
                     return;
                 }
-                if page_sink.record(req.body()) {
+                let Some(body) = authentic_body(req.body(), &secret) else {
+                    return;
+                };
+                if page_sink.record(body) || save_storage(store.as_ref(), body) {
                     return;
                 }
                 if let Ok(mut guard) = ipc_sink.lock() {
-                    guard.extend(parse_ipc_message(req.body()));
+                    guard.extend(parse_ipc_message(body));
                 }
             })
             .build_gtk(&window)
             .map_err(|e| WebError::WebView(e.to_string()))?;
 
+        let freezer = Freezer::new(webview.webview(), window.clone(), config.muted);
         harden(
             &webview.webview(),
             &config,
@@ -340,6 +514,7 @@ impl WebWallpaperView {
             assets.entry_url(&config.entry_file),
             target.allow_web_redirects,
             Arc::clone(&page),
+            freezer.clone(),
         );
         webview
             .load_url(&assets.entry_url(&config.entry_file))
@@ -367,6 +542,7 @@ impl WebWallpaperView {
             _seed: seed,
             _assets: assets,
             window,
+            freezer,
             width: Cell::new(config.width.max(1)),
             height: Cell::new(config.height.max(1)),
             dpi_scale,
@@ -408,6 +584,7 @@ impl WebWallpaperView {
         }
         // Carries no host data, so it may also reach a redirected page to pause its audio.
         self.run_script(&pause_js(paused))?;
+        self.freezer.set_paused(paused);
         self.paused = paused;
         if !paused {
             self.needs_media_resync = true;
@@ -446,7 +623,7 @@ impl WebWallpaperView {
             return;
         }
         self.muted = muted;
-        self.webview.webview().set_is_muted(muted);
+        self.freezer.set_muted(muted);
         let _ = self.eval(&format!(
             "window.__frameBridge && window.__frameBridge.setMuted({muted});"
         ));
@@ -674,6 +851,7 @@ fn harden(
     entry_url: String,
     allow_redirects: bool,
     page: Arc<PageState>,
+    freezer: Freezer,
 ) {
     if let Some(settings) = WebViewExt::settings(view) {
         settings.set_allow_file_access_from_file_urls(false);
@@ -738,6 +916,8 @@ fn harden(
         } else if event == LoadEvent::Finished && uri.starts_with("https://") {
             // A remote page cannot report over IPC.
             page.presented.store(true, Ordering::Release);
+            // A redirect that lands while the host has paused.
+            freezer.freeze();
         }
     });
     let crashes = Rc::new(Cell::new(0u32));
@@ -755,6 +935,24 @@ fn harden(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_messages_with_the_secret_count() {
+        assert_eq!(authentic_body("abc{}", "abc"), Some("{}"));
+        assert_eq!(authentic_body("{}", "abc"), None);
+        let shim = build_preload_shim_js_with_options(
+            &hide_ipc_name(r#"{"p":{"value":"window.ipc"}}"#),
+            "{}",
+            1.0,
+            true,
+        );
+        let preload = guarded_preload("abc", &shim);
+        // Only the captured handler posts, and the property text is left as it was.
+        assert_eq!(preload.matches("window.ipc").count(), 0);
+        assert!(preload.contains(r"window\u002eipc"));
+        assert_eq!(preload.matches("\"abc\"").count(), 1);
+        assert!(!HOST_PRELOAD_JS.contains("abc"));
+    }
 
     #[test]
     fn logical_extent_divides_by_the_scale() {

@@ -143,6 +143,32 @@ fn descendants(name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// CPU time of every process below this one, in percent of a core over three seconds.
+fn web_cpu(view: &mut WebWallpaperView) -> f64 {
+    let ticks = || -> u64 {
+        descendants("")
+            .iter()
+            .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+            .filter_map(|stat| {
+                let fields: Vec<u64> = stat
+                    .rsplit_once(") ")?
+                    .1
+                    .split(' ')
+                    .skip(11)
+                    .take(2)
+                    .filter_map(|f| f.parse().ok())
+                    .collect();
+                Some(fields.iter().sum::<u64>())
+            })
+            .sum()
+    };
+    run(view, 1000);
+    let before = ticks();
+    run(view, 3000);
+    // `USER_HZ` is 100 on Linux.
+    ticks().saturating_sub(before) as f64 / 3.0
+}
+
 fn media_plays_and_seeks(view: &mut WebWallpaperView) {
     for id in ["v", "a"] {
         let element = format!("document.getElementById('{id}')");
@@ -214,6 +240,54 @@ fn assert_restored(view: &mut WebWallpaperView, what: &str) {
     println!("{what}: pause and properties restored");
 }
 
+/// The host's `localStorage` behaves like the native one.
+fn storage_behaves(view: &mut WebWallpaperView) {
+    let checks = "(() => { const s = localStorage; s.clear(); s.a = 1; s.setItem('b', 2); \
+        const keys = Object.keys(s).join(); const out = [window.__frameStorage, s instanceof Storage, \
+        s.a, s.getItem('b'), s.length, keys, 'a' in s, s.key(0), s.getItem('none')]; delete s.a; \
+        s.removeItem('b'); out.push(s.length); s.setItem('secret', 'from-a'); \
+        try { s.setItem('big', 'x'.repeat(6e6)); } catch (e) { out.push(e.name); } return out; })()";
+    assert_eq!(
+        query(view, checks),
+        r#"[true,true,"1","2",2,"a,b",true,"a",null,0,"QuotaExceededError"]"#
+    );
+    println!("localStorage: the host's store behaves like Storage");
+}
+
+/// A cross-origin frame reaches WebKit's message handler directly; nothing it says may count.
+fn hostile_frame_is_refused(view: &mut WebWallpaperView, remote: &str) {
+    view.webview
+        .webview()
+        .website_data_manager()
+        .expect("data manager")
+        .set_tls_errors_policy(TLSErrorsPolicy::Ignore);
+    let dpr = view.page.dpr_milli.load(Ordering::Acquire);
+    query(
+        view,
+        &format!(
+            "window.answer = 'none'; addEventListener('message', e => window.answer = e.data); \
+             const f = document.createElement('iframe'); f.src = '{remote}?hostile'; \
+             document.body.appendChild(f); localStorage.setItem('own', 'write'); 0"
+        ),
+    );
+    run(view, 2000);
+    assert_eq!(
+        query(view, "window.answer"),
+        "\"posted\"",
+        "the frame did not run"
+    );
+    let store = view._assets.store().expect("store").json();
+    assert!(store.contains("\"own\":\"write\""), "{store}");
+    assert!(!store.contains("hostile"), "a frame wrote storage: {store}");
+    assert!(!view.wants_media(), "a frame used the wallpaper IPC");
+    assert_eq!(
+        view.page.dpr_milli.load(Ordering::Acquire),
+        dpr,
+        "a frame set the dpr"
+    );
+    println!("hostile frame: refused, the page's own write kept");
+}
+
 #[test]
 #[ignore = "needs linux/scripts/web-live-test.sh (headless compositor and HTTPS page)"]
 fn web_view_against_a_live_compositor() {
@@ -272,6 +346,8 @@ fn web_view_against_a_live_compositor() {
     // Storage is per folder, shared by that folder's views, and persists.
     let origin_a = a._assets.origin();
     query(&mut a, "localStorage.setItem('secret', 'from-a'); 0");
+    run(&mut a, 200);
+    storage_behaves(&mut a);
     let mut a2 = view(&root_a, false);
     run(&mut a2, 1500);
     assert_eq!(
@@ -294,6 +370,8 @@ fn web_view_against_a_live_compositor() {
     run(&mut b, 700);
     assert_eq!(query(&mut b, "window.r"), "\"refused\"");
     drop(b);
+
+    hostile_frame_is_refused(&mut a, &remote);
 
     // Redirects off: the page stays.
     query(&mut a, &format!("location.href = '{remote}'; 0"));
@@ -345,5 +423,38 @@ fn web_view_against_a_live_compositor() {
     );
     assert_eq!(query(&mut c, "window.assetResult"), "\"refused\"");
     assert!(!c.wants_media(), "the remote page used the wallpaper IPC");
-    println!("redirects on: {url}: no bridge data, no IPC, assets refused");
+    assert_eq!(query(&mut c, "window.storageResult"), "\"refused\"");
+    let store = c._assets.store().expect("store").json();
+    assert!(
+        !store.contains("remote"),
+        "a website wrote storage: {store}"
+    );
+    println!("redirects on: {url}: no bridge data, no IPC, assets and storage refused");
+
+    // A remote page has no shim: pausing hides its view and shows a still.
+    let frames = |c: &mut WebWallpaperView| {
+        run(c, 500);
+        let before = number(c, "window.frameCount");
+        run(c, 1000);
+        number(c, "window.frameCount") - before
+    };
+    assert!(frames(&mut c) > 10.0);
+    let visible = web_cpu(&mut c);
+    // What pausing did before: a script the remote page has no shim for.
+    c.run_script(&pause_js(true)).expect("script");
+    let script_only = web_cpu(&mut c);
+    c.run_script(&pause_js(false)).expect("script");
+    c.set_paused(true).expect("pause");
+    let frozen = web_cpu(&mut c);
+    println!(
+        "remote page CPU: {visible:.0}% visible, {script_only:.0}% script pause, {frozen:.0}% frozen"
+    );
+    let paused = frames(&mut c);
+    assert!(paused <= 1.0, "{paused} frames while paused");
+    assert!(!c.webview.webview().is_visible());
+    assert!(c.freezer.still.borrow().is_some(), "no still to show");
+    c.set_paused(false).expect("resume");
+    assert!(frames(&mut c) > 10.0, "did not resume");
+    assert!(c.webview.webview().is_visible());
+    println!("redirected page: frozen while paused, animating again after");
 }

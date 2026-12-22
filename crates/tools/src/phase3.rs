@@ -28,6 +28,11 @@ use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, pa
 
 /// `frame-tools run-web <web-dir-or-html> [options]`
 pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
+    // SAFETY: a worker runs one command and has started no thread yet.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        frame_web::isolate_audio_streams();
+    }
     let input = args
         .first()
         .filter(|a| !a.starts_with("--"))
@@ -122,7 +127,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         start_hidden: ready_event.is_some(),
         span_all_monitors: span_all,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::host_error(e, parse_str_flag(flag_args, "--monitor")))?;
 
     let muted = has_flag(flag_args, "--mute") || synthetic;
     let render_scale_percent = saved_settings.render_scale_percent;
@@ -198,6 +203,11 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
 /// Live WebView2 smoke test on `Synthetic24h2Host` verifying `https://frame.localhost/`,
 /// preload shim injection, `domReady` IPC, audio/media/property dispatch, and clean teardown.
 pub fn cmd_test_web_shim(args: &[String]) -> Result<(), String> {
+    // SAFETY: a worker runs one command and has started no thread yet.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        frame_web::isolate_audio_streams();
+    }
     let seconds = parse_u64_flag(args, "--seconds", 3);
     #[cfg(windows)]
     let tmp = std::env::temp_dir().join("frame_rust_web_shim_smoke");
@@ -437,6 +447,14 @@ fn wait_until_presented(
     eprintln!("Web wallpaper not presented yet; signalling ready anyway.");
 }
 
+/// Longest one wait lasts while every monitor is paused; a pause signal ends it early.
+#[cfg(windows)]
+const PAUSED_WAIT_MS: u32 = 500;
+/// On Linux the wait cannot see pause signals, so it is short: the rate at which the host's own
+/// paused wait already wakes.
+#[cfg(target_os = "linux")]
+const PAUSED_WAIT_MS: u32 = 50;
+
 /// Waits for host events or `timeout_ms`.
 #[cfg(windows)]
 fn wait_for_events(host: &DesktopHost, timeout_ms: u32) {
@@ -616,7 +634,7 @@ fn run_web_event_loop(
                     }
                     frame_desktop_host::trim_process_tree_working_sets();
                 }
-                wait_for_events(host, 500);
+                wait_for_events(host, PAUSED_WAIT_MS);
                 next_tick = Instant::now();
                 continue;
             }

@@ -23,13 +23,39 @@ trap cleanup EXIT
 mkdir "$WORK/site"
 cat >"$WORK/site/remote.html" <<'HTML'
 <!doctype html><title>remote</title><body style="background:#a40">remote page<script>
+if (location.search === "?hostile") {
+  const say = m => window.webkit.messageHandlers.ipc.postMessage(JSON.stringify(m));
+  say({ type: "frameStorage", ops: [["hostile", "1"]] });
+  say({ type: "listenerRegistered", kind: "media" });
+  say({ type: "frameHost", dpr: 7 });
+  parent.postMessage("posted", "*");
+}
 window.leaked = false;
+window.frameCount = 0;
+const canvas = document.createElement("canvas");
+canvas.width = 1920; canvas.height = 1080;
+document.addEventListener("DOMContentLoaded", () => document.body.appendChild(canvas));
+(function tick() {
+  const g = canvas.getContext("2d");
+  for (let i = 0; i < 300; i++) {
+    g.fillStyle = "hsl(" + (i * 7 + window.frameCount) % 360 + " 80% 50%)";
+    g.fillRect(Math.random() * 1920, Math.random() * 1080, 120, 120);
+  }
+  window.frameCount++; requestAnimationFrame(tick);
+})();
 window.__frameBridge = {
   dispatchAudio() { window.leaked = true; },
   applyUserProperties() { window.leaked = true; },
   setMuted() {}, setPaused() {}
 };
 window.ipc && window.ipc.postMessage(JSON.stringify({ type: "listenerRegistered", kind: "media" }));
+window.webkit.messageHandlers.ipc.postMessage(
+  JSON.stringify({ type: "frameStorage", ops: [["remote", "1"]] }));
+window.storageResult = "pending";
+fetch(new URL("/__frame_storage", new URLSearchParams(location.search).get("asset")),
+    { credentials: "include" })
+  .then(r => window.storageResult = r.ok ? "LEAK" : "refused",
+    () => window.storageResult = "refused");
 window.assetResult = "pending";
 fetch(new URLSearchParams(location.search).get("asset"), { credentials: "include" })
   .then(r => window.assetResult = r.ok ? "LEAK" : "refused", () => window.assetResult = "refused");
@@ -56,6 +82,7 @@ cd "$REPO"
 BIN="$(cargo test --locked -p frame-web --lib --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p')"
 "$SCRIPTS/headless-gnome.sh" start "$NAME" >/dev/null
 "$SCRIPTS/headless-gnome.sh" run "$NAME" -- env \
+    PULSE_PROP=state.restore-props=false \
     FRAME_WEB_TEST_VIDEO="$VIDEO" FRAME_WEB_TEST_DIR="$WORK/wallpapers" \
     FRAME_WEB_TEST_HTTPS="https://127.0.0.1:$(cat "$WORK/port")/remote.html" \
     "$REPO/${BIN#"$REPO/"}" --ignored --nocapture web_view_against_a_live_compositor
