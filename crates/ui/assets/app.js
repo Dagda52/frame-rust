@@ -114,13 +114,6 @@
     const root = document.documentElement;
     if (platform !== "linux" || root.dataset.platform === "linux") return;
     root.dataset.platform = "linux";
-    // Still images (played through libmpv) and loose GIF files are library types of their own;
-    // without them they are counted but filtered out.
-    for (const type of ["GIF", "Image"]) {
-      LIB_TYPES.push(type);
-      state.libFilters.types.add(type);
-    }
-    buildFilterDrawers();
     for (const chip of document.querySelectorAll("#app-rule-chips .quick-chip")) {
       // OBS is `obs64.exe` on Windows but `obs` here.
       chip.dataset.quickExe = chip.dataset.quickExe.replace(/\.exe$/i, "").toLowerCase()
@@ -291,7 +284,9 @@
   }
 
   const WE_TYPES = ["Scene", "Video", "Web", "Application"];
-  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D"];
+  // Still images and loose GIF files are library types of their own; without them they are counted
+  // but filtered out.
+  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "GIF", "Image"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
@@ -529,6 +524,8 @@
 
   function normPath(p) {
     if (!p) return "";
+    // Linux paths are case-sensitive and may contain a backslash: match `normalize_wallpaper_key`.
+    if (document.documentElement.dataset.platform === "linux") return p.replace(/\/+$/, "") || "/";
     return p.trim().replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
   }
 
@@ -1678,7 +1675,23 @@
     document.getElementById("nav-fav-count").textContent = String(favCount);
   }
 
+  /** Cross-fades the window backdrop to a blurred still of the running wallpaper. */
+  function renderBackdrop() {
+    const active = normPath(state.status.activePath);
+    const wp = (active && state.library.find((w) => w.normKey === active))
+      || state.library.find((w) => w.key === state.selectedKey);
+    const url = (wp && (wp.previewThumbUrl || wp.previewUrl)) || "";
+    const layers = document.querySelectorAll("#app-backdrop i");
+    if (layers.length !== 2 || state.backdropUrl === url) return;
+    state.backdropUrl = url;
+    const next = layers[0].classList.contains("is-on") ? 1 : 0;
+    if (url) layers[next].style.backgroundImage = `url("${url}")`;
+    layers[next].classList.toggle("is-on", Boolean(url));
+    layers[1 - next].classList.remove("is-on");
+  }
+
   function renderTopLiveStatus() {
+    renderBackdrop();
     const dot = document.getElementById("status-dot");
     const title = document.getElementById("live-title");
     const meta = document.getElementById("live-meta");
@@ -1822,8 +1835,11 @@
     footer.className = "wp-card-footer";
     const liveDot = document.createElement("span");
     liveDot.className = "card-live-dot";
-    liveDot.hidden = true;
-    footer.appendChild(liveDot);
+    const livePill = document.createElement("div");
+    livePill.className = "wp-card-live";
+    livePill.hidden = true;
+    livePill.append(liveDot, document.createElement("span"));
+    card.appendChild(livePill);
     const titleEl = document.createElement("div");
     titleEl.className = "wp-card-title";
     footer.appendChild(titleEl);
@@ -1902,6 +1918,13 @@
     return card;
   }
 
+  // Line icons for tiles whose wallpaper has no preview picture.
+  const TYPE_ICONS = Object.fromEntries(Object.entries({
+    Scene: '<path d="M8 1.8L14 5L8 8.2L2 5L8 1.8Z"/><path d="M2 8L8 11.2L14 8"/><path d="M2 11L8 14.2L14 11"/>',
+    Web: '<circle cx="8" cy="8" r="6"/><path d="M2 8H14M8 2C10.4 4.4 10.4 11.6 8 14C5.6 11.6 5.6 4.4 8 2Z"/>',
+    Live2D: '<circle cx="8" cy="5.4" r="2.9"/><path d="M2.8 14C3.4 11 5.4 9.8 8 9.8C10.6 9.8 12.6 11 13.2 14"/>',
+  }).map(([type, body]) => [type, `<svg width="26" height="26" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`]));
+
   function syncWallpaperCard(card, wp, activeNorm) {
     card._wpData = wp;
     const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
@@ -1942,7 +1965,8 @@
       mediaSlot.innerHTML = "";
       const ph = document.createElement("div");
       ph.className = "wp-card-placeholder";
-      ph.textContent = typeLabel(wp.wallpaperType);
+      ph.innerHTML = TYPE_ICONS[wp.wallpaperType] || TYPE_ICONS.Scene;
+      ph.append(typeLabel(wp.wallpaperType));
       mediaSlot.appendChild(ph);
       card._refs.img = null;
       card._refs.thumbUrl = null;
@@ -1956,8 +1980,11 @@
       : t("inspector.addFavorite", "Add to Favorites");
 
     const isLive = Boolean(activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped");
-    liveDot.hidden = !isLive;
     liveDot.className = "card-live-dot" + (state.status.paused ? " is-paused" : "");
+    liveDot.parentElement.hidden = !isLive;
+    liveDot.nextElementSibling.textContent = state.status.paused
+      ? t("status.paused", "Paused")
+      : t("library.playing", "Playing");
     if (titleEl.textContent !== wp.title) {
       titleEl.textContent = wp.title;
     }
