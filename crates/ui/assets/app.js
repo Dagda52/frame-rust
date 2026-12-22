@@ -30,6 +30,7 @@
     Workshop: "source.workshop",
     "WE Preset": "source.wePreset",
     Custom: "source.custom",
+    Imported: "source.imported",
   };
   const RATING_KEYS = {
     Everyone: "rating.everyone",
@@ -2365,6 +2366,14 @@
     Live2D: '<circle cx="8" cy="5.4" r="2.9"/><path d="M2.8 14C3.4 11 5.4 9.8 8 9.8C10.6 9.8 12.6 11 13.2 14"/>',
   }).map(([type, body]) => [type, `<svg width="26" height="26" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`]));
 
+  function typePlaceholder(type) {
+    const ph = document.createElement("div");
+    ph.className = "wp-card-placeholder";
+    ph.innerHTML = TYPE_ICONS[type] || TYPE_ICONS.Scene;
+    ph.append(typeLabel(type));
+    return ph;
+  }
+
   function syncWallpaperCard(card, wp) {
     card._wpData = wp;
     const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
@@ -2389,6 +2398,10 @@
                 img.src = `${staticUrl}${sep}r=${Date.now()}`;
               }
             }, 1200);
+          } else if (card._refs.img === img) {
+            // No picture can be made of it: show the tile of its type, not a broken image.
+            mediaSlot.replaceChildren(typePlaceholder(card._wpData.wallpaperType));
+            card._refs.img = null;
           }
         });
         img.src = staticUrl;
@@ -2403,11 +2416,7 @@
     } else if (card._refs.placeholderType !== wp.wallpaperType || card._refs.thumbUrl !== null) {
       if (hoveredAnimCard === card) stopHoverAnimation(card);
       mediaSlot.innerHTML = "";
-      const ph = document.createElement("div");
-      ph.className = "wp-card-placeholder";
-      ph.innerHTML = TYPE_ICONS[wp.wallpaperType] || TYPE_ICONS.Scene;
-      ph.append(typeLabel(wp.wallpaperType));
-      mediaSlot.appendChild(ph);
+      mediaSlot.appendChild(typePlaceholder(wp.wallpaperType));
       card._refs.img = null;
       card._refs.thumbUrl = null;
       card._refs.previewUrl = null;
@@ -4514,8 +4523,9 @@
     const locateAssetsBtn = document.getElementById("btn-locate-we-assets");
     if (locateAssetsBtn) {
       locateAssetsBtn.addEventListener("click", () => {
+        state.settingsTab = "system";
+        renderSettingsTab();
         switchView("settings");
-        switchSettingsTab("general");
       });
     }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
@@ -4596,7 +4606,11 @@
           if (state.view !== "installed" && state.view !== "favorites") switchView("installed");
           searchInp.focus();
         }
-      } else if (e.key === " " && !typing && state.status.activePath) {
+      } else if ((e.key === "Enter" || e.key === " ") && e.target.matches(".wp-card")) {
+        // A focused card answers the keyboard like the button it looks like.
+        e.preventDefault();
+        e.target.click();
+      } else if (e.key === " " && !typing && !e.defaultPrevented && !e.target.closest("button, a, summary") && state.status.activePath) {
         e.preventDefault();
         post({ cmd: "togglePause" });
       }

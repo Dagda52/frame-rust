@@ -32,7 +32,7 @@ use serde_json::Value;
 
 #[cfg(target_os = "linux")]
 use crate::linux::process::{ProcessGroupGuard as OwnedJobObject, resolve_worker_executable};
-use crate::sources::{download_youtube_thumbnail_bytes, external_downloads_dir};
+use crate::sources::{EmptyFolderGuard, download_youtube_thumbnail_bytes, external_downloads_dir};
 #[cfg(windows)]
 use crate::supervisor::{OwnedJobObject, resolve_worker_executable};
 
@@ -388,6 +388,7 @@ where
         crate::linux::process::remove_stale_download_folders(&external_downloads_dir());
 
         let target_dir = external_downloads_dir().join(&parsed.folder_slug);
+        let _empty_folder = EmptyFolderGuard(target_dir.clone());
         let stage_dir = target_dir.join(format!("tmp-{}", std::process::id()));
         if stage_dir.exists() {
             let _ = fs::remove_dir_all(&stage_dir);
@@ -972,12 +973,12 @@ fn summarize_ytdlp_error(stderr: &str) -> String {
     if low.contains("video unavailable") || low.contains("removed") {
         return "This YouTube video is unavailable or has been removed.".to_string();
     }
+    if low.contains("confirm your age") {
+        return "Age-restricted videos require sign-in and are not supported.".to_string();
+    }
     if low.contains("sign in to confirm") || low.contains("bot") {
         return "YouTube requested bot verification. Try again later or update your external yt-dlp."
             .to_string();
-    }
-    if low.contains("age") && low.contains("confirm") {
-        return "Age-restricted videos require sign-in and are not supported.".to_string();
     }
     if last_err.is_empty() {
         return "yt-dlp failed. Make sure yt-dlp is up to date and the URL is accessible."
@@ -1056,5 +1057,9 @@ mod tests {
                 .contains("bot verification")
         );
         assert!(summarize_ytdlp_error("ERROR: Video unavailable").contains("unavailable"));
+        assert!(
+            summarize_ytdlp_error("ERROR: [youtube] x: Sign in to confirm your age. This video")
+                .contains("Age-restricted")
+        );
     }
 }

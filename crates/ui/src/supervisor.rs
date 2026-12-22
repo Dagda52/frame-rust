@@ -302,7 +302,7 @@ impl WallpaperSupervisor {
                 .to_string()
         });
 
-        self.paused = false;
+        let was_paused = std::mem::replace(&mut self.paused, false);
         self.last_error = None;
 
         #[cfg(target_os = "linux")]
@@ -334,6 +334,11 @@ impl WallpaperSupervisor {
             }
         }
         self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed_bytes);
+
+        // Applying ends the pause, so the other displays get their wallpapers back too.
+        if was_paused && let Err(err) = self.start_paused_slots(settings) {
+            tracing::warn!("could not resume the other displays: {err}");
+        }
 
         // Only attach an overlap ready-event when there is at least one previous worker to retire.
         let (event_name, mut ready_event) = if old_children.is_empty() && split.is_none() {
@@ -512,6 +517,14 @@ impl WallpaperSupervisor {
         (!self.halted).then(|| self.workers.keys().cloned().collect())
     }
 
+    /// The wallpaper of the one worker that covers all displays, if that is what runs.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn shared_wallpaper(&self) -> Option<&Path> {
+        let slot = self.workers.get("default")?;
+        Some(&slot.wallpaper_path)
+    }
+
     /// Pauses or resumes all active wallpapers (stopping workers while paused for guaranteed 0% GPU).
     pub fn set_paused(&mut self, paused: bool, settings: &AppSettings) -> Result<(), String> {
         if self.paused == paused {
@@ -523,20 +536,25 @@ impl WallpaperSupervisor {
             Ok(())
         } else {
             self.last_error = None;
-            let keys: Vec<String> = self.workers.keys().cloned().collect();
-            for key in keys {
-                let path = self.workers[&key].wallpaper_path.clone();
-                let quiet = self.has_sound(&path, &key);
-                let (child, telemetry) =
-                    self.spawn_worker_process(&key, &path, settings, None, quiet)?;
-                if let Some(slot) = self.workers.get_mut(&key) {
-                    slot.child = Some(child);
-                    slot.telemetry = telemetry;
-                    slot.quiet = quiet;
-                }
-            }
-            Ok(())
+            self.start_paused_slots(settings)
         }
+    }
+
+    /// Starts a worker for every slot whose worker was stopped by the pause.
+    fn start_paused_slots(&mut self, settings: &AppSettings) -> Result<(), String> {
+        let keys: Vec<String> = self.workers.keys().cloned().collect();
+        for key in keys {
+            let path = self.workers[&key].wallpaper_path.clone();
+            let quiet = self.has_sound(&path, &key);
+            let (child, telemetry) =
+                self.spawn_worker_process(&key, &path, settings, None, quiet)?;
+            if let Some(slot) = self.workers.get_mut(&key) {
+                slot.child = Some(child);
+                slot.telemetry = telemetry;
+                slot.quiet = quiet;
+            }
+        }
+        Ok(())
     }
 
     /// Stops a single per-monitor worker if active (used when rescoping the default display).
@@ -550,6 +568,26 @@ impl WallpaperSupervisor {
                 terminate_child(child);
             }
         }
+    }
+
+    /// Stops the workers showing `normalized_key` and returns their monitor keys. Other displays
+    /// keep their wallpapers.
+    pub fn stop_wallpaper(&mut self, normalized_key: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .workers
+            .iter()
+            .filter(|(_, slot)| {
+                frame_scene::normalize_wallpaper_key(&slot.wallpaper_path) == normalized_key
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.stop_monitor(key);
+        }
+        if !keys.is_empty() && self.workers.is_empty() {
+            self.stop();
+        }
+        keys
     }
 
     /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
@@ -972,8 +1010,11 @@ impl WallpaperSupervisor {
             let r = &mut self.retiring[idx];
             let gone = |key: &str| self.workers.get(key).is_none_or(|s| s.child.is_none());
             let replacement_gone = r.heirs.is_empty() && gone(&r.monitor_key);
+            let split = !r.heirs.is_empty();
+            // An heir given another wallpaper before it painted never signals; the one after it did.
+            r.heirs.retain(|(key, _)| !ready_keys.contains(key));
             // Every heir has to be done: painted, or no longer running.
-            let heirs_ready = !r.heirs.is_empty()
+            let heirs_ready = split
                 && r.heirs.iter().all(|(key, event)| {
                     gone(key) || event.as_ref().is_some_and(OwnedNamedEvent::is_signaled)
                 });
@@ -1658,6 +1699,39 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_split_waits_for_the_newest_wallpaper_of_each_display() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.workers.get_mut("default").expect("slot").child = Some(idle_child());
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        for key in ["D1", "D2", "D3"] {
+            sup.workers.get_mut(key).expect("slot").child = Some(idle_child());
+        }
+        sup.apply_with_monitors("D2", "/c".into(), None, &settings, &three())
+            .expect("apply D2 again");
+        sup.workers.get_mut("D2").expect("slot").child = Some(idle_child());
+        let name =
+            |key: &str| format!("Local\\frame-rust-test-newest-{}-{key}", std::process::id());
+        for r in &mut sup.retiring {
+            if r.heirs.is_empty() {
+                r.ready_event = OwnedNamedEvent::create(&name("D2"));
+            }
+            for (key, event) in &mut r.heirs {
+                // The first worker of D2 was displaced before it painted.
+                let owner = if key == "D2" { "gone" } else { key.as_str() };
+                *event = OwnedNamedEvent::create(&name(owner));
+            }
+        }
+        for key in ["D2", "D1", "D3"] {
+            assert!(retiring_keys(&sup).contains(&"default"));
+            frame_desktop_host::signal_named_event(&name(key));
+            sup.poll_retiring();
+        }
+        assert!(sup.retiring.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn one_display_given_the_same_wallpaper_adds_no_workers() {
         let (mut sup, settings) = supervisor_on_all_displays();
         sup.apply_with_monitors("D2", "/a".into(), None, &settings, &three())
@@ -1679,6 +1753,34 @@ mod tests {
         sup.apply_with_monitors("default", "/a".into(), None, &settings, &three())
             .expect("apply all");
         assert_eq!(audible(&sup, "/a"), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn applying_on_one_display_while_paused_resumes_the_others() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        sup.set_paused(true, &settings).expect("pause");
+        sup.apply_with_monitors("D2", "/c".into(), None, &settings, &three())
+            .expect("apply while paused");
+        assert!(!sup.is_paused());
+        assert_eq!(shown(&sup), [("D1", "/a"), ("D2", "/c"), ("D3", "/a")]);
+        assert!(sup.workers.values().all(|slot| slot.child.is_some()));
+        assert_eq!(audible(&sup, "/a"), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_one_wallpaper_leaves_the_other_displays_running() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        assert_eq!(sup.stop_wallpaper("/b"), ["D2"]);
+        assert_eq!(shown(&sup), [("D1", "/a"), ("D3", "/a")]);
+        assert!(sup.stop_wallpaper("/b").is_empty());
+        assert_eq!(sup.stop_wallpaper("/a"), ["D1", "D3"]);
+        assert_eq!(sup.worker_keys(), None);
     }
 
     #[cfg(target_os = "linux")]

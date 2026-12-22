@@ -729,6 +729,10 @@ html, body {
   transition: border-color 90ms ease;
 }
 
+/* With `min-height: 0` WebKitGTK keeps the old row heights when the columns change width, and the
+   cards overlap at narrow windows, after a resize or beside the open filter drawer. */
+:root[data-platform="linux"] .wp-card { min-height: auto; }
+
 .wp-card:hover { border-color: var(--stroke-strong); }
 .wp-card.is-selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .wp-card-media-slot { position: absolute; inset: 0; overflow: hidden; }
@@ -941,6 +945,9 @@ html, body {
 .win-setting-card.is-column { flex-direction: column; align-items: stretch; gap: 10px; }
 .setting-row-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 .setting-lead { display: flex; align-items: center; gap: 14px; }
+#view-music .setting-lead { flex-direction: column; align-items: flex-start; gap: 2px; }
+#view-music .setting-lead > strong { font-size: 13.5px; font-weight: 400; color: var(--text-primary); }
+#view-music .setting-lead > span { font-size: 12px; color: var(--text-tertiary); }
 .setting-ico { color: var(--text-secondary); flex-shrink: 0; }
 .setting-title { font-size: 13.5px; color: var(--text-primary); }
 .setting-desc { font-size: 12px; color: var(--text-tertiary); }
@@ -2312,6 +2319,10 @@ html, body {
   .util-tab span { display: none; }
   .util-tab { padding: 0 8px; }
   .settings-subtab { flex: 1 1 calc(50% - 6px); }
+  .page-head-row, .page-head-row .header-actions, .action-buttons { flex-wrap: wrap; }
+  .action-buttons #btn-apply { flex-basis: 100%; }
+  .action-buttons #btn-stop { flex: 1; }
+  .header-update-pill #header-update-label { display: none; }
   .rule-add-row { flex-wrap: wrap; }
 }
 
