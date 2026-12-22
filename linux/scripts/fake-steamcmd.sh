@@ -49,6 +49,7 @@ case $mode in
         # Like steamcmd.sh, wait for a child that does the work.
         sleep 60 &
         echo $! >"$dir/../$id.pid"
+        echo $$ >"$dir/../$id.group"
         wait ;;
     strange) printf '\033[1m\377\376 ??? Success.\r\nSuccess. Downloaded item 999 \n'; exit 42 ;;
 esac

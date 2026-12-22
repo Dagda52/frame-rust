@@ -279,6 +279,13 @@ pub fn stop_running() {
     }
 }
 
+/// The run has ended: its process ID may be given to another program, so it must not be kept for
+/// [`stop_running`].
+#[cfg(target_os = "linux")]
+fn forget_group() {
+    GROUP.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
+}
+
 /// `steamcmd.sh` runs the real program as its child, so the whole group has to go.
 #[cfg(target_os = "linux")]
 fn kill_group(pid: u32) {
@@ -678,6 +685,8 @@ fn run(
                     kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    forget_group();
                     return Err("Steam took too long to answer".to_string());
                 }
             }
@@ -688,9 +697,7 @@ fn run(
             std::thread::sleep(Duration::from_millis(300));
         }
         #[cfg(target_os = "linux")]
-        {
-            GROUP.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
-        }
+        forget_group();
         let output = fs::read(log_path).unwrap_or_default();
         match read_outcome(&String::from_utf8_lossy(&output), id) {
             Outcome::Done => return Ok(()),
@@ -1269,6 +1276,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
         assert!(stat.is_empty() || stat.contains(") Z "), "{stat}");
+        // `stop_running` must not find it either: the number may belong to another program by now.
+        let group =
+            fs::read_to_string(root.join("private/steamcmd-staging/4.group")).expect("group");
+        let kept = GROUP.lock().unwrap_or_else(PoisonError::into_inner).0;
+        assert_ne!(
+            kept.map(|pid| pid.to_string()).as_deref(),
+            Some(group.trim())
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
