@@ -74,7 +74,11 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     linux::init_logging();
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Lossy, so that a file name that is not Unicode is reported as missing instead of a panic.
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
     let result = match cmd {
