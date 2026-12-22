@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 use std::ffi::c_void;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
