@@ -244,6 +244,14 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
     pub start_with_windows: bool,
+    /// Match the static Windows desktop wallpaper to a still of the active live wallpaper
+    /// (per-monitor via `IDesktopWallpaper`, restoring the original when disabled; default `false`).
+    #[serde(default)]
+    pub sync_windows_wallpaper: bool,
+    /// Match the Windows lock screen image to a still of the active live wallpaper
+    /// (via `Windows.System.UserProfile.LockScreen`, restoring the original when disabled; default `false`).
+    #[serde(default)]
+    pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -320,6 +328,8 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             close_to_tray: true,
             start_with_windows: false,
+            sync_windows_wallpaper: false,
+            sync_windows_lockscreen: false,
             check_for_updates: true,
             onboarding_completed: false,
             workshop_notice_dismissed: false,

@@ -183,6 +183,12 @@ pub enum UiRequest {
         close_to_tray: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
         /// Automatically check GitHub Releases for updates on startup.
         #[serde(default)]
         check_for_updates: Option<bool>,
@@ -670,6 +676,10 @@ pub struct UiSettingsDto {
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
+    /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+    pub sync_windows_wallpaper: bool,
+    /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+    pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer versions on startup.
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -719,6 +729,8 @@ impl From<&AppSettings> for UiSettingsDto {
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
+            sync_windows_wallpaper: s.sync_windows_wallpaper,
+            sync_windows_lockscreen: s.sync_windows_lockscreen,
             check_for_updates: s.check_for_updates,
             onboarding_completed: s.onboarding_completed,
             workshop_notice_dismissed: s.workshop_notice_dismissed,

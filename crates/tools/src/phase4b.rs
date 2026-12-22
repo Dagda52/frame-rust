@@ -59,6 +59,8 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let demo_media = has_flag(args, "--demo-media");
     let demo_click = has_flag(args, "--demo-click");
     let demo_pointer_move = has_flag(args, "--demo-pointer-move");
+    let skip_text = has_flag(args, "--skip-text");
+    let use_saved_props = has_flag(args, "--use-saved-props");
 
     let cfg = GpuContextConfig {
         #[cfg(windows)]
@@ -86,9 +88,33 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             assets = assets.with_user_property_overrides(preset_ov);
         }
     }
+    let mut quality = SceneQualityConfig {
+        skip_text,
+        ..SceneQualityConfig::default()
+    };
+    if use_saved_props {
+        let saved_settings =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+                .unwrap_or_default();
+        let mut overrides = saved_settings.property_overrides_for_path(&scene_path);
+        if let Some(ref pdir) = preset_dir {
+            overrides.extend(saved_settings.property_overrides_for_path(pdir));
+        }
+        if !overrides.is_empty() {
+            assets = assets.with_user_property_overrides(overrides);
+        }
+        let disp =
+            saved_settings.display_override_for_path(preset_dir.as_deref().unwrap_or(&scene_path));
+        quality.alignment = SceneAlignment::parse(&disp.alignment);
+    }
     let t0 = Instant::now();
-    let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
-        .map_err(|e| e.to_string())?;
+    let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+        &gpu,
+        &assets,
+        Some((width, height)),
+        quality,
+    )
+    .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();

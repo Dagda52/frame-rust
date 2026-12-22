@@ -340,7 +340,7 @@ fn extract_video_frame_shell(path: &Path) -> Option<RgbImage> {
 /// Fallback native video cover frame extractor via Windows Media Foundation (`IMFSourceReader`),
 /// ensuring local `.mp4`/`.mov`/`.wmv` covers still generate even when Explorer thumbnails are
 /// disabled or when open-GOP MP4s have an empty `stss` sync-sample table (`stss count=0`).
-fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
+pub(crate) fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
     // Try seeking to 1.0s first so videos that fade in from black show a recognizable cover frame;
     // if the file lacks a seekable keyframe table (`stss count=0`) or is shorter than 1s, open a
     // clean reader starting directly at frame 0 with no seek.

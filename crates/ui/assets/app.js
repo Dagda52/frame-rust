@@ -2682,6 +2682,10 @@
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
+    const syncDesktopEl = document.getElementById("set-sync-win-wallpaper");
+    if (syncDesktopEl) syncDesktopEl.checked = Boolean(state.settings.syncWindowsWallpaper);
+    const syncLockEl = document.getElementById("set-sync-win-lockscreen");
+    if (syncLockEl) syncLockEl.checked = Boolean(state.settings.syncWindowsLockscreen);
     document.getElementById("set-check-updates").checked = state.settings.checkForUpdates !== false;
     const langSel = document.getElementById("set-language");
     if (langSel) {
@@ -3802,6 +3806,8 @@
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,
         start_with_windows: document.getElementById("set-start-windows").checked,
+        sync_windows_wallpaper: Boolean(document.getElementById("set-sync-win-wallpaper") && document.getElementById("set-sync-win-wallpaper").checked),
+        sync_windows_lockscreen: Boolean(document.getElementById("set-sync-win-lockscreen") && document.getElementById("set-sync-win-lockscreen").checked),
         check_for_updates: document.getElementById("set-check-updates").checked,
         playlist_interval_minutes: Number(document.getElementById("set-playlist-interval").value) || 0,
         playlist_favorites_only: document.getElementById("set-playlist-fav").checked,

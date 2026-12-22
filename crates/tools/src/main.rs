@@ -1497,10 +1497,14 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         .first()
         .map(PathBuf::from)
         .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
-    let output = args
-        .get(1)
-        .map(PathBuf::from)
-        .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
+    let output = args.get(1).map(PathBuf::from).ok_or_else(|| {
+        "usage: frame-tools video-thumb <video-path> <output-jpg> [--max-width N]".to_string()
+    })?;
+    let max_width = parse_u64_flag(&args[2..], "--max-width", 480) as u32;
+    let is_png = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if !input.is_file() {
         return Err(format!("video input not found: {}", input.display()));
     }
@@ -1539,8 +1543,15 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         ("input-vo-keyboard", "no"),
         ("hwdec", "no"),
         ("vo", "image"),
-        ("vo-image-format", "jpg"),
-        ("vo-image-jpeg-quality", "84"),
+        ("vo-image-format", if is_png { "png" } else { "jpg" }),
+        (
+            "vo-image-jpeg-quality",
+            if max_width == 0 || max_width >= 1080 {
+                "95"
+            } else {
+                "84"
+            },
+        ),
         ("frames", "1"),
         ("start", "0"),
     ] {
@@ -1552,8 +1563,12 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
     handle
         .set_option_string("vo-image-outdir", &outdir_str)
         .map_err(|e| format!("mpv option vo-image-outdir failed: {e}"))?;
-    // Best-effort downscale inside FFmpeg swscale so 4K/1080p covers write a compact JPEG.
-    let _ = handle.set_option_string("vf", "scale=480:-2");
+    // Best-effort downscale inside FFmpeg swscale so library covers write a compact JPEG,
+    // while `--max-width 0` preserves native full resolution for static desktop/lockscreen stills.
+    if max_width > 0 {
+        let vf = format!("scale={max_width}:-2");
+        let _ = handle.set_option_string("vf", &vf);
+    }
 
     handle
         .initialize()
@@ -1586,9 +1601,11 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         .flatten()
         .map(|e| e.path())
         .find(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("jpg")
+                    || e.eq_ignore_ascii_case("jpeg")
+                    || e.eq_ignore_ascii_case("png")
+            })
         })
         .ok_or_else(|| "libmpv produced no cover image frame".to_string())?;
 

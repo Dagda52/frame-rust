@@ -93,6 +93,9 @@ pub struct SceneQualityConfig {
     pub ssao_enabled: bool,
     /// Aspect-ratio alignment mode (`Cover`, `Contain`, `Stretch`, `Center`).
     pub alignment: SceneAlignment,
+    /// Omit `SceneNode::Text` layers during rendering (used for static desktop/lock-screen stills
+    /// so clocks, dates, and live readouts do not freeze at capture time).
+    pub skip_text: bool,
 }
 
 impl Default for SceneQualityConfig {
@@ -105,6 +108,7 @@ impl Default for SceneQualityConfig {
             reflections_enabled: true,
             ssao_enabled: true,
             alignment: SceneAlignment::Cover,
+            skip_text: false,
         }
     }
 }
@@ -126,6 +130,7 @@ impl SceneQualityConfig {
             reflections_enabled: s.reflections_enabled,
             ssao_enabled: s.ssao_enabled,
             alignment: SceneAlignment::Cover,
+            skip_text: false,
         }
     }
 }
@@ -1560,6 +1565,7 @@ pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
     alignment: SceneAlignment,
+    skip_text: bool,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
     zoom: f32,
@@ -1626,8 +1632,29 @@ impl SceneRenderer {
         assets: &SceneAssetSource,
         max_viewport: Option<(u32, u32)>,
     ) -> Result<Self> {
-        let mut renderer =
-            Self::load_for_viewport(gpu, assets, wgpu::TextureFormat::Rgba8Unorm, max_viewport)?;
+        Self::load_offscreen_for_viewport_with_quality(
+            gpu,
+            assets,
+            max_viewport,
+            SceneQualityConfig::default(),
+        )
+    }
+
+    /// Headless off-screen loader (`Rgba8Unorm`) with explicit [`SceneQualityConfig`] (e.g.
+    /// `skip_text: true` for static Windows desktop/lock-screen still exports).
+    pub fn load_offscreen_for_viewport_with_quality(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        max_viewport: Option<(u32, u32)>,
+        quality: SceneQualityConfig,
+    ) -> Result<Self> {
+        let mut renderer = Self::load_for_viewport_with_quality(
+            gpu,
+            assets,
+            wgpu::TextureFormat::Rgba8Unorm,
+            max_viewport,
+            quality,
+        )?;
         // Headless PNG export never plays ambient audio; release encoded track bytes immediately.
         renderer.sound_specs.clear();
         renderer.sound_specs.shrink_to_fit();
@@ -4319,6 +4346,7 @@ impl SceneRenderer {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
             alignment: quality.alignment,
+            skip_text: quality.skip_text,
             camera_mode,
             camera_path,
             zoom,
@@ -6172,6 +6200,9 @@ impl SceneRenderer {
                     continue;
                 }
                 SceneNode::Text(tl) => {
+                    if self.skip_text {
+                        continue;
+                    }
                     let visible = tl.visible.get();
                     let alpha = tl.alpha.get();
                     if !visible || alpha <= 1e-4 {

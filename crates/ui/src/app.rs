@@ -1684,6 +1684,9 @@ impl UiApp {
                     }
                 } else if let Err(e) = self.supervisor.reload(&self.settings) {
                     reload_err = Some(e);
+                } else if self.settings.sync_windows_wallpaper {
+                    self.supervisor
+                        .sync_active_static_wallpapers(&self.settings, true, false);
                 }
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_tray_tooltip();
@@ -2030,6 +2033,8 @@ impl UiApp {
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
+                sync_windows_wallpaper,
+                sync_windows_lockscreen,
                 check_for_updates,
                 playlist_interval_minutes,
                 playlist_favorites_only,
@@ -2040,6 +2045,8 @@ impl UiApp {
             } => {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
+                let old_sync_desktop = self.settings.sync_windows_wallpaper;
+                let old_sync_lockscreen = self.settings.sync_windows_lockscreen;
 
                 if let Some(preset) = quality_preset {
                     self.settings.quality_preset = preset;
@@ -2122,6 +2129,12 @@ impl UiApp {
                         Err(err) => autostart_err = Some(err),
                     }
                 }
+                if let Some(sd) = sync_windows_wallpaper {
+                    self.settings.sync_windows_wallpaper = sd;
+                }
+                if let Some(sl) = sync_windows_lockscreen {
+                    self.settings.sync_windows_lockscreen = sl;
+                }
                 if let Some(upd_chk) = check_for_updates {
                     self.settings.check_for_updates = upd_chk;
                 }
@@ -2170,6 +2183,23 @@ impl UiApp {
                 } else {
                     self.supervisor.reload(&self.settings)
                 };
+                if old_sync_desktop && !self.settings.sync_windows_wallpaper {
+                    self.supervisor.restore_static_desktop();
+                }
+                if old_sync_lockscreen && !self.settings.sync_windows_lockscreen {
+                    self.supervisor.restore_static_lockscreen();
+                }
+                let newly_enabled_desktop =
+                    !old_sync_desktop && self.settings.sync_windows_wallpaper;
+                let newly_enabled_lockscreen =
+                    !old_sync_lockscreen && self.settings.sync_windows_lockscreen;
+                if newly_enabled_desktop || newly_enabled_lockscreen {
+                    self.supervisor.sync_active_static_wallpapers(
+                        &self.settings,
+                        newly_enabled_desktop,
+                        newly_enabled_lockscreen,
+                    );
+                }
                 self.sync_tray_tooltip();
 
                 let toast = match (autostart_err, save_res, reload_res) {
