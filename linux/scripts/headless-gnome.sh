@@ -90,7 +90,7 @@ paths() {
 session_pids() {
     local p
     for p in $(pgrep -u "$(id -u)" 2>/dev/null || true); do
-        if { tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$RUNTIME"; then
+        if grep -qx "XDG_RUNTIME_DIR=$RUNTIME" < <({ tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null); then
             echo "$p"
         fi
     done
@@ -152,7 +152,8 @@ cmd_start() {
         ! grep -qF " $RUNTIME/$mount " /proc/self/mounts || fusermount3 -uz "$RUNTIME/$mount" || true
     done
     rm -rf --one-file-system -- "$ENVDIR"
-    mkdir -p -m 700 "$DIR"
+    mkdir -p "$DIR"
+    chmod 700 "$DIR"
     mkdir -p "$ENVDIR"/{home,config,userdata,cache,runtime} \
         "$ENVDIR/data/gnome-shell/modes" "$ENVDIR/data/gnome-shell/extensions" "$DIR/shots" "$DIR/logs"
     chmod 700 "$RUNTIME"
@@ -197,9 +198,9 @@ cmd_start() {
 
     local i
     for i in $(seq 1 60); do
-        if bus_address >/dev/null 2>&1 && in_session gdbus call --session --dest org.freedesktop.DBus \
-            --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner \
-            local.FrameRustTestHelper 2>/dev/null | grep -q true; then
+        if bus_address >/dev/null 2>&1 && grep -q true < <(in_session gdbus call --session \
+            --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner local.FrameRustTestHelper 2>/dev/null); then
             break
         fi
         if ((!with_helper)) && bus_address >/dev/null 2>&1 && ((i > 12)); then break; fi
@@ -250,7 +251,7 @@ cmd_stop() {
     if [[ -f "$PIDFILE" ]]; then
         local pid
         pid="$(cat "$PIDFILE")"
-        if [[ -d "/proc/$pid" ]] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- "--wayland-display=$DISPLAY_NAME"; then
+        if [[ -d "/proc/$pid" ]] && grep -q -- "--wayland-display=$DISPLAY_NAME" < <(tr '\0' ' ' <"/proc/$pid/cmdline"); then
             kill "$pid" 2>/dev/null || true
         elif [[ -d "/proc/$pid" ]]; then
             echo "pid $pid does not belong to $DISPLAY_NAME, not touching it" >&2

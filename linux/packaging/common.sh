@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared by build-deb.sh and build-appimage.sh: build the two programs and lay them out under a
 # `usr/` tree. Source it; do not run it.
 #

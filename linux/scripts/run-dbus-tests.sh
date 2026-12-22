@@ -9,9 +9,10 @@
 #
 # Cases: no service, window state, system services absent / changing, mock Version=1 (cursor reports arrive, drop joins the thread quickly), mock
 # that refuses Register(), mock with Version=2. Each should print `test ... ok`.
+# Exits with 1 when any case fails.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$HERE/../.."
+cd "$HERE/../.." || exit
 echo "private bus: ${DBUS_SESSION_BUS_ADDRESS:-<none>}"
 case "${DBUS_SESSION_BUS_ADDRESS:-}" in
     unix:path=/tmp/dbus-*|unix:abstract=*) ;;
@@ -19,7 +20,17 @@ case "${DBUS_SESSION_BUS_ADDRESS:-}" in
 esac
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 T=(cargo test -p frame-desktop-host --lib)
-run() { "${T[@]}" "$1" -- --ignored --nocapture 2>&1 | grep -E 'test |result|drop took|panicked'; }
+failed=0
+# A case fails when cargo fails or when its filter matches no test.
+run() {
+    local out
+    if out=$("${T[@]}" "$1" -- --ignored --nocapture 2>&1) && grep -q 'test result: ok\. [1-9]' <<<"$out"; then
+        grep -E 'test |result|drop took|panicked' <<<"$out"
+    else
+        failed=1
+        printf '%s\n' "$out"
+    fi
+}
 mock() { python3 "$HERE/dbus-mock-extension.py" "$@" & MOCK=$!; sleep 1; }
 stop() { kill "$MOCK" 2>/dev/null; wait "$MOCK" 2>/dev/null; }
 
@@ -43,7 +54,7 @@ python3 "$HERE/dbus-mock-system.py" & MOCK=$!; sleep 1
 echo "== mock logind/UPower"; run follows_lock_and_power_changes_of_the_mock; stop
 python3 "$HERE/dbus-mock-system.py" & MOCK=$!; sleep 1
 echo "== XDG_SESSION_ID names an SSH session"
-XDG_SESSION_ID=tty run follows_lock_and_power_changes_of_the_mock; stop
+XDG_SESSION_ID='tty' run follows_lock_and_power_changes_of_the_mock; stop
 FRAME_MOCK_STUCK=1 python3 "$HERE/dbus-mock-system.py" & MOCK=$!; sleep 1
 echo "== UPower never answers"; run a_stuck_service_does_not_delay_the_lock; stop
-true # the last `wait` on a killed mock would otherwise set the exit status
+exit "$failed"
