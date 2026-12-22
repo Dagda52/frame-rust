@@ -28,6 +28,7 @@ use crate::linux::worker::{
     OwnedJobObject, OwnedNamedEvent, die_with_parent, terminate_child, tree_memory_mb,
     wait_for_stopping_workers,
 };
+use crate::static_wallpaper::StaticWallpaperSyncer;
 use crate::trial::{Slot, Snapshot, plan_restore};
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -213,6 +214,7 @@ pub struct WallpaperSupervisor {
     /// Displaced workers by PID.
     #[cfg(target_os = "linux")]
     displaced: BTreeMap<u32, Displaced>,
+    static_syncer: StaticWallpaperSyncer,
 }
 
 impl WallpaperSupervisor {
@@ -234,6 +236,7 @@ impl WallpaperSupervisor {
             halted: false,
             #[cfg(target_os = "linux")]
             displaced: BTreeMap::new(),
+            static_syncer: StaticWallpaperSyncer::new(),
         }
     }
 
@@ -347,6 +350,7 @@ impl WallpaperSupervisor {
             self.new_ready_event()
         };
 
+        let sync_path = wallpaper_path.clone();
         let slot = match self.start_slot(
             &key,
             wallpaper_path,
@@ -421,6 +425,17 @@ impl WallpaperSupervisor {
                 });
             }
         }
+        if settings.sync_windows_wallpaper || settings.sync_windows_lockscreen {
+            let update_lockscreen =
+                key == "default" || self.workers.len() == 1 || is_primary_monitor_key(&key);
+            self.static_syncer.schedule_apply(
+                &key,
+                sync_path,
+                self.worker_exe.clone(),
+                settings,
+                update_lockscreen,
+            );
+        }
         self.restore_audio(settings);
         Ok(())
     }
@@ -486,6 +501,68 @@ impl WallpaperSupervisor {
             telemetry,
             quiet,
         })
+    }
+
+    /// Synchronizes all currently active wallpapers to the static Windows desktop wallpaper
+    /// and/or lock screen (used when the user enables sync while wallpapers are already running).
+    pub fn sync_active_static_wallpapers(
+        &self,
+        settings: &AppSettings,
+        sync_desktop: bool,
+        sync_lockscreen: bool,
+    ) {
+        if !sync_desktop && !sync_lockscreen {
+            return;
+        }
+        let mut effective = settings.clone();
+        effective.sync_windows_wallpaper = sync_desktop;
+        effective.sync_windows_lockscreen = sync_lockscreen;
+
+        let mut lockscreen_scheduled = false;
+        let primary_key = primary_monitor_key();
+        for (mon_key, slot) in &self.workers {
+            let wants_lock = sync_lockscreen
+                && !lockscreen_scheduled
+                && (mon_key == "default"
+                    || self.workers.len() == 1
+                    || primary_key
+                        .as_deref()
+                        .is_some_and(|pk| pk.eq_ignore_ascii_case(mon_key)));
+            if wants_lock {
+                lockscreen_scheduled = true;
+            }
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                wants_lock,
+            );
+        }
+        // Fallback if none of the active per-monitor keys matched the primary display.
+        if sync_lockscreen
+            && !lockscreen_scheduled
+            && let Some((mon_key, slot)) = self.workers.iter().next()
+        {
+            effective.sync_windows_wallpaper = false;
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                true,
+            );
+        }
+    }
+
+    /// Restores the backed-up original Windows static desktop wallpaper asynchronously.
+    pub fn restore_static_desktop(&self) {
+        self.static_syncer.schedule_restore_desktop();
+    }
+
+    /// Restores the backed-up original Windows lock screen image asynchronously.
+    pub fn restore_static_lockscreen(&self) {
+        self.static_syncer.schedule_restore_lockscreen();
     }
 
     /// Launches a wallpaper across all displays (`"default"`).
@@ -1319,6 +1396,18 @@ fn take_slot_bytes(telemetry: &SharedTelemetry) -> u64 {
         .ok()
         .and_then(|mut g| g.take().map(|t| t.session_bytes))
         .unwrap_or(0)
+}
+
+fn primary_monitor_key() -> Option<String> {
+    frame_desktop_host::enumerate_monitors()
+        .ok()?
+        .into_iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.device_name)
+}
+
+fn is_primary_monitor_key(monitor_key: &str) -> bool {
+    primary_monitor_key().is_some_and(|pk| pk.eq_ignore_ascii_case(monitor_key))
 }
 
 fn worker_stderr_log_path() -> PathBuf {

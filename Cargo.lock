@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "frame-audio"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "libloading 0.9.1",
  "rodio",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "frame-desktop-host"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "png",
  "raw-window-handle",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "frame-pkg"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "image",
  "lz4_flex",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "frame-render"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "fontdue",
  "frame-audio",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "frame-scene"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "frame-script"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "frame-audio",
  "rquickjs",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tools"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "ctrlc",
  "frame-audio",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "frame-ui"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "frame-desktop-host",
  "frame-scene",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "frame-video"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "khronos-egl",
  "libloading 0.9.1",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "frame-web"
-version = "2.4.0"
+version = "2.5.1"
 dependencies = [
  "frame-scene",
  "gtk",
@@ -4894,7 +4894,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "2.4.0"
+version = "2.5.1"
 
 [[package]]
 name = "yoke"

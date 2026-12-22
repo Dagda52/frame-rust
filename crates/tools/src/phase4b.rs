@@ -61,6 +61,8 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let demo_media = has_flag(args, "--demo-media");
     let demo_click = has_flag(args, "--demo-click");
     let demo_pointer_move = has_flag(args, "--demo-pointer-move");
+    let skip_text = has_flag(args, "--skip-text");
+    let use_saved_props = has_flag(args, "--use-saved-props");
 
     let cfg = GpuContextConfig {
         #[cfg(windows)]
@@ -88,9 +90,34 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             assets = assets.with_user_property_overrides(preset_ov);
         }
     }
+    let mut quality = SceneQualityConfig {
+        skip_text,
+        ..SceneQualityConfig::default()
+    };
+    if use_saved_props {
+        let saved_settings =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+                .unwrap_or_default();
+        let mut overrides = saved_settings.property_overrides_for_path(&scene_path);
+        if let Some(ref pdir) = preset_dir {
+            overrides.extend(saved_settings.property_overrides_for_path(pdir));
+        }
+        if !overrides.is_empty() {
+            assets = assets.with_user_property_overrides(overrides);
+        }
+        let disp =
+            saved_settings.display_override_for_path(preset_dir.as_deref().unwrap_or(&scene_path));
+        quality.alignment = SceneAlignment::parse(&disp.alignment);
+        quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
+    }
     let t0 = Instant::now();
-    let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
-        .map_err(|e| e.to_string())?;
+    let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+        &gpu,
+        &assets,
+        Some((width, height)),
+        quality,
+    )
+    .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
@@ -301,36 +328,67 @@ impl SceneRenderBundle {
             .first()
             .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
 
-        // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
-            .map_err(|e| e.to_string())?;
-        let gpu =
-            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let use_blt = gpu_cfg.dx12_presentation == Dx12PresentationMode::BltSwapchain;
+        #[cfg(not(windows))]
+        let use_blt = false;
 
         let mut surfaces = HashMap::new();
         let first_dev = first_win.monitor().device_name.clone();
-        let first_ms = SceneMonitorSurface::new(
-            &gpu,
-            first_surface,
-            first_win.monitor().bounds.width(),
-            first_win.monitor().bounds.height(),
-        )
-        .map_err(|e| e.to_string())?;
+        let first_w = first_win.monitor().bounds.width();
+        let first_h = first_win.monitor().bounds.height();
+
+        let (gpu, first_ms) = if use_blt {
+            #[cfg(windows)]
+            {
+                let gpu = GpuContext::new(instance, None, gpu_cfg).map_err(|e| e.to_string())?;
+                let ms = SceneMonitorSurface::new_d3d11_blt(
+                    &gpu,
+                    first_win.hwnd_isize(),
+                    first_w,
+                    first_h,
+                )
+                .map_err(|e| e.to_string())?;
+                (gpu, ms)
+            }
+            #[cfg(not(windows))]
+            unreachable!()
+        } else {
+            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+            let first_surface =
+                unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+                    .map_err(|e| e.to_string())?;
+            let gpu = GpuContext::new(instance, Some(&first_surface), gpu_cfg)
+                .map_err(|e| e.to_string())?;
+            let ms = SceneMonitorSurface::new(&gpu, first_surface, first_w, first_h)
+                .map_err(|e| e.to_string())?;
+            (gpu, ms)
+        };
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
 
-        let mut max_w = first_win.monitor().bounds.width().max(1);
-        let mut max_h = first_win.monitor().bounds.height().max(1);
+        let mut max_w = first_w.max(1);
+        let mut max_h = first_h.max(1);
         for win in host.windows().iter().skip(1) {
             let dev = win.monitor().device_name.clone();
             let mw = win.monitor().bounds.width().max(1);
             let mh = win.monitor().bounds.height().max(1);
             max_w = max_w.max(mw);
             max_h = max_h.max(mh);
-            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
-                .map_err(|e| e.to_string())?;
-            let ms = SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?;
+            let ms = if use_blt {
+                #[cfg(windows)]
+                {
+                    SceneMonitorSurface::new_d3d11_blt(&gpu, win.hwnd_isize(), mw, mh)
+                        .map_err(|e| e.to_string())?
+                }
+                #[cfg(not(windows))]
+                unreachable!()
+            } else {
+                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                    .map_err(|e| e.to_string())?;
+                SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?
+            };
             surfaces.insert(dev, ms);
         }
 
@@ -349,6 +407,7 @@ impl SceneRenderBundle {
             quality = SceneQualityConfig::from_settings(&settings);
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
+            quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
             merged_overrides.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {
                 merged_overrides.extend(settings.property_overrides_for_path(pdir));
@@ -397,12 +456,26 @@ impl SceneRenderBundle {
             if let Some(ms) = self.surfaces.get_mut(name) {
                 ms.resize(&self.gpu, w, h);
             } else {
-                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
-                let surf =
-                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
-                        .map_err(|e| e.to_string())?;
-                let ms =
-                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                let use_blt =
+                    self.gpu.summary().dx12_presentation == Dx12PresentationMode::BltSwapchain;
+                #[cfg(not(windows))]
+                let use_blt = false;
+                let ms = if use_blt {
+                    #[cfg(windows)]
+                    {
+                        SceneMonitorSurface::new_d3d11_blt(&self.gpu, win.hwnd_isize(), w, h)
+                            .map_err(|e| e.to_string())?
+                    }
+                    #[cfg(not(windows))]
+                    unreachable!()
+                } else {
+                    // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                    let surf =
+                        unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                            .map_err(|e| e.to_string())?;
+                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?
+                };
                 self.surfaces.insert(name.to_string(), ms);
             }
         }
@@ -458,7 +531,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let backend = resolve_graphics_backend(backend_flag)?;
     let explicit_hwnd_or_vulkan = matches!(
         presentation_flag.map(str::to_ascii_lowercase).as_deref(),
-        Some("hwnd")
+        Some("hwnd" | "blt")
     ) || backend == GraphicsBackendPreference::Vulkan;
     let composition_hint = if explicit_hwnd_or_vulkan {
         SurfaceCompositionHint::LayeredChild
@@ -1102,8 +1175,9 @@ pub(crate) fn resolve_dx12_presentation(
         }
         Some("visual") => Ok(Dx12PresentationMode::DirectCompositionVisual),
         Some("hwnd") => Ok(Dx12PresentationMode::HwndSwapchain),
+        Some("blt") => Ok(Dx12PresentationMode::BltSwapchain),
         Some(other) => Err(format!(
-            "invalid --presentation `{other}` (use auto|visual|hwnd)"
+            "invalid --presentation `{other}` (use auto|visual|hwnd|blt)"
         )),
     }
 }
@@ -1136,6 +1210,10 @@ mod tests {
         assert_eq!(
             resolve_dx12_presentation(Some("hwnd"), EmbeddingMode::RaisedDesktopProgmanChild),
             Ok(Dx12PresentationMode::HwndSwapchain)
+        );
+        assert_eq!(
+            resolve_dx12_presentation(Some("blt"), EmbeddingMode::ClassicWorkerWSibling),
+            Ok(Dx12PresentationMode::BltSwapchain)
         );
         assert!(
             resolve_dx12_presentation(Some("bogus"), EmbeddingMode::ClassicWorkerWSibling).is_err()

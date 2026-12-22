@@ -25,6 +25,7 @@ pub use mpv_ffi::{
 #[cfg(any(windows, target_os = "linux"))]
 pub use player::{
     MpvRenderBackend, StreamLoadOptions, VideoPlaybackStats, VideoPlayer, VideoPlayerConfig,
+    VideoScalingQuality,
 };
 pub use scaling::{MpvScalingOptions, VideoScaleMode};
 

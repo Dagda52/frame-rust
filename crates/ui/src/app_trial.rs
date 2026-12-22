@@ -419,8 +419,10 @@ impl UiApp {
             } => {
                 if go_back {
                     // Time spent trying does not count towards the next playlist change.
-                    self.rotation_since =
-                        (self.rotation_since + started.elapsed()).min(Instant::now());
+                    let now = Instant::now();
+                    for last in self.playlist_last_cycles.values_mut() {
+                        *last = (*last + started.elapsed()).min(now);
+                    }
                     if let Err(err) = self.supervisor.restore(&snapshot, &self.settings) {
                         self.error_toast(
                             "toast.tryRestoreFailed",
@@ -487,7 +489,7 @@ impl UiApp {
         {
             self.trial.doomed.extend(download.map(|d| d.dir));
         }
-        self.rotation_since = Instant::now();
+        self.restart_rotation(&target);
         self.assign_wallpaper(&target, path.clone());
         let saved = self.settings.save(&self.config_path);
         let applied = if downloaded {

@@ -54,7 +54,10 @@ use frame_render::{
 #[cfg(any(windows, target_os = "linux"))]
 use frame_scene::WallpaperProject;
 #[cfg(any(windows, target_os = "linux"))]
-use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
+use frame_video::{
+    MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode,
+    VideoScalingQuality,
+};
 
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|info| {
@@ -981,6 +984,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let saved_settings =
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
+    let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    let css_filter = display_ov.to_css_filter();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
@@ -1007,6 +1012,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             muted,
             volume,
             speed,
+            css_filter,
             composition_hint,
             pause_policy,
             watch_other_audio,
@@ -1033,13 +1039,29 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| host_error(e, parse_str_flag(flag_args, "--monitor")))?;
 
+    let scaling_quality = if has_flag(flag_args, "--fast-scaling") {
+        VideoScalingQuality::Fast
+    } else if has_flag(flag_args, "--hq-scaling")
+        || saved_settings.quality_preset.eq_ignore_ascii_case("ultra")
+    {
+        VideoScalingQuality::High
+    } else {
+        VideoScalingQuality::Fast
+    };
+
     // Every player starts muted; the loop unmutes the one that carries the sound.
     let player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
+        scaling_quality,
         muted: true,
         volume,
         speed,
+        brightness: ((display_ov.brightness - 1.0) * 100.0) as f64,
+        contrast: ((display_ov.contrast - 1.0) * 100.0) as f64,
+        saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
+        hue: (display_ov.hue / 1.8) as f64,
+        gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         loop_file: true,
         d3d11_adapter,
         ..VideoPlayerConfig::default()
@@ -1222,6 +1244,7 @@ fn run_media_with_builtin_webview(
     muted: bool,
     volume: f64,
     speed: f64,
+    css_filter: Option<String>,
     composition_hint: SurfaceCompositionHint,
     pause_policy: PausePolicy,
     watch_other_audio: bool,
@@ -1265,6 +1288,7 @@ fn run_media_with_builtin_webview(
             muted: muted || synthetic || audible.as_deref() != Some(&win.monitor().device_name),
             volume: vol_norm,
             speed,
+            css_filter: css_filter.clone(),
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1325,6 +1349,7 @@ fn run_media_with_builtin_webview(
                         muted: true,
                         volume: vol_norm,
                         speed,
+                        css_filter: css_filter.clone(),
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);
@@ -1610,10 +1635,14 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         .first()
         .map(PathBuf::from)
         .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
-    let output = args
-        .get(1)
-        .map(PathBuf::from)
-        .ok_or_else(|| "usage: frame-tools video-thumb <video-path> <output-jpg>".to_string())?;
+    let output = args.get(1).map(PathBuf::from).ok_or_else(|| {
+        "usage: frame-tools video-thumb <video-path> <output-jpg> [--max-width N]".to_string()
+    })?;
+    let max_width = parse_u64_flag(&args[2..], "--max-width", 480) as u32;
+    let is_png = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if !input.is_file() {
         return Err(format!("video input not found: {}", input.display()));
     }
@@ -1652,8 +1681,15 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         ("input-vo-keyboard", "no"),
         ("hwdec", "no"),
         ("vo", "image"),
-        ("vo-image-format", "jpg"),
-        ("vo-image-jpeg-quality", "84"),
+        ("vo-image-format", if is_png { "png" } else { "jpg" }),
+        (
+            "vo-image-jpeg-quality",
+            if max_width == 0 || max_width >= 1080 {
+                "95"
+            } else {
+                "84"
+            },
+        ),
         ("frames", "1"),
         ("start", "0"),
     ] {
@@ -1665,8 +1701,12 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
     handle
         .set_option_string("vo-image-outdir", &outdir_str)
         .map_err(|e| format!("mpv option vo-image-outdir failed: {e}"))?;
-    // Best-effort downscale inside FFmpeg swscale so 4K/1080p covers write a compact JPEG.
-    let _ = handle.set_option_string("vf", "scale=480:-2");
+    // Best-effort downscale inside FFmpeg swscale so library covers write a compact JPEG,
+    // while `--max-width 0` preserves native full resolution for static desktop/lockscreen stills.
+    if max_width > 0 {
+        let vf = format!("scale={max_width}:-2");
+        let _ = handle.set_option_string("vf", &vf);
+    }
 
     handle
         .initialize()
@@ -1699,9 +1739,11 @@ fn cmd_video_thumb(args: &[String]) -> Result<(), String> {
         .flatten()
         .map(|e| e.path())
         .find(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("jpg")
+                    || e.eq_ignore_ascii_case("jpeg")
+                    || e.eq_ignore_ascii_case("png")
+            })
         })
         .ok_or_else(|| "libmpv produced no cover image frame".to_string())?;
 

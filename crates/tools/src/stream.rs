@@ -34,7 +34,7 @@ use frame_scene::{
 };
 use frame_video::{
     MPV_END_FILE_REASON_ERROR, MpvEventKind, MpvLibrary, MpvRenderBackend, StreamLoadOptions,
-    VideoPlayer, VideoPlayerConfig, VideoScaleMode,
+    VideoPlayer, VideoPlayerConfig, VideoScaleMode, VideoScalingQuality,
 };
 use serde_json::Value;
 
@@ -259,13 +259,29 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| crate::host_error(e, parse_str_flag(flag_args, "--monitor")))?;
 
+    let scaling_quality = if has_flag(flag_args, "--fast-scaling") {
+        VideoScalingQuality::Fast
+    } else if has_flag(flag_args, "--hq-scaling")
+        || saved_settings.quality_preset.eq_ignore_ascii_case("ultra")
+    {
+        VideoScalingQuality::High
+    } else {
+        VideoScalingQuality::Fast
+    };
+    let display_ov = saved_settings.display_override_for_path(Path::new(input));
     // Every player starts muted; the loop unmutes the one that carries the sound.
     let player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
+        scaling_quality,
         muted: true,
         volume,
         speed: if resolved.is_live { 1.0 } else { speed },
+        brightness: ((display_ov.brightness - 1.0) * 100.0) as f64,
+        contrast: ((display_ov.contrast - 1.0) * 100.0) as f64,
+        saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
+        hue: (display_ov.hue / 1.8) as f64,
+        gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         loop_file: !resolved.is_live,
         d3d11_adapter,
         stream_mode: true,
