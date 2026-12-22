@@ -5111,6 +5111,7 @@ impl SceneRenderer {
             self.pointer_state
                 .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
         }
+        let mut parallax_position = [0.5, 0.5];
         let (parallax_dx, parallax_dy) = if self.parallax_enabled {
             let prev_p = self.parallax_cursor.get();
             let smooth = if self.parallax_delay <= 1e-3 {
@@ -5121,6 +5122,11 @@ impl SceneRenderer {
             let sx = prev_p[0] + (mouse_x - prev_p[0]) * smooth;
             let sy = prev_p[1] + (mouse_y - prev_p[1]) * smooth;
             self.parallax_cursor.set([sx, sy]);
+            // World space points up, the cursor's Y points down.
+            parallax_position = [
+                0.5 + (sx - 0.5) * self.parallax_mouse_influence,
+                0.5 + (0.5 - sy) * self.parallax_mouse_influence,
+            ];
             let gain = self.parallax_amount * self.parallax_mouse_influence * 0.65;
             (
                 (sx - 0.5) * gain * self.ortho_width,
@@ -5517,6 +5523,7 @@ impl SceneRenderer {
                         ],
                         pointer: cur_ptr,
                         pointer_last: prev_ptr,
+                        parallax_position,
                         pointer_state: ptr_state,
                         effect_tex_proj: Mat4::identity(),
                         effect_tex_proj_inv: Mat4::identity(),
@@ -5908,6 +5915,7 @@ impl SceneRenderer {
                         texel_viewport: [vw, vh],
                         pointer: cur_ptr,
                         pointer_last: prev_ptr,
+                        parallax_position,
                         pointer_state: ptr_state,
                         effect_tex_proj: Mat4::identity(),
                         effect_tex_proj_inv: Mat4::identity(),
@@ -6167,6 +6175,7 @@ impl SceneRenderer {
                                 texel_viewport: [vw, vh],
                                 pointer: cur_ptr,
                                 pointer_last: prev_ptr,
+                                parallax_position,
                                 pointer_state: ptr_state,
                                 effect_tex_proj: Mat4::identity(),
                                 effect_tex_proj_inv: Mat4::identity(),
@@ -6250,7 +6259,10 @@ impl SceneRenderer {
 
             let layer_visible = layer.visible.get();
             let layer_alpha = layer.alpha.get();
-            if !layer_visible || (!layer.fullscreen && layer_alpha <= 1e-4) {
+            // Opacity applies to the layer's own image, before its effects. Effects that write their
+            // own alpha (light shafts) stay visible on a fully transparent layer.
+            let has_effects = layer.passes.len() > 1;
+            if !layer_visible || (!layer.fullscreen && !has_effects && layer_alpha <= 1e-4) {
                 continue;
             }
             if let Some((text_renderer, runtime_text)) = &layer.text_source {
@@ -6545,6 +6557,7 @@ impl SceneRenderer {
                         texel_viewport: pass_texel_viewport,
                         pointer: cur_ptr,
                         pointer_last: prev_ptr,
+                        parallax_position,
                         pointer_state: ptr_state,
                         effect_tex_proj,
                         effect_tex_proj_inv,
@@ -6775,6 +6788,7 @@ impl SceneRenderer {
                                             texel_viewport: cm_vp,
                                             pointer: cur_ptr,
                                             pointer_last: prev_ptr,
+                                            parallax_position,
                                             pointer_state: ptr_state,
                                             effect_tex_proj: Mat4::identity(),
                                             effect_tex_proj_inv: Mat4::identity(),
@@ -10441,6 +10455,8 @@ struct UniformEvalContext<'a> {
     pointer: [f32; 2],
     pointer_last: [f32; 2],
     pointer_state: [f32; 4],
+    /// Normalized camera parallax position, `(0.5, 0.5)` while the camera is centered.
+    parallax_position: [f32; 2],
     effect_tex_proj: Mat4,
     effect_tex_proj_inv: Mat4,
     textures: &'a [Arc<GpuTexture>],
@@ -10461,6 +10477,10 @@ struct UniformEvalContext<'a> {
     bone_alphas: Option<&'a [f32]>,
     blend_weights: &'a [f32],
     audio: &'a AudioSpectrumSnapshot,
+}
+
+fn inverse_or_identity(m: &Mat4) -> Mat4 {
+    m.invert().unwrap_or(Mat4::identity())
 }
 
 fn pack_uniform_buffer_into(
@@ -10486,6 +10506,17 @@ fn pack_uniform_buffer_into(
             }
             "g_EffectTextureProjectionMatrixInverse" => {
                 write_bytes(buf, off, ctx.effect_tex_proj_inv.as_bytes())
+            }
+            // Effects map the pointer into layer space with these, also while drawing offscreen, so
+            // they always refer to the layer's placement in the scene and not to the pass target.
+            "g_ModelViewProjectionMatrixInverse" | "g_EffectModelViewProjectionMatrixInverse" => {
+                write_bytes(buf, off, inverse_or_identity(&ctx.effect_mvp).as_bytes());
+            }
+            "g_ModelMatrixInverse" => {
+                write_bytes(buf, off, inverse_or_identity(&ctx.model).as_bytes());
+            }
+            "g_LayerModelMatrix" | "g_EffectModelMatrix" => {
+                write_bytes(buf, off, ctx.model.as_bytes());
             }
             "g_ModelMatrix" | "g_AltModelMatrix" => write_bytes(buf, off, ctx.model.as_bytes()),
             "g_NormalModelMatrix" | "g_AltNormalModelMatrix" => {
@@ -10645,6 +10676,16 @@ fn pack_uniform_buffer_into(
                     1.0 / ctx.texel_viewport[1].max(1.0),
                 ],
             ),
+            "g_TexelSizeHalf" => write_f32s(
+                buf,
+                off,
+                &[
+                    0.5 / ctx.texel_viewport[0].max(1.0),
+                    0.5 / ctx.texel_viewport[1].max(1.0),
+                ],
+            ),
+            "g_TextureReductionScale" => write_f32s(buf, off, &[1.0]),
+            "g_ParallaxPosition" => write_f32s(buf, off, &ctx.parallax_position),
             "g_PointerPosition" => write_f32s(buf, off, &ctx.pointer),
             "g_PointerPositionLast" => write_f32s(buf, off, &ctx.pointer_last),
             "g_PointerState" => write_f32s(buf, off, &ctx.pointer_state),
@@ -11017,7 +11058,9 @@ fn resolve_layer_size(
         .is_some_and(|s| s.eq_ignore_ascii_case("quad"))
         && obj.image.is_none()
     {
-        return [512.0, 512.0];
+        // Shapes carry no size: the stock 256px light shaft presets and Workshop scenes line up when
+        // an unscaled quad is as tall as the scene.
+        return [ortho_h as f32, ortho_h as f32];
     }
     if let Some(m) = model
         && let (Some(w), Some(h)) = (m.width, m.height)
