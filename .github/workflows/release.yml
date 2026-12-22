@@ -73,8 +73,7 @@ jobs:
           Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
           Copy-Item target/release/frame-tools.exe dist/stage/bin/frame-tools.exe
           Copy-Item third_party/mpv/libmpv-2.dll dist/stage/bin/libmpv-2.dll
-          Copy-Item LICENSE-MIT dist/stage/LICENSE-MIT
-          Copy-Item LICENSE-APACHE dist/stage/LICENSE-APACHE
+          Copy-Item LICENSE dist/stage/LICENSE
           Copy-Item THIRD_PARTY_NOTICES.txt dist/stage/THIRD_PARTY_NOTICES.txt
 
           $msiOut = "dist/frame-rust-$tag-win64-setup.msi"

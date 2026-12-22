@@ -2,7 +2,7 @@
 
 This file records the verified license of every external project we study and flags licensing implications for planned runtime dependencies. Always check a project's `LICENSE` before studying or depending on it.
 
-Last verified: **2026-12-13**.
+Last verified: **2026-12-22**.
 
 ---
 
@@ -20,7 +20,7 @@ Last verified: **2026-12-13**.
 
 ## 2. Adopted & Planned Dependency License Audit
 
-Project license (confirmed by owner): **`MIT OR Apache-2.0`**. Every crate added via `cargo add` is audited below and recorded in `DECISIONS.md`.
+Project license (confirmed by owner): **`GPL-3.0-only`** (relicensed from `MIT OR Apache-2.0` after `v2.5.0`; see `DECISIONS.md` ADR-025 and `THIRD_PARTY_NOTICES.txt`). Every crate added via `cargo add` is audited below and recorded in `DECISIONS.md`. All listed dependencies (`MIT`, `Apache-2.0`, `ISC`, `Zlib`, `BSD`, `MPL-2.0`, and `LGPL-2.1-or-later`) are compatible with `GPL-3.0-only`.
 
 | Component | Adopted / Candidate Crate | Verified Version | Verified License | Licensing Notes |
 |---|---|---|---|---|

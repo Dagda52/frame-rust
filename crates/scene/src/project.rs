@@ -77,6 +77,8 @@ pub enum WallpaperType {
     Preset,
     /// Native Live2D Cubism 3/4/5 model wallpaper (`*.model3.json`).
     Live2D,
+    /// Native low-power Now Playing / Music wallpaper reacting to OS media sessions (SMTC).
+    Music,
     /// Unrecognized `type` value preserved for forward compatibility.
     Other(String),
 }
@@ -92,6 +94,7 @@ impl WallpaperType {
             "application" => Self::Application,
             "preset" => Self::Preset,
             "live2d" => Self::Live2D,
+            "music" => Self::Music,
             _ => Self::Other(raw.to_string()),
         }
     }
@@ -134,8 +137,8 @@ pub struct WallpaperProject {
     /// Optional preset target folder/file (string) OR preset property overrides (JSON object).
     #[serde(default)]
     pub preset: Option<Value>,
-    /// General capabilities and user-customizable properties.
-    #[serde(default)]
+    /// General capabilities and user-customizable properties (old items may store `null`).
+    #[serde(default, deserialize_with = "crate::flex::default_or_null")]
     pub general: ProjectGeneral,
     /// Legacy top-level properties fallback (some older docs place `properties` at root).
     #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
@@ -460,6 +463,14 @@ mod tests {
         let raw = r#"{ "title": "Techno", "file": "techno.json" }"#;
         let proj = WallpaperProject::parse_str(raw).expect("valid legacy project.json");
         assert_eq!(proj.wallpaper_type(), WallpaperType::Scene);
+    }
+
+    #[test]
+    fn null_general_block_is_treated_as_empty() {
+        let raw = r#"{"file":"a.mp4","general":null,"title":"Old video","type":"video"}"#;
+        let proj = WallpaperProject::parse_str(raw).expect("null general");
+        assert_eq!(proj.title, "Old video");
+        assert!(proj.general.properties.is_empty());
     }
 
     #[test]

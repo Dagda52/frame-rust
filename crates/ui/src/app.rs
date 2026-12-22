@@ -16,7 +16,8 @@ use frame_desktop_host::{
     trim_process_working_set,
 };
 use frame_scene::{
-    AppSettings, YouTubeQuality, is_single_wallpaper_project_dir, normalize_wallpaper_key,
+    AppSettings, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF, MonitorPlaylistConfig, YouTubeQuality,
+    ensure_music_wallpaper_dir, is_single_wallpaper_project_dir, normalize_wallpaper_key,
     scan_wallpaper_library,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -441,7 +442,8 @@ pub struct UiApp {
     supervisor: WallpaperSupervisor,
     tray: Option<SystemTrayIcon>,
     hotkeys: Option<GlobalHotkeys>,
-    playlist_cursor: usize,
+    playlist_cursors: BTreeMap<String, usize>,
+    playlist_last_cycles: BTreeMap<String, Instant>,
     shuffle_nonce: u64,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
@@ -592,7 +594,8 @@ impl UiApp {
             supervisor,
             tray,
             hotkeys,
-            playlist_cursor: 0,
+            playlist_cursors: BTreeMap::new(),
+            playlist_last_cycles: BTreeMap::new(),
             shuffle_nonce: 0,
             session: None,
             ipc_inbox,
@@ -690,7 +693,6 @@ impl UiApp {
         let started = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_workshop_watch = Instant::now();
-        let mut last_playlist_cycle = Instant::now();
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -1081,14 +1083,32 @@ impl UiApp {
                 }
             }
 
-            // 6. Automatic Playlist rotation when enabled in Settings.
-            let cycle_mins = self.settings.playlist_interval_minutes;
-            if cycle_mins > 0
-                && !self.supervisor.is_paused()
-                && last_playlist_cycle.elapsed() >= Duration::from_secs(u64::from(cycle_mins) * 60)
-            {
-                last_playlist_cycle = Instant::now();
-                self.advance_playlist();
+            // 6. Automatic per-display / global Playlist rotation when enabled in Settings (#78).
+            if !self.supervisor.is_paused() {
+                let connected = enumerate_monitors().ok().map(|ms| {
+                    ms.into_iter()
+                        .map(|m| m.device_name)
+                        .collect::<BTreeSet<_>>()
+                });
+                let now = Instant::now();
+                let mut due_targets: Vec<String> = Vec::new();
+                for target in rotation_targets(&self.settings, connected.as_ref()) {
+                    let mins = effective_monitor_interval_minutes(&self.settings, &target);
+                    if mins == 0 {
+                        continue;
+                    }
+                    let last = *self
+                        .playlist_last_cycles
+                        .entry(target.clone())
+                        .or_insert(started);
+                    if now.duration_since(last) >= Duration::from_secs(u64::from(mins) * 60) {
+                        self.playlist_last_cycles.insert(target.clone(), now);
+                        due_targets.push(target);
+                    }
+                }
+                if !due_targets.is_empty() {
+                    self.advance_playlist_for_targets(&due_targets, false);
+                }
             }
 
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
@@ -1362,6 +1382,7 @@ impl UiApp {
             app_version: CURRENT_VERSION.to_string(),
             we_installed: self.we_installed,
             steamcmd: crate::steamcmd::status(),
+            is_portable_install: is_portable_install(),
             catalog: list_free_catalog(&installed_ids),
             update_info: self.latest_update.clone(),
             toast,
@@ -1539,7 +1560,9 @@ impl UiApp {
                     && self
                         .supervisor
                         .has_active_path(&normalize_wallpaper_key(&wp_path))
-                    && let Err(e) = self.supervisor.reload(&self.settings)
+                    && let Err(e) = self
+                        .supervisor
+                        .reload_wallpaper(&normalize_wallpaper_key(&wp_path), &self.settings)
                 {
                     reload_err = Some(e);
                 }
@@ -1573,7 +1596,9 @@ impl UiApp {
                         .supervisor
                         .has_active_path(&normalize_wallpaper_key(&wp_path))
                 {
-                    let _ = self.supervisor.reload(&self.settings);
+                    let _ = self
+                        .supervisor
+                        .reload_wallpaper(&normalize_wallpaper_key(&wp_path), &self.settings);
                 }
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
@@ -1636,22 +1661,53 @@ impl UiApp {
                 path,
                 alignment,
                 playback_speed,
+                saturation,
+                hue,
+                brightness,
+                contrast,
+                gamma,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
+                let mut disp = self.settings.display_override_for_path(&wp_path);
+                disp.alignment = alignment;
+                disp.playback_speed = playback_speed;
+                if let Some(v) = saturation {
+                    disp.saturation = v;
+                }
+                if let Some(v) = hue {
+                    disp.hue = v;
+                }
+                if let Some(v) = brightness {
+                    disp.brightness = v;
+                }
+                if let Some(v) = contrast {
+                    disp.contrast = v;
+                }
+                if let Some(v) = gamma {
+                    disp.gamma = v;
+                }
                 self.settings
-                    .set_display_override_for_path(&wp_path, &alignment, playback_speed);
+                    .set_full_display_override_for_path(&wp_path, disp);
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
 
                 let mut reload_err = None;
-                if apply_now.unwrap_or(true)
-                    && self
-                        .supervisor
-                        .has_active_path(&normalize_wallpaper_key(&wp_path))
-                    && let Err(e) = self.supervisor.reload(&self.settings)
-                {
-                    reload_err = Some(e);
+                let was_active = self
+                    .supervisor
+                    .has_active_path(&normalize_wallpaper_key(&wp_path));
+                if apply_now.unwrap_or(true) && was_active {
+                    if let Err(e) = self.supervisor.reload(&self.settings) {
+                        reload_err = Some(e);
+                    } else if self.settings.sync_windows_wallpaper
+                        || self.settings.sync_windows_lockscreen
+                    {
+                        self.supervisor.sync_active_static_wallpapers(
+                            &self.settings,
+                            self.settings.sync_windows_wallpaper,
+                            self.settings.sync_windows_lockscreen,
+                        );
+                    }
                 }
 
                 let toast = match (save_res, reload_err) {
@@ -1683,6 +1739,9 @@ impl UiApp {
                     }
                 } else if let Err(e) = self.supervisor.reload(&self.settings) {
                     reload_err = Some(e);
+                } else if self.settings.sync_windows_wallpaper {
+                    self.supervisor
+                        .sync_active_static_wallpapers(&self.settings, true, false);
                 }
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_tray_tooltip();
@@ -1822,6 +1881,79 @@ impl UiApp {
             }
             UiRequest::NextWallpaper => {
                 self.advance_playlist();
+            }
+            UiRequest::NextWallpaperForMonitor { monitor_key } => {
+                let target = monitor_key.trim().to_string();
+                if !target.is_empty() {
+                    self.playlist_last_cycles
+                        .insert(target.clone(), Instant::now());
+                    self.advance_playlist_for_targets(&[target], true);
+                }
+            }
+            UiRequest::SetMonitorPlaylist {
+                monitor_key,
+                playlist_id,
+                interval_minutes,
+            } => {
+                let key = monitor_key.trim().to_string();
+                if !key.is_empty() {
+                    self.settings.set_monitor_playlist(
+                        key.clone(),
+                        MonitorPlaylistConfig {
+                            playlist_id,
+                            interval_minutes,
+                        },
+                    );
+                    self.playlist_last_cycles.insert(key, Instant::now());
+                    let save_res = self.settings.save(&self.config_path);
+                    let toast = match save_res {
+                        Ok(()) => Some(UiToast {
+                            kind: "ok".into(),
+                            message: self
+                                .tr_ui("toast.displayPlaylistUpdated", "Display playlist updated"),
+                        }),
+                        Err(e) => Some(UiToast {
+                            kind: "error".into(),
+                            message: e,
+                        }),
+                    };
+                    self.push_state_to_ui(toast);
+                }
+            }
+            UiRequest::HideWallpaper { path } => {
+                let wp_path = PathBuf::from(&path);
+                let norm = normalize_wallpaper_key(&wp_path);
+                if self.supervisor.has_active_path(&norm) {
+                    self.supervisor.stop();
+                    self.sync_tray_tooltip();
+                }
+                self.settings.hide_wallpaper(&wp_path);
+                self.settings
+                    .monitors
+                    .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
+                let _ = self.settings.save(&self.config_path);
+                self.rescan_library();
+                self.push_state_to_ui(Some(UiToast {
+                    kind: "info".into(),
+                    message: self.tr_ui(
+                        "toast.hiddenFromLibrary",
+                        "Hidden from library (restore anytime in Settings)",
+                    ),
+                }));
+            }
+            UiRequest::RestoreHiddenWallpapers => {
+                let restored = self.settings.clear_hidden_wallpapers();
+                let _ = self.settings.save(&self.config_path);
+                self.rescan_library();
+                let count_s = restored.to_string();
+                self.push_state_to_ui(Some(UiToast {
+                    kind: "ok".into(),
+                    message: self.tr_ui_fmt(
+                        "toast.restoredHidden",
+                        "Restored {count} hidden wallpapers",
+                        &[("count", count_s.as_str())],
+                    ),
+                }));
             }
             UiRequest::DeleteDownloadedWallpaper { path } => {
                 let wp_path = PathBuf::from(&path);
@@ -2029,6 +2161,8 @@ impl UiApp {
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
+                sync_windows_wallpaper,
+                sync_windows_lockscreen,
                 check_for_updates,
                 playlist_interval_minutes,
                 playlist_favorites_only,
@@ -2039,6 +2173,8 @@ impl UiApp {
             } => {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
+                let old_sync_desktop = self.settings.sync_windows_wallpaper;
+                let old_sync_lockscreen = self.settings.sync_windows_lockscreen;
 
                 if let Some(preset) = quality_preset {
                     self.settings.quality_preset = preset;
@@ -2121,6 +2257,12 @@ impl UiApp {
                         Err(err) => autostart_err = Some(err),
                     }
                 }
+                if let Some(sd) = sync_windows_wallpaper {
+                    self.settings.sync_windows_wallpaper = sd;
+                }
+                if let Some(sl) = sync_windows_lockscreen {
+                    self.settings.sync_windows_lockscreen = sl;
+                }
                 if let Some(upd_chk) = check_for_updates {
                     self.settings.check_for_updates = upd_chk;
                 }
@@ -2169,6 +2311,23 @@ impl UiApp {
                 } else {
                     self.supervisor.reload(&self.settings)
                 };
+                if old_sync_desktop && !self.settings.sync_windows_wallpaper {
+                    self.supervisor.restore_static_desktop();
+                }
+                if old_sync_lockscreen && !self.settings.sync_windows_lockscreen {
+                    self.supervisor.restore_static_lockscreen();
+                }
+                let newly_enabled_desktop =
+                    !old_sync_desktop && self.settings.sync_windows_wallpaper;
+                let newly_enabled_lockscreen =
+                    !old_sync_lockscreen && self.settings.sync_windows_lockscreen;
+                if newly_enabled_desktop || newly_enabled_lockscreen {
+                    self.supervisor.sync_active_static_wallpapers(
+                        &self.settings,
+                        newly_enabled_desktop,
+                        newly_enabled_lockscreen,
+                    );
+                }
                 self.sync_tray_tooltip();
 
                 let toast = match (autostart_err, save_res, reload_res) {
@@ -2198,7 +2357,11 @@ impl UiApp {
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
+                sync_windows_wallpaper,
+                sync_windows_lockscreen,
             } => {
+                let old_sync_desktop = self.settings.sync_windows_wallpaper;
+                let old_sync_lockscreen = self.settings.sync_windows_lockscreen;
                 if let Some(preset) = quality_preset {
                     self.settings.quality_preset = preset;
                 }
@@ -2247,10 +2410,33 @@ impl UiApp {
                         Err(err) => autostart_err = Some(err),
                     }
                 }
+                if let Some(v) = sync_windows_wallpaper {
+                    self.settings.sync_windows_wallpaper = v;
+                }
+                if let Some(v) = sync_windows_lockscreen {
+                    self.settings.sync_windows_lockscreen = v;
+                }
                 self.settings.onboarding_completed = true;
                 self.settings.sanitize();
                 let save_res = self.settings.save(&self.config_path);
                 let _ = self.supervisor.reload(&self.settings);
+                if old_sync_desktop && !self.settings.sync_windows_wallpaper {
+                    self.supervisor.restore_static_desktop();
+                }
+                if old_sync_lockscreen && !self.settings.sync_windows_lockscreen {
+                    self.supervisor.restore_static_lockscreen();
+                }
+                let newly_enabled_desktop =
+                    !old_sync_desktop && self.settings.sync_windows_wallpaper;
+                let newly_enabled_lockscreen =
+                    !old_sync_lockscreen && self.settings.sync_windows_lockscreen;
+                if newly_enabled_desktop || newly_enabled_lockscreen {
+                    self.supervisor.sync_active_static_wallpapers(
+                        &self.settings,
+                        newly_enabled_desktop,
+                        newly_enabled_lockscreen,
+                    );
+                }
                 self.sync_tray_tooltip();
 
                 let toast = match (autostart_err, save_res) {
@@ -2438,6 +2624,77 @@ impl UiApp {
                 self.yt_probe_cancel.store(true, Ordering::Release);
                 self.yt_dl_cancel.store(true, Ordering::Release);
             }
+            UiRequest::SaveMusicSettings {
+                music,
+                apply_if_active,
+            } => {
+                self.settings.music = music.to_config();
+                let save_res = self.settings.save(&self.config_path);
+                let mut reload_err = None;
+                if apply_if_active
+                    && let Err(e) = self
+                        .supervisor
+                        .reload_matching(frame_scene::is_music_wallpaper_dir, &self.settings)
+                {
+                    reload_err = Some(e);
+                }
+                let toast = match (save_res, reload_err) {
+                    (Err(e), _) | (_, Some(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), None) => None,
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::ApplyMusicWallpaper { monitor_key, music } => {
+                match ensure_music_wallpaper_dir() {
+                    Ok(dir) => {
+                        if let Some(dto) = music {
+                            self.settings.music = dto.to_config();
+                        }
+                        let target_mon = monitor_key
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                self.settings.resolved_default_monitor().to_string()
+                            });
+                        if target_mon == "default" {
+                            self.settings.monitors.clear();
+                        } else {
+                            self.settings.monitors.remove("default");
+                        }
+                        self.settings
+                            .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                        let save_res = self.settings.save(&self.config_path);
+                        let res = self.supervisor.apply_on_monitor(
+                            &target_mon,
+                            dir,
+                            Some("Now Playing (Music)".to_string()),
+                            &self.settings,
+                        );
+                        self.sync_tray_tooltip();
+                        let toast = match (save_res, res) {
+                            (Err(e), _) | (_, Err(e)) => Some(UiToast {
+                                kind: "error".into(),
+                                message: e,
+                            }),
+                            (Ok(()), Ok(())) => Some(UiToast {
+                                kind: "ok".into(),
+                                message: self
+                                    .tr_ui("toast.musicApplied", "Applied Now Playing (Music)"),
+                            }),
+                        };
+                        self.push_state_to_ui(toast);
+                    }
+                    Err(e) => {
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message: e,
+                        }));
+                    }
+                }
+            }
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);
                 let now_fav = self.settings.toggle_favorite(&wp_path);
@@ -2615,7 +2872,19 @@ impl UiApp {
             }
             UiRequest::RemoveImported { path } => {
                 let wp_path = PathBuf::from(&path);
+                let norm = normalize_wallpaper_key(&wp_path);
+                if self.supervisor.has_active_path(&norm) {
+                    self.supervisor.stop();
+                    self.sync_tray_tooltip();
+                }
                 if self.settings.remove_imported_wallpaper(&wp_path) {
+                    self.settings.favorites.retain(|k| k != &norm);
+                    for pl in &mut self.settings.playlists {
+                        pl.items.retain(|k| k != &norm);
+                    }
+                    self.settings
+                        .monitors
+                        .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
                     let _ = self.settings.save(&self.config_path);
                     self.rescan_library();
                     self.push_state_to_ui(Some(UiToast {
@@ -2801,6 +3070,13 @@ impl UiApp {
                     if let Some(url) = release_url {
                         let _ = open_external_uri(&url);
                     }
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: self.tr_ui(
+                            "toast.portableUpdateOpened",
+                            "Opened GitHub Releases (portable build)",
+                        ),
+                    }));
                     return;
                 }
                 if let Some(url) = msi_url {
@@ -2886,45 +3162,87 @@ impl UiApp {
             let disp = self.settings.display_override_for_path(p);
             item.alignment = disp.alignment;
             item.playback_speed = disp.playback_speed;
+            item.saturation = disp.saturation;
+            item.hue = disp.hue;
+            item.brightness = disp.brightness;
+            item.contrast = disp.contrast;
+            item.gamma = disp.gamma;
         }
     }
 
     /// Moves every rotating display on to its next wallpaper (see [`rotation_targets`]).
     fn advance_playlist(&mut self) {
-        let pool: Vec<(String, PathBuf, String)> = {
-            let playlist = self
-                .settings
-                .active_playlist_id
-                .as_ref()
-                .and_then(|id| self.settings.playlists.iter().find(|p| &p.id == id))
-                .map(|p| p.items.iter().map(String::as_str).collect::<BTreeSet<_>>());
-            self.library
-                .iter()
-                .filter(|w| match &playlist {
-                    Some(keys) => keys.contains(w.norm_key.as_str()),
-                    None => !self.settings.playlist_favorites_only || w.is_favorite,
-                })
-                .map(|w| (w.norm_key.clone(), PathBuf::from(&w.path), w.title.clone()))
-                .collect()
-        };
-        if pool.is_empty() {
-            return;
-        }
-        let keys: Vec<&str> = pool.iter().map(|(key, _, _)| key.as_str()).collect();
         let connected = enumerate_monitors()
             .ok()
             .map(|ms| ms.into_iter().map(|m| m.device_name).collect());
+        let targets = rotation_targets(&self.settings, connected.as_ref());
+        let now = Instant::now();
+        for t in &targets {
+            self.playlist_last_cycles.insert(t.clone(), now);
+        }
+        self.advance_playlist_for_targets(&targets, false);
+    }
 
-        let mut picks: Vec<(String, usize)> = Vec::new();
-        for target in rotation_targets(&self.settings, connected.as_ref()) {
+    /// Moves each display in `targets` to the next wallpaper from its own effective playlist (#78).
+    /// Displays sharing the same playlist still rotate independently and avoid showing duplicates
+    /// across monitors whenever the pool has enough wallpapers.
+    fn advance_playlist_for_targets(&mut self, targets: &[String], manual_single: bool) {
+        if targets.is_empty() || self.library.is_empty() {
+            return;
+        }
+        // Track currently displayed wallpaper keys across monitors so independent displays sharing
+        // the same playlist prefer distinct wallpapers whenever possible.
+        let mut occupied_by_monitor: BTreeMap<String, String> = self
+            .settings
+            .monitors
+            .iter()
+            .map(|(k, a)| (k.clone(), normalize_wallpaper_key(&a.wallpaper_path)))
+            .collect();
+
+        let mut picks: Vec<(String, PathBuf, String)> = Vec::new();
+        for target in targets {
+            let source = effective_monitor_playlist(&self.settings, target);
+            if source == EffectivePlaylistSource::Off {
+                if manual_single {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: self.tr_ui(
+                            "toast.displayPlaylistOff",
+                            "Playlist rotation is set to Off for this display",
+                        ),
+                    }));
+                }
+                continue;
+            }
+            let pool_indices = pool_indices_for_source(&self.library, &self.settings, source);
+            if pool_indices.is_empty() {
+                continue;
+            }
+            let keys: Vec<&str> = pool_indices
+                .iter()
+                .map(|&i| self.library[i].norm_key.as_str())
+                .collect();
+
             let current = self
                 .settings
                 .monitors
-                .get(&target)
+                .get(target)
                 .map(|a| a.wallpaper_path.as_path())
                 .or_else(|| self.supervisor.active_path())
                 .map(normalize_wallpaper_key)
                 .unwrap_or_default();
+
+            let other_keys: BTreeSet<&str> = occupied_by_monitor
+                .iter()
+                .filter(|(k, _)| k.as_str() != target.as_str())
+                .map(|(_, v)| v.as_str())
+                .collect();
+            let used: Vec<usize> = keys
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, k)| other_keys.contains(k).then_some(pos))
+                .collect();
+
             let start = if self.settings.playlist_shuffle {
                 self.shuffle_nonce = self.shuffle_nonce.wrapping_add(1);
                 let ticks_100ns = std::time::SystemTime::now()
@@ -2932,35 +3250,39 @@ impl UiApp {
                     .map_or(1u64, |d| (d.as_nanos() / 100) as u64);
                 shuffle_start_index(ticks_100ns, self.shuffle_nonce)
             } else {
-                self.playlist_cursor + 1
+                self.playlist_cursors.get(target).copied().unwrap_or(0) + 1
             };
-            let used: Vec<usize> = picks.iter().map(|(_, idx)| *idx).collect();
-            let Some(idx) = pick_next(&keys, start, &current, &used) else {
+            let Some(pos) = pick_next(&keys, start, &current, &used) else {
                 continue;
             };
             if !self.settings.playlist_shuffle {
-                self.playlist_cursor = idx;
+                self.playlist_cursors.insert(target.clone(), pos);
             }
-            picks.push((target, idx));
+            let item = &self.library[pool_indices[pos]];
+            occupied_by_monitor.insert(target.clone(), item.norm_key.clone());
+            picks.push((
+                target.clone(),
+                PathBuf::from(&item.path),
+                item.title.clone(),
+            ));
         }
         if picks.is_empty() {
             return;
         }
 
-        for (target, idx) in &picks {
+        for (target, path, _) in &picks {
             if target == "default" {
                 self.settings.monitors.clear();
             } else {
                 self.settings.monitors.remove("default");
             }
             self.settings
-                .set_monitor_wallpaper(target.clone(), pool[*idx].1.clone());
+                .set_monitor_wallpaper(target.clone(), path.clone());
         }
         let _ = self.settings.save(&self.config_path);
 
         let mut switched: Vec<&str> = Vec::new();
-        for (target, idx) in &picks {
-            let (_, path, title) = &pool[*idx];
+        for (target, path, title) in &picks {
             match self.supervisor.apply_on_monitor(
                 target,
                 path.clone(),
@@ -2985,26 +3307,117 @@ impl UiApp {
     }
 }
 
+/// Effective playlist rotation source resolved for one display (#78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectivePlaylistSource<'a> {
+    /// Playlist rotation explicitly disabled for this display.
+    Off,
+    /// Rotate across all library items (or favorites only when `playlist_favorites_only` is set).
+    AllOrFavorites,
+    /// Rotate strictly from the named playlist with this ID.
+    Named(&'a str),
+}
+
+fn effective_monitor_playlist<'a>(
+    settings: &'a AppSettings,
+    target: &str,
+) -> EffectivePlaylistSource<'a> {
+    if let Some(cfg) = settings.monitor_playlists.get(target)
+        && let Some(pid) = cfg.playlist_id.as_deref()
+    {
+        if pid == MONITOR_PLAYLIST_OFF {
+            return EffectivePlaylistSource::Off;
+        }
+        if pid == MONITOR_PLAYLIST_ALL {
+            return EffectivePlaylistSource::AllOrFavorites;
+        }
+        if settings.playlists.iter().any(|p| p.id == pid) {
+            return EffectivePlaylistSource::Named(pid);
+        }
+    }
+    if let Some(global_id) = settings.active_playlist_id.as_deref()
+        && settings.playlists.iter().any(|p| p.id == global_id)
+    {
+        return EffectivePlaylistSource::Named(global_id);
+    }
+    EffectivePlaylistSource::AllOrFavorites
+}
+
+fn effective_monitor_interval_minutes(settings: &AppSettings, target: &str) -> u32 {
+    if effective_monitor_playlist(settings, target) == EffectivePlaylistSource::Off {
+        return 0;
+    }
+    settings
+        .monitor_playlists
+        .get(target)
+        .and_then(|c| c.interval_minutes)
+        .unwrap_or(settings.playlist_interval_minutes)
+}
+
+fn pool_indices_for_source(
+    library: &[UiWallpaperItem],
+    settings: &AppSettings,
+    source: EffectivePlaylistSource<'_>,
+) -> Vec<usize> {
+    match source {
+        EffectivePlaylistSource::Off => Vec::new(),
+        EffectivePlaylistSource::Named(id) => {
+            let Some(pl) = settings.playlists.iter().find(|p| p.id == id) else {
+                return Vec::new();
+            };
+            let allowed: BTreeSet<&str> = pl.items.iter().map(String::as_str).collect();
+            library
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, w)| allowed.contains(w.norm_key.as_str()).then_some(idx))
+                .collect()
+        }
+        EffectivePlaylistSource::AllOrFavorites => library
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, w)| {
+                (!settings.playlist_favorites_only || w.is_favorite).then_some(idx)
+            })
+            .collect(),
+    }
+}
+
 /// Monitor keys a playlist rotation advances, each with its own wallpaper.
 ///
-/// With independent per-display assignments this is every assigned display, so rotating never
-/// links displays the user set up separately. `connected` limits it to attached displays (`None`
-/// when they could not be enumerated); detached ones keep their saved assignment.
+/// With independent per-display assignments or per-display playlists this is every assigned or
+/// playlist-configured connected display, so rotating never links displays the user set up
+/// separately. `connected` limits it to attached displays (`None` when they could not be
+/// enumerated); detached ones keep their saved assignment.
 fn rotation_targets(settings: &AppSettings, connected: Option<&BTreeSet<String>>) -> Vec<String> {
     let default_mon = settings.resolved_default_monitor();
     if default_mon != "default" || !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
         return vec![default_mon.to_string()];
     }
-    let assigned: Vec<&String> = settings
+    let mut keys: BTreeSet<&String> = settings
         .monitors
         .keys()
         .filter(|k| *k != "default")
         .collect();
-    if assigned.is_empty() {
+    let has_per_display_playlists = settings.monitor_playlists.keys().any(|k| k != "default");
+    for k in settings
+        .monitor_playlists
+        .keys()
+        .filter(|k| *k != "default")
+    {
+        keys.insert(k);
+    }
+    if has_per_display_playlists
+        && (settings.monitors.is_empty() || settings.monitors.contains_key("default"))
+        && let Some(conn) = connected
+    {
+        for k in conn {
+            keys.insert(k);
+        }
+    }
+    if keys.is_empty() {
         return vec!["default".to_string()];
     }
-    assigned
-        .into_iter()
+    keys.into_iter()
         .filter(|k| connected.is_none_or(|c| c.contains(*k)))
         .cloned()
         .collect()
@@ -3119,5 +3532,91 @@ mod tests {
         }
         assert_eq!(seen10.len(), 10, "all 10 playlist slots must be reachable");
         assert_eq!(seen12.len(), 12, "all 12 playlist slots must be reachable");
+    }
+
+    #[test]
+    fn per_display_playlists_resolve_independently_including_off_and_all() {
+        let mut s = settings("per_monitor", "default", &[D1, D2]);
+        s.playlists = vec![
+            frame_scene::NamedPlaylist {
+                id: "pl-space".into(),
+                name: "Space".into(),
+                items: vec!["w1".into(), "w2".into()],
+            },
+            frame_scene::NamedPlaylist {
+                id: "pl-nature".into(),
+                name: "Nature".into(),
+                items: vec!["w3".into()],
+            },
+        ];
+        s.active_playlist_id = Some("pl-space".into());
+        s.playlist_interval_minutes = 15;
+
+        // D1 inherits global (pl-space, 15m), D2 overrides to pl-nature with 30m.
+        s.set_monitor_playlist(
+            D2,
+            MonitorPlaylistConfig {
+                playlist_id: Some("pl-nature".into()),
+                interval_minutes: Some(30),
+            },
+        );
+        assert_eq!(
+            effective_monitor_playlist(&s, D1),
+            EffectivePlaylistSource::Named("pl-space")
+        );
+        assert_eq!(effective_monitor_interval_minutes(&s, D1), 15);
+        assert_eq!(
+            effective_monitor_playlist(&s, D2),
+            EffectivePlaylistSource::Named("pl-nature")
+        );
+        assert_eq!(effective_monitor_interval_minutes(&s, D2), 30);
+
+        // Explicit Off disables auto-interval even when global interval is non-zero.
+        s.set_monitor_playlist(
+            D2,
+            MonitorPlaylistConfig {
+                playlist_id: Some(MONITOR_PLAYLIST_OFF.into()),
+                interval_minutes: Some(10),
+            },
+        );
+        assert_eq!(
+            effective_monitor_playlist(&s, D2),
+            EffectivePlaylistSource::Off
+        );
+        assert_eq!(effective_monitor_interval_minutes(&s, D2), 0);
+
+        // Explicit All overrides global named playlist.
+        s.set_monitor_playlist(
+            D2,
+            MonitorPlaylistConfig {
+                playlist_id: Some(MONITOR_PLAYLIST_ALL.into()),
+                interval_minutes: Some(0),
+            },
+        );
+        assert_eq!(
+            effective_monitor_playlist(&s, D2),
+            EffectivePlaylistSource::AllOrFavorites
+        );
+        assert_eq!(effective_monitor_interval_minutes(&s, D2), 0);
+    }
+
+    #[test]
+    fn rotation_targets_include_displays_configured_with_per_display_playlists() {
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        let mut s = settings("per_monitor", "default", &["default"]);
+        s.playlists = vec![frame_scene::NamedPlaylist {
+            id: "pl-1".into(),
+            name: "Chill".into(),
+            items: vec!["w1".into()],
+        }];
+        s.set_monitor_playlist(
+            D1,
+            MonitorPlaylistConfig {
+                playlist_id: Some("pl-1".into()),
+                interval_minutes: Some(5),
+            },
+        );
+        // Configuring D1 splits rotation across connected displays instead of collapsing to "default".
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
     }
 }

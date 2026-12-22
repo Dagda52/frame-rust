@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
-    AppRule, AppSettings, ComboOption, LibraryScanResult, NamedPlaylist, ProjectProperty,
-    WallpaperLibraryEntry, WallpaperType, normalize_wallpaper_key,
+    AppRule, AppSettings, ComboOption, LibraryScanResult, MonitorPlaylistConfig,
+    MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperType,
+    normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,7 +79,8 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
-    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`) and playback speed (`0.25..=2.0`).
+    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`), playback speed
+    /// (`0.25..=2.0`), and optional color/tone adjustments (#11).
     SaveWallpaperDisplay {
         /// Wallpaper directory or file path.
         path: String,
@@ -86,6 +88,21 @@ pub enum UiRequest {
         alignment: String,
         /// Playback / animation speed multiplier (`0.25..=2.0`).
         playback_speed: f32,
+        /// Color saturation multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        saturation: Option<f32>,
+        /// Hue rotation in degrees (`-180.0..=180.0`, default `0.0`).
+        #[serde(default)]
+        hue: Option<f32>,
+        /// Brightness multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        brightness: Option<f32>,
+        /// Contrast multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        contrast: Option<f32>,
+        /// Gamma exponent (`0.25..=2.5`, default `1.0`).
+        #[serde(default)]
+        gamma: Option<f32>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -114,11 +131,36 @@ pub enum UiRequest {
     },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
+    /// Advance only a single display to the next wallpaper from its assigned playlist (#78).
+    NextWallpaperForMonitor {
+        /// Display device name (e.g. `\\.\DISPLAY1`) or `"default"`.
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+    },
+    /// Assign or clear a per-display playlist and/or rotation interval override (#78).
+    SetMonitorPlaylist {
+        /// Display device name (e.g. `\\.\DISPLAY1`).
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+        /// Named playlist ID, `"__all__"`, `"__off__"`, or `None` to inherit global.
+        #[serde(default, rename = "playlistId", alias = "playlist_id")]
+        playlist_id: Option<String>,
+        /// Optional auto-cycle interval in minutes (`None` = inherit global, `Some(0)` = off).
+        #[serde(default, rename = "intervalMinutes", alias = "interval_minutes")]
+        interval_minutes: Option<u32>,
+    },
     /// Safely delete a downloaded external or catalog wallpaper from `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\`.
     DeleteDownloadedWallpaper {
         /// Managed wallpaper directory path on disk.
         path: String,
     },
+    /// Hide a scanned/Workshop wallpaper from the Installed library without deleting files on disk (#77).
+    HideWallpaper {
+        /// Wallpaper directory or file path.
+        path: String,
+    },
+    /// Restore all user-hidden library wallpapers (#77).
+    RestoreHiddenWallpapers,
     /// Import one or more files or folders dropped onto the `frame-ui` window via Drag & Drop.
     ImportDroppedPaths {
         /// Absolute Windows paths dropped by the user.
@@ -183,6 +225,12 @@ pub enum UiRequest {
         close_to_tray: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
         /// Automatically check GitHub Releases for updates on startup.
         #[serde(default)]
         check_for_updates: Option<bool>,
@@ -244,6 +292,12 @@ pub enum UiRequest {
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         #[serde(default)]
         start_with_windows: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
     },
     /// Immediately toggle Windows startup (`HKCU\...\Run`) and persist `start_with_windows`.
     SetAutostart {
@@ -375,6 +429,27 @@ pub enum UiRequest {
     },
     /// Cancel any in-flight YouTube probe or download task.
     CancelYouTubeTask,
+    /// Save preferences for the built-in Now Playing / Music wallpaper (and hot-reload if active).
+    SaveMusicSettings {
+        /// Updated music wallpaper toggle configuration.
+        music: UiMusicSettingsDto,
+        /// Reload immediately if the Music wallpaper is currently running.
+        #[serde(
+            default = "default_true_ipc",
+            rename = "applyIfActive",
+            alias = "apply_if_active"
+        )]
+        apply_if_active: bool,
+    },
+    /// Create/refresh the managed Music wallpaper manifest and apply it to the target display.
+    ApplyMusicWallpaper {
+        /// Target monitor key (`"default"` or `\\.\DISPLAY1`).
+        #[serde(default, rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: Option<String>,
+        /// Optional updated toggles saved before launch.
+        #[serde(default)]
+        music: Option<UiMusicSettingsDto>,
+    },
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
         /// Folder path on disk.
@@ -410,6 +485,8 @@ pub struct UiStateSnapshot {
     pub we_installed: bool,
     /// SteamCMD state: `"missing"`, `"login"`, or `"ready"`.
     pub steamcmd: &'static str,
+    /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
+    pub is_portable_install: bool,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
@@ -505,6 +582,16 @@ pub struct UiWallpaperItem {
     pub alignment: String,
     /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
     pub playback_speed: f32,
+    /// Per-wallpaper color saturation multiplier (`0.0..=2.0`, default `1.0`).
+    pub saturation: f32,
+    /// Per-wallpaper hue shift in degrees (`-180.0..=180.0`, default `0.0`).
+    pub hue: f32,
+    /// Per-wallpaper brightness multiplier (`0.0..=2.0`, default `1.0`).
+    pub brightness: f32,
+    /// Per-wallpaper contrast multiplier (`0.0..=2.0`, default `1.0`).
+    pub contrast: f32,
+    /// Per-wallpaper gamma exponent (`0.25..=2.5`, default `1.0`).
+    pub gamma: f32,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -539,6 +626,72 @@ pub struct UiComboOption {
     pub label: String,
     /// Value string or JSON value.
     pub value: Value,
+}
+
+/// Serializable toggle configuration for the built-in native Music wallpaper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiMusicSettingsDto {
+    /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
+    pub source_filter: String,
+    /// Enable live WASAPI loopback FFT visualizer (`false` disables audio capture entirely).
+    pub visualizer_enabled: bool,
+    /// Visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
+    pub visualizer_style: String,
+    /// Backdrop style: `"blur"`, `"gradient"`, or `"minimal"`.
+    pub backdrop_style: String,
+    /// Render the SMTC album cover card.
+    pub show_album_art: bool,
+    /// Render track title, artist, and source badge.
+    pub show_track_info: bool,
+    /// Render timeline progress bar and timestamps.
+    pub show_progress: bool,
+    /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
+    pub exclude_browsers: bool,
+    /// Render clickable Prev / Play-Pause / Next desktop controls.
+    pub show_controls: bool,
+}
+
+impl Default for UiMusicSettingsDto {
+    fn default() -> Self {
+        Self::from(&MusicWallpaperConfig::default())
+    }
+}
+
+impl From<&MusicWallpaperConfig> for UiMusicSettingsDto {
+    fn from(m: &MusicWallpaperConfig) -> Self {
+        Self {
+            source_filter: m.source_filter.clone(),
+            visualizer_enabled: m.visualizer_enabled,
+            visualizer_style: m.visualizer_style.clone(),
+            backdrop_style: m.backdrop_style.clone(),
+            show_album_art: m.show_album_art,
+            show_track_info: m.show_track_info,
+            show_progress: m.show_progress,
+            exclude_browsers: m.exclude_browsers,
+            show_controls: m.show_controls,
+        }
+    }
+}
+
+impl UiMusicSettingsDto {
+    /// Converts this UI payload into a sanitized [`MusicWallpaperConfig`].
+    #[must_use]
+    pub fn to_config(&self) -> MusicWallpaperConfig {
+        let mut cfg = MusicWallpaperConfig {
+            source_filter: self.source_filter.clone(),
+            visualizer_enabled: self.visualizer_enabled,
+            visualizer_style: self.visualizer_style.clone(),
+            backdrop_style: self.backdrop_style.clone(),
+            show_album_art: self.show_album_art,
+            show_track_info: self.show_track_info,
+            show_progress: self.show_progress,
+            exclude_browsers: self.exclude_browsers,
+            show_controls: self.show_controls,
+        };
+        cfg.sanitize();
+        cfg
+    }
 }
 
 /// Serializable settings model synchronized with `AppSettings`.
@@ -591,12 +744,20 @@ pub struct UiSettingsDto {
     pub playlists: Vec<NamedPlaylist>,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
+    /// Optional per-display playlist and interval overrides (#78).
+    pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
+    /// Number of wallpapers currently hidden from the Installed library (#77).
+    pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
+    /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+    pub sync_windows_wallpaper: bool,
+    /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+    pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer versions on startup.
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -613,6 +774,8 @@ pub struct UiSettingsDto {
     pub we_assets_override: Option<String>,
     /// Custom library folder paths.
     pub extra_library_dirs: Vec<String>,
+    /// Built-in Now Playing / Music wallpaper toggles.
+    pub music: UiMusicSettingsDto,
 }
 
 impl From<&AppSettings> for UiSettingsDto {
@@ -641,9 +804,13 @@ impl From<&AppSettings> for UiSettingsDto {
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
+            monitor_playlists: s.monitor_playlists.clone(),
+            hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
+            sync_windows_wallpaper: s.sync_windows_wallpaper,
+            sync_windows_lockscreen: s.sync_windows_lockscreen,
             check_for_updates: s.check_for_updates,
             onboarding_completed: s.onboarding_completed,
             workshop_notice_dismissed: s.workshop_notice_dismissed,
@@ -659,6 +826,7 @@ impl From<&AppSettings> for UiSettingsDto {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            music: UiMusicSettingsDto::from(&s.music),
         }
     }
 }
@@ -675,6 +843,9 @@ pub fn build_library_items(
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in &scan.entries {
+        if settings.is_hidden(&entry.dir) {
+            continue;
+        }
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
         let fallback_video = (entry.preview_path.is_none()
@@ -703,7 +874,7 @@ pub fn build_library_items(
     }
 
     for imp in &settings.imported_wallpapers {
-        if !imp.exists() {
+        if !imp.exists() || settings.is_hidden(imp) {
             continue;
         }
         let norm_key = normalize_wallpaper_key(imp);
@@ -788,6 +959,7 @@ fn imported_path_to_ui(
                 frame_scene::WallpaperType::Web => "Web",
                 frame_scene::WallpaperType::Application => "Application",
                 frame_scene::WallpaperType::Live2D => "Live2D",
+                frame_scene::WallpaperType::Music => "Music",
                 _ => "Scene",
             })
             .unwrap_or_else(|| {
@@ -890,6 +1062,11 @@ fn imported_path_to_ui(
             audio_volume: settings.audio_override_for_path(path).volume,
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
+            saturation: disp.saturation,
+            hue: disp.hue,
+            brightness: disp.brightness,
+            contrast: disp.contrast,
+            gamma: disp.gamma,
         });
     }
 
@@ -969,6 +1146,11 @@ fn imported_path_to_ui(
         audio_volume: settings.audio_override_for_path(path).volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        saturation: disp.saturation,
+        hue: disp.hue,
+        brightness: disp.brightness,
+        contrast: disp.contrast,
+        gamma: disp.gamma,
     })
 }
 
@@ -1032,11 +1214,17 @@ fn wallpaper_entry_to_ui(
         audio_volume: audio_ov.volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        saturation: disp.saturation,
+        hue: disp.hue,
+        brightness: disp.brightness,
+        contrast: disp.contrast,
+        gamma: disp.gamma,
     }
 }
 
 /// Returns `true` strictly when `path` is a child inside `frame-rust`'s own managed
-/// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories.
+/// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories,
+/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]).
 #[must_use]
 pub fn is_managed_deletable_path(path: &Path) -> bool {
     let Ok(canon_target) = std::fs::canonicalize(path) else {
@@ -1054,7 +1242,32 @@ pub fn is_managed_deletable_path(path: &Path) -> bool {
             return true;
         }
     }
-    false
+    is_standalone_workshop_copy(&canon_target)
+}
+
+/// Returns `true` for `<root>/steamapps/workshop/content/431960/<id>` when `<root>` is a copy the
+/// user keeps outside Steam. Folders of a real Steam library are never deletable: Steam owns them
+/// and would download the item again.
+fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
+    let is_item = canon_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let Some(content) = canon_target.parent().filter(|_| is_item) else {
+        return false;
+    };
+    if !content.ends_with(Path::new("steamapps/workshop/content/431960")) {
+        return false;
+    }
+    let Some(steamapps) = content.ancestors().nth(3) else {
+        return false;
+    };
+    let steam_markers = [
+        steamapps.join("workshop").join("appworkshop_431960.acf"),
+        steamapps.join("libraryfolders.vdf"),
+        steamapps.join("..").join("libraryfolder.vdf"),
+    ];
+    !steam_markers.iter().any(|marker| marker.exists())
 }
 
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
@@ -1308,6 +1521,29 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req5, UiRequest::FetchExternalSource { .. }));
+
+        let req_music: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveMusicSettings","music":{"sourceFilter":"spotify","visualizerEnabled":false,"visualizerStyle":"wave","backdropStyle":"minimal","showAlbumArt":true,"showTrackInfo":true,"showProgress":false},"applyIfActive":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            req_music,
+            UiRequest::SaveMusicSettings {
+                apply_if_active: false,
+                ref music,
+            } if music.source_filter == "spotify" && !music.visualizer_enabled
+        ));
+
+        let req_apply_music: UiRequest =
+            serde_json::from_str(r#"{"cmd":"applyMusicWallpaper","monitorKey":"\\\\.\\DISPLAY2"}"#)
+                .unwrap();
+        assert!(matches!(
+            req_apply_music,
+            UiRequest::ApplyMusicWallpaper {
+                monitor_key: Some(ref m),
+                music: None,
+            } if m == r"\\.\DISPLAY2"
+        ));
     }
 
     #[test]
@@ -1318,6 +1554,30 @@ mod tests {
         assert_eq!(a, a_again);
         assert_ne!(a, b);
         assert!(a.starts_with("wp_"));
+    }
+
+    #[test]
+    fn only_standalone_workshop_copies_are_deletable() {
+        let root = std::env::temp_dir().join(format!("frame-ui-copy-{}", std::process::id()));
+        let content = root.join("steamapps/workshop/content/431960");
+        let item = content.join("123456");
+        std::fs::create_dir_all(item.join("materials")).unwrap();
+        std::fs::create_dir_all(content.join("notes")).unwrap();
+        assert!(is_managed_deletable_path(&item));
+        assert!(!is_managed_deletable_path(&content));
+        assert!(!is_managed_deletable_path(&content.join("notes")));
+        assert!(!is_managed_deletable_path(&item.join("materials")));
+
+        for marker in [
+            "libraryfolder.vdf",
+            "steamapps/libraryfolders.vdf",
+            "steamapps/workshop/appworkshop_431960.acf",
+        ] {
+            std::fs::write(root.join(marker), "").unwrap();
+            assert!(!is_managed_deletable_path(&item), "{marker}");
+            std::fs::remove_file(root.join(marker)).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -20,6 +20,7 @@ use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
 
 use crate::i18n::{tr_fmt, tr_or};
+use crate::static_wallpaper::StaticWallpaperSyncer;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -49,6 +50,8 @@ pub struct SupervisorStatus {
     pub pid: Option<u32>,
     /// Total live Working Set RAM across all running wallpaper workers in MiB.
     pub memory_mb: Option<f32>,
+    /// `true` when any active worker is running the built-in Now Playing / Music wallpaper.
+    pub music_active: bool,
     /// Live network & playback telemetry from the active stream worker (if streaming).
     pub stream_telemetry: Option<StreamTelemetry>,
     /// Total stream bytes downloaded across the entire `frame-rust` app session.
@@ -167,6 +170,7 @@ pub struct WallpaperSupervisor {
     next_event_seq: u64,
     paused: bool,
     last_error: Option<String>,
+    static_syncer: StaticWallpaperSyncer,
 }
 
 impl WallpaperSupervisor {
@@ -184,6 +188,7 @@ impl WallpaperSupervisor {
             next_event_seq: 1,
             paused: false,
             last_error: None,
+            static_syncer: StaticWallpaperSyncer::new(),
         }
     }
 
@@ -288,6 +293,8 @@ impl WallpaperSupervisor {
             }
         }
 
+        let sync_key = key.clone();
+        let sync_path = wallpaper_path.clone();
         self.workers.insert(
             key.clone(),
             WorkerSlot {
@@ -298,7 +305,81 @@ impl WallpaperSupervisor {
                 telemetry,
             },
         );
+        if settings.sync_windows_wallpaper || settings.sync_windows_lockscreen {
+            let update_lockscreen = sync_key == "default"
+                || self.workers.len() == 1
+                || is_primary_monitor_key(&sync_key);
+            self.static_syncer.schedule_apply(
+                &sync_key,
+                sync_path,
+                self.worker_exe.clone(),
+                settings,
+                update_lockscreen,
+            );
+        }
         Ok(())
+    }
+
+    /// Synchronizes all currently active wallpapers to the static Windows desktop wallpaper
+    /// and/or lock screen (used when the user enables sync while wallpapers are already running).
+    pub fn sync_active_static_wallpapers(
+        &self,
+        settings: &AppSettings,
+        sync_desktop: bool,
+        sync_lockscreen: bool,
+    ) {
+        if !sync_desktop && !sync_lockscreen {
+            return;
+        }
+        let mut effective = settings.clone();
+        effective.sync_windows_wallpaper = sync_desktop;
+        effective.sync_windows_lockscreen = sync_lockscreen;
+
+        let mut lockscreen_scheduled = false;
+        let primary_key = primary_monitor_key();
+        for (mon_key, slot) in &self.workers {
+            let wants_lock = sync_lockscreen
+                && !lockscreen_scheduled
+                && (mon_key == "default"
+                    || self.workers.len() == 1
+                    || primary_key
+                        .as_deref()
+                        .is_some_and(|pk| pk.eq_ignore_ascii_case(mon_key)));
+            if wants_lock {
+                lockscreen_scheduled = true;
+            }
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                wants_lock,
+            );
+        }
+        // Fallback if none of the active per-monitor keys matched the primary display.
+        if sync_lockscreen
+            && !lockscreen_scheduled
+            && let Some((mon_key, slot)) = self.workers.iter().next()
+        {
+            effective.sync_windows_wallpaper = false;
+            self.static_syncer.schedule_apply(
+                mon_key,
+                slot.wallpaper_path.clone(),
+                self.worker_exe.clone(),
+                &effective,
+                true,
+            );
+        }
+    }
+
+    /// Restores the backed-up original Windows static desktop wallpaper asynchronously.
+    pub fn restore_static_desktop(&self) {
+        self.static_syncer.schedule_restore_desktop();
+    }
+
+    /// Restores the backed-up original Windows lock screen image asynchronously.
+    pub fn restore_static_lockscreen(&self) {
+        self.static_syncer.schedule_restore_lockscreen();
     }
 
     /// Launches a wallpaper across all displays (`"default"`).
@@ -360,15 +441,50 @@ impl WallpaperSupervisor {
     /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
     /// properties or settings take effect with zero desktop flash.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.reload_matching(|_| true, settings)
+    }
+
+    /// Restarts only active workers whose wallpaper path matches `predicate`.
+    pub fn reload_matching<F>(&mut self, predicate: F, settings: &AppSettings) -> Result<(), String>
+    where
+        F: Fn(&Path) -> bool,
+    {
         if self.workers.is_empty() || self.paused {
             return Ok(());
         }
         let targets: Vec<(String, PathBuf, String)> = self
             .workers
             .iter()
+            .filter(|(_, s)| predicate(&s.wallpaper_path))
             .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
             .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
         self.last_error = None;
+        for (key, path, title) in targets {
+            self.apply_on_monitor(&key, path, Some(title), settings)?;
+        }
+        Ok(())
+    }
+
+    /// Restarts only the workers showing `normalized_key`, leaving other monitors untouched.
+    pub fn reload_wallpaper(
+        &mut self,
+        normalized_key: &str,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        if self.paused {
+            return Ok(());
+        }
+        let targets: Vec<(String, PathBuf, String)> = self
+            .workers
+            .iter()
+            .filter(|(_, s)| {
+                frame_scene::normalize_wallpaper_key(&s.wallpaper_path) == normalized_key
+            })
+            .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
+            .collect();
         for (key, path, title) in targets {
             self.apply_on_monitor(&key, path, Some(title), settings)?;
         }
@@ -551,6 +667,10 @@ impl WallpaperSupervisor {
         };
 
         let (stream_telemetry, active_bytes) = self.aggregate_stream_telemetry();
+        let music_active = self
+            .workers
+            .values()
+            .any(|s| s.child.is_some() && frame_scene::is_music_wallpaper_dir(&s.wallpaper_path));
 
         SupervisorStatus {
             state: state.to_string(),
@@ -559,6 +679,7 @@ impl WallpaperSupervisor {
             worker_count: running_count,
             pid: first.and_then(|s| s.child.as_ref().map(Child::id)),
             memory_mb: self.worker_memory_mb(),
+            music_active,
             stream_telemetry,
             session_network_bytes: self.completed_network_bytes.saturating_add(active_bytes),
             paused: self.paused,
@@ -633,6 +754,34 @@ impl WallpaperSupervisor {
         if let Some(we_assets) = &settings.we_assets_override {
             cmd.arg("--we-assets").arg(we_assets);
         }
+        if frame_scene::is_music_wallpaper_dir(wallpaper_path) {
+            cmd.arg("--source")
+                .arg(&settings.music.source_filter)
+                .arg(if settings.music.visualizer_enabled {
+                    "--visualizer"
+                } else {
+                    "--no-visualizer"
+                })
+                .arg("--viz-style")
+                .arg(&settings.music.visualizer_style)
+                .arg("--backdrop")
+                .arg(&settings.music.backdrop_style);
+            if !settings.music.show_album_art {
+                cmd.arg("--no-art");
+            }
+            if !settings.music.show_track_info {
+                cmd.arg("--no-info");
+            }
+            if !settings.music.show_progress {
+                cmd.arg("--no-progress");
+            }
+            if settings.music.exclude_browsers {
+                cmd.arg("--exclude-browsers");
+            }
+            if !settings.music.show_controls {
+                cmd.arg("--no-controls");
+            }
+        }
         let stderr_stdio = open_worker_stderr_log()
             .map(Stdio::from)
             .unwrap_or_else(Stdio::null);
@@ -705,6 +854,18 @@ fn take_slot_bytes(telemetry: &SharedTelemetry) -> u64 {
         .ok()
         .and_then(|mut g| g.take().map(|t| t.session_bytes))
         .unwrap_or(0)
+}
+
+fn primary_monitor_key() -> Option<String> {
+    frame_desktop_host::enumerate_monitors()
+        .ok()?
+        .into_iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.device_name)
+}
+
+fn is_primary_monitor_key(monitor_key: &str) -> bool {
+    primary_monitor_key().is_some_and(|pk| pk.eq_ignore_ascii_case(monitor_key))
 }
 
 fn worker_stderr_log_path() -> PathBuf {

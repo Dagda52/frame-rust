@@ -48,6 +48,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 const YOUTUBE_JS: &str = include_str!("../assets/youtube.js");
+const MUSIC_JS: &str = include_str!("../assets/music.js");
 
 /// Embedded Simplified Chinese translation catalog (served only when `zh-CN` is selected).
 pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
@@ -106,6 +107,11 @@ pub fn serve_ui_request(
             StatusCode::OK,
             "application/javascript; charset=utf-8",
             YOUTUBE_JS,
+        ),
+        "music.js" => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            MUSIC_JS,
         ),
         "i18n/zh-CN.json" if language == "zh-CN" => text_response(
             StatusCode::OK,
@@ -334,7 +340,7 @@ fn extract_video_frame_shell(path: &Path) -> Option<RgbImage> {
 /// Fallback native video cover frame extractor via Windows Media Foundation (`IMFSourceReader`),
 /// ensuring local `.mp4`/`.mov`/`.wmv` covers still generate even when Explorer thumbnails are
 /// disabled or when open-GOP MP4s have an empty `stss` sync-sample table (`stss count=0`).
-fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
+pub(crate) fn extract_video_frame_mf(path: &Path) -> Option<RgbImage> {
     // Try seeking to 1.0s first so videos that fade in from black show a recognizable cover frame;
     // if the file lacks a seekable keyframe table (`stss count=0`) or is shorter than 1s, open a
     // clean reader starting directly at frame 0 with no seek.

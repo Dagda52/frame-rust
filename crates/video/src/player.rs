@@ -74,6 +74,39 @@ impl MpvRenderBackend {
     }
 }
 
+/// GPU scaling filter & dithering quality for `libmpv` video playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoScalingQuality {
+    /// Hardware-cheap `bilinear` scaling and `dither-depth=no` (default).
+    /// Keeps integrated GPU 3D load ~3× lower on HiDPI/1440p/4K panels (#82).
+    #[default]
+    Fast,
+    /// Higher-tap `spline36`/`mitchell` scaling with `dither-depth=auto`
+    /// (used only for the `Ultra` quality preset or explicit `--hq-scaling`).
+    High,
+}
+
+impl VideoScalingQuality {
+    /// Returns the `(option, value)` pairs passed to `libmpv` before initialization.
+    #[must_use]
+    pub const fn mpv_scaling_options(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Fast => &[
+                ("scale", "bilinear"),
+                ("cscale", "bilinear"),
+                ("dscale", "bilinear"),
+                ("dither-depth", "no"),
+            ],
+            Self::High => &[
+                ("scale", "spline36"),
+                ("cscale", "spline36"),
+                ("dscale", "mitchell"),
+                ("dither-depth", "auto"),
+            ],
+        }
+    }
+}
+
 /// Configuration for creating a [`VideoPlayer`] bound to an embedded monitor `HWND`.
 #[derive(Debug, Clone)]
 pub struct VideoPlayerConfig {
@@ -81,12 +114,24 @@ pub struct VideoPlayerConfig {
     pub backend: MpvRenderBackend,
     /// Video aspect-ratio scaling mode (`fill`, `fit`, `stretch`, `center`).
     pub scale_mode: VideoScaleMode,
+    /// GPU scaling filter & dithering tier (`Fast` = `bilinear` default, `High` = `spline36`).
+    pub scaling_quality: VideoScalingQuality,
     /// Start muted (`true` by default for wallpapers).
     pub muted: bool,
     /// Initial volume (`0.0..=100.0`).
     pub volume: f64,
     /// Playback speed multiplier (`1.0` = normal).
     pub speed: f64,
+    /// GPU color brightness adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub brightness: f64,
+    /// GPU color contrast adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub contrast: f64,
+    /// GPU color saturation adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub saturation: f64,
+    /// GPU color hue shift in mpv scale (`-100.0..=100.0`, mapping `-180°..+180°`, default `0.0`).
+    pub hue: f64,
+    /// GPU color gamma adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub gamma: f64,
     /// Loop file seamlessly forever (`true` by default for wallpapers).
     pub loop_file: bool,
     /// Optional explicit D3D11 adapter name (e.g. `"AMD Radeon 780M Graphics"`) to keep
@@ -113,9 +158,15 @@ impl Default for VideoPlayerConfig {
         Self {
             backend: MpvRenderBackend::GpuNextD3d11ZeroCopy,
             scale_mode: VideoScaleMode::Fill,
+            scaling_quality: VideoScalingQuality::Fast,
             muted: true,
             volume: 50.0,
             speed: 1.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            hue: 0.0,
+            gamma: 0.0,
             loop_file: true,
             d3d11_adapter: None,
             stream_mode: false,
@@ -285,6 +336,9 @@ impl VideoPlayer {
             ("keep-open", "yes"),
             ("image-display-duration", "inf"),
             ("idle", "yes"),
+            // mpv inhibits screen savers and display sleep by default; disable that so looping
+            // video wallpapers never block Windows display sleep (credit: @Nullzedz / PR #73).
+            ("stop-screensaver", "no"),
             ("interpolation", "no"),
             // Small demuxer cache keeps local looping wallpaper RAM footprint tiny; stream mode
             // overrides these immediately below with bounded network buffering.
@@ -295,16 +349,18 @@ impl VideoPlayer {
             ("sub", "no"),
             ("audio-display", "no"),
             ("deband", "no"),
-            // High-quality scaling prevents blurry upscaling/downscaling and banding while
-            // staying single-pass on D3D11 hardware.
-            ("scale", "spline36"),
-            ("cscale", "spline36"),
-            ("dscale", "mitchell"),
-            ("dither-depth", "auto"),
         ] {
             // Non-fatal if an older libmpv ignores a minor tuning option, log at debug.
             if let Err(err) = handle.set_option_string(opt, val) {
                 tracing::debug!(option = opt, value = val, error = %err, "optional mpv tuning skipped");
+            }
+        }
+
+        // Apply GPU scaling & dithering tier (`Fast` bilinear by default to keep iGPU 3D load low;
+        // `High` spline36/mitchell only when Ultra preset or explicit `--hq-scaling` is selected).
+        for &(opt, val) in config.scaling_quality.mpv_scaling_options() {
+            if let Err(err) = handle.set_option_string(opt, val) {
+                tracing::debug!(option = opt, value = val, error = %err, "optional mpv scaling option skipped");
             }
         }
 
@@ -370,6 +426,18 @@ impl VideoPlayer {
         let clamped_speed = config.speed.clamp(0.1, 4.0);
         if (clamped_speed - 1.0).abs() > f64::EPSILON {
             let _ = handle.set_property_f64("speed", clamped_speed);
+        }
+        for (prop, val) in [
+            ("brightness", config.brightness),
+            ("contrast", config.contrast),
+            ("saturation", config.saturation),
+            ("hue", config.hue),
+            ("gamma", config.gamma),
+        ] {
+            let clamped = val.clamp(-100.0, 100.0);
+            if clamped.abs() > 0.01 {
+                let _ = handle.set_property_f64(prop, clamped);
+            }
         }
 
         Ok(Self {
@@ -599,5 +667,22 @@ mod tests {
             Some(MpvRenderBackend::SoftwareFallback)
         );
         assert_eq!(MpvRenderBackend::parse("unknown"), None);
+    }
+
+    #[test]
+    fn default_scaling_quality_uses_low_power_bilinear_and_no_dither() {
+        let cfg = VideoPlayerConfig::default();
+        assert_eq!(cfg.scaling_quality, VideoScalingQuality::Fast);
+        let fast = VideoScalingQuality::Fast.mpv_scaling_options();
+        assert!(fast.contains(&("scale", "bilinear")));
+        assert!(fast.contains(&("cscale", "bilinear")));
+        assert!(fast.contains(&("dscale", "bilinear")));
+        assert!(fast.contains(&("dither-depth", "no")));
+
+        let high = VideoScalingQuality::High.mpv_scaling_options();
+        assert!(high.contains(&("scale", "spline36")));
+        assert!(high.contains(&("cscale", "spline36")));
+        assert!(high.contains(&("dscale", "mitchell")));
+        assert!(high.contains(&("dither-depth", "auto")));
     }
 }

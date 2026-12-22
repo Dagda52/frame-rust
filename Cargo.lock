@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "frame-audio"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "rodio",
  "tracing",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "frame-desktop-host"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "raw-window-handle",
  "rustix",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "frame-pkg"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "image",
  "lz4_flex",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "frame-render"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "fontdue",
  "frame-audio",
@@ -1016,11 +1016,12 @@ dependencies = [
  "tracing",
  "wgpu",
  "windows 0.101.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "frame-scene"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1029,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "frame-script"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "frame-audio",
  "rquickjs",
@@ -1039,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tools"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "ctrlc",
  "frame-audio",
@@ -1054,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "frame-ui"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "frame-desktop-host",
  "frame-scene",
@@ -1073,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "frame-video"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "khronos-egl",
  "libloading 0.9.1",
@@ -1083,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "frame-web"
-version = "2.4.0"
+version = "2.5.2"
 dependencies = [
  "frame-scene",
  "raw-window-handle",
@@ -4501,7 +4502,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "2.4.0"
+version = "2.5.2"
 
 [[package]]
 name = "yoke"

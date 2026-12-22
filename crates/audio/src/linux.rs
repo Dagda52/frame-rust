@@ -7,7 +7,7 @@
 //! no media session is ever reported.
 
 use crate::fft::AudioSpectrumSnapshot;
-use crate::media::MediaMetadataSnapshot;
+use crate::media::{MediaMetadataSnapshot, MediaSourceFilter, MediaTransportCommand};
 
 /// Linux placeholder for the WASAPI loopback capture; always reports a silent spectrum.
 pub struct WasapiLoopbackCapture;
@@ -44,6 +44,12 @@ impl OtherAudioMonitor {
         Self
     }
 
+    /// Same placeholder as [`Self::start`]; there is nothing to ignore yet.
+    #[must_use]
+    pub fn start_ignoring(_ignored: Vec<String>) -> Self {
+        Self::start()
+    }
+
     /// Always returns `false`.
     #[must_use]
     pub fn is_other_app_playing(&self) -> bool {
@@ -61,9 +67,22 @@ impl SmtcMediaMonitor {
     /// Returns a placeholder monitor (MPRIS media info is a later slice).
     #[must_use]
     pub fn start() -> Self {
+        Self::start_with_options(MediaSourceFilter::All, false, false)
+    }
+
+    /// Returns a placeholder monitor accepting source filter and artwork options.
+    #[must_use]
+    pub fn start_with_options(
+        _source_filter: MediaSourceFilter,
+        _fetch_artwork: bool,
+        _exclude_browsers: bool,
+    ) -> Self {
         tracing::debug!("media session monitoring is not supported on Linux yet");
         Self
     }
+
+    /// No-op on Linux until MPRIS transport support lands.
+    pub fn send_transport(&self, _cmd: MediaTransportCommand) {}
 
     /// Always returns `None`; `last_rev` is left untouched.
     #[must_use]

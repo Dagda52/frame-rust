@@ -18,6 +18,8 @@ pub struct GpuTexture {
     pub texture_size: (u32, u32),
     /// Visible logical image dimensions `(image_width, image_height)`.
     pub image_size: (u32, u32),
+    /// Size before any reduction, for layers that take their size from the texture.
+    pub natural_size: (u32, u32),
     /// UV scale factor `[image_width / texture_width, image_height / texture_height]`
     /// to crop away WE's power-of-two texture padding in shaders (`g_Texture0Resolution`).
     pub uv_scale: [f32; 2],
@@ -75,6 +77,7 @@ impl GpuTexture {
             sampler,
             texture_size: (1, 1),
             image_size: (1, 1),
+            natural_size: (1, 1),
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -171,6 +174,7 @@ impl GpuTexture {
             sampler,
             texture_size: (w, h),
             image_size: (w, h),
+            natural_size: (w, h),
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -179,7 +183,8 @@ impl GpuTexture {
     }
 
     /// Creates an uncompressed `Rgba8Unorm` GPU texture usable as both a sampled texture and a
-    /// render-pass target (for GPU `NV12 -> RGBA8` conversion of embedded MP4 `.tex` videos).
+    /// render-pass target (for GPU `NV12 -> RGBA8` conversion of embedded MP4 `.tex` videos),
+    /// reduced to `max_dim` on its longest side.
     #[must_use]
     pub fn video_target(
         gpu: &GpuContext,
@@ -187,9 +192,10 @@ impl GpuTexture {
         height: u32,
         flags_raw: u32,
         label: &str,
+        max_dim: Option<u32>,
     ) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
+        let natural_size = (width.max(1), height.max(1));
+        let (w, h) = reduced_size(natural_size.0, natural_size.1, max_dim);
         let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -215,6 +221,7 @@ impl GpuTexture {
             sampler,
             texture_size: (w, h),
             image_size: (w, h),
+            natural_size,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -397,9 +404,13 @@ impl GpuTexture {
             let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
             let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
             let new_h = ((orig_h as f32 * scale).round() as u32).max(1);
-            let resized =
-                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
-            return Ok(upload_raw_2d(
+            let resized = image::imageops::resize(
+                &img,
+                new_w,
+                new_h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            let mut gpu_tex = upload_raw_2d(
                 gpu,
                 label,
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -411,7 +422,9 @@ impl GpuTexture {
                 tex.header.flags_raw,
                 false,
                 0,
-            ));
+            );
+            gpu_tex.natural_size = (orig_w, orig_h);
+            return Ok(gpu_tex);
         }
         Ok(upload_raw_2d(
             gpu,
@@ -466,6 +479,7 @@ impl GpuTexture {
             sampler,
             texture_size: (w, h),
             image_size: (w, h),
+            natural_size: (w, h),
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format,
@@ -594,11 +608,22 @@ fn upload_raw_2d_mips(
         sampler,
         texture_size,
         image_size,
+        natural_size: image_size,
         uv_scale,
         is_bc_compressed,
         format,
         we_format_id,
     }
+}
+
+/// `width`x`height` reduced to `max_dim` on its longest side.
+pub(crate) fn reduced_size(width: u32, height: u32, max_dim: Option<u32>) -> (u32, u32) {
+    let (w, h) = (width.max(1), height.max(1));
+    let scale = max_dim.map_or(1.0, |max| (max.max(1) as f32 / w.max(h) as f32).min(1.0));
+    (
+        ((w as f32 * scale).round() as u32).max(1),
+        ((h as f32 * scale).round() as u32).max(1),
+    )
 }
 
 /// Normalizes a texture reference or resolved asset path into a canonical cache key
@@ -677,5 +702,13 @@ mod tests {
             normalize_texture_cache_key("materials/effects/noise.tex"),
             "materials/effects/noise.tex"
         );
+    }
+
+    #[test]
+    fn reduced_size_keeps_the_aspect_ratio_and_never_enlarges() {
+        assert_eq!(reduced_size(3786, 2718, Some(1440)), (1440, 1034));
+        assert_eq!(reduced_size(2160, 3840, Some(1920)), (1080, 1920));
+        assert_eq!(reduced_size(1280, 720, Some(1920)), (1280, 720));
+        assert_eq!(reduced_size(1280, 720, None), (1280, 720));
     }
 }

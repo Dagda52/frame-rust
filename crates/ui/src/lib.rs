@@ -13,6 +13,7 @@ pub mod instance;
 pub mod ipc;
 pub mod protocol;
 pub mod sources;
+pub mod static_wallpaper;
 pub mod steamcmd;
 pub mod supervisor;
 pub mod updater;
