@@ -238,7 +238,7 @@ impl UiSession {
                         if !str_paths.is_empty()
                             && let Ok(mut guard) = ipc_for_drop.lock()
                         {
-                            guard.push(UiRequest::ImportDroppedPaths { paths: str_paths });
+                            guard.push(picker::drop_request(str_paths));
                         }
                     }
                     _ => {}
@@ -2165,6 +2165,7 @@ impl UiApp {
                 }
             }
             UiRequest::Picker { action } => self.handle_picker(action),
+            UiRequest::PickerDrop { paths } => self.open_dropped(paths),
             UiRequest::ImportDroppedPaths { paths } => {
                 let mut added = 0usize;
                 let mut added_folders = 0usize;
