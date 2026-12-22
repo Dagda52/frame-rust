@@ -277,6 +277,19 @@ impl GpuTexture {
         let mip_h = mip.height.max(1);
         let img_w = tex.header.image_width.clamp(1, mip_w);
         let img_h = tex.header.image_height.clamp(1, mip_h);
+        // The GPU API ends the process when a larger texture is created.
+        let limit = gpu.device().limits().max_texture_dimension_2d;
+        let check_size = |w: u32, h: u32| {
+            if w.max(h) > limit {
+                return Err(RenderError::TextureUpload(format!(
+                    "`{label}` is {w}x{h}, larger than the GPU limit of {limit}"
+                )));
+            }
+            Ok(())
+        };
+        if raw_gpu {
+            check_size(mip_w, mip_h)?;
+        }
 
         // Attempt zero-copy direct BC1/BC2/BC3 upload first for maximum VRAM efficiency.
         if raw_gpu
@@ -420,6 +433,7 @@ impl GpuTexture {
                 0,
             ));
         }
+        check_size(orig_w, orig_h)?;
         Ok(upload_raw_2d(
             gpu,
             label,
@@ -704,5 +718,24 @@ mod tests {
         assert_eq!(reduced_size(2160, 3840, Some(1920)), (1080, 1920));
         assert_eq!(reduced_size(1280, 720, Some(1920)), (1280, 720));
         assert_eq!(reduced_size(1280, 720, None), (1280, 720));
+    }
+
+    #[test]
+    fn a_texture_larger_than_the_gpu_limit_is_an_error() {
+        let cfg = crate::GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let limit = gpu.device().limits().max_texture_dimension_2d;
+        for (w, h) in [(limit + 1, 1), (1, limit + 1)] {
+            let pixels = vec![200u8; (limit + 1) as usize];
+            let bytes = frame_pkg::build_synthetic_tex_v3(9, 0, w, h, w, h, -1, false, &pixels);
+            let tex = TexFile::from_bytes(&bytes).unwrap();
+            let result = GpuTexture::from_tex_file_capped(&gpu, &tex, "huge", Some(1920));
+            assert!(matches!(result, Err(RenderError::TextureUpload(_))));
+        }
+        // A width that wraps to a short row in 32 bits.
+        let bytes = frame_pkg::build_synthetic_tex_v3(0, 0, 1 << 30, 1, 1, 1, -1, false, &[0; 16]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        assert!(GpuTexture::from_tex_file(&gpu, &tex, "wrap").is_err());
     }
 }
