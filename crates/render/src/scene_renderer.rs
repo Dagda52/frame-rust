@@ -1378,6 +1378,9 @@ struct PreparedLayer {
     capture_scene_into: Option<Arc<GpuTexture>>,
     /// If `Some((rt, color))`, clear `rt` to `color` before executing this non-fullscreen compose layer's passes.
     clear_rt_before_passes: Option<(Arc<GpuTexture>, wgpu::Color)>,
+    /// If `Some((rt, shared))`, this layer is never drawn: copy its finished image from the pooled
+    /// `rt` into `shared`, which other layers sample as `_rt_imageLayerComposite_<id>`.
+    composite_into: Option<(Arc<GpuTexture>, Arc<GpuTexture>)>,
     vertex_buffer: wgpu::Buffer,
     /// Optional unpadded `[0..1]` UV quad matching `vertex_buffer`'s pixel bounds (allocated only
     /// when `primary_tex.uv_scale != [1.0, 1.0]` so downstream effect passes never re-apply padding).
@@ -1684,9 +1687,11 @@ impl SceneRenderer {
         let scene_text = assets
             .read_scene_json()
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
-        let doc = SceneDocument::parse_str(&scene_text)
+        let mut doc = SceneDocument::parse_str(&scene_text)
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
         let user_props = assets.load_user_property_defaults();
+        let composite_sources = insert_composite_sources(&mut doc, &user_props);
+        let doc = doc;
 
         let ortho_w = doc
             .general
@@ -2171,13 +2176,14 @@ impl SceneRenderer {
             if !obj.name.is_empty() {
                 named_layer_cursor += 1;
             }
+            let composite_source = composite_sources.get(&idx);
             let visible = obj
                 .visible
                 .as_ref()
                 .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(true);
-            let initial_visible =
-                visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props);
+            let initial_visible = composite_source.is_some()
+                || (visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props));
             let can_become_visible = obj_can_become_visible(obj);
             if !initial_visible {
                 let keep_drawable = (has_dynamic_layer_scripts || can_become_visible)
@@ -2857,6 +2863,7 @@ impl SceneRenderer {
                                     skip_when_silent: false,
                                     capture_scene_into: None,
                                     clear_rt_before_passes: None,
+                                    composite_into: None,
                                     vertex_buffer,
                                     unpadded_vertex_buffer: None,
                                     rt_size: [rt_w as f32, rt_h as f32],
@@ -3325,7 +3332,10 @@ impl SceneRenderer {
             } else {
                 None
             };
+            // A composite source is the layer's flat image, before any puppet deformation.
+            let loaded_puppet = loaded_puppet.filter(|_| composite_source.is_none());
             let has_puppet = loaded_puppet.is_some();
+            let mut composite_output: Option<Arc<GpuTexture>> = None;
             let has_channelmaps = loaded_puppet
                 .as_ref()
                 .is_some_and(|(_, extra, _)| !extra.is_empty());
@@ -3433,7 +3443,9 @@ impl SceneRenderer {
                     && mat_pass.constantshadervalues.is_empty();
 
                 let eff_layer_info = ScriptLayerInfo {
-                    name: obj.name.clone(),
+                    name: composite_source
+                        .map_or(&obj.name, |source| &source.layer_name)
+                        .clone(),
                     origin,
                     scale,
                     angles,
@@ -3502,7 +3514,7 @@ impl SceneRenderer {
                     eff_scene_depth,
                     eff_composite_blending,
                     is_fullscreen_compose,
-                    has_puppet,
+                    has_puppet || composite_source.is_some(),
                     &user_props,
                     &doc.objects,
                     (ortho_w, ortho_h),
@@ -3595,6 +3607,8 @@ impl SceneRenderer {
                     prepared_passes.append(&mut eff_passes);
                     if has_puppet {
                         puppet_effect_output_rt = Some(final_rt);
+                    } else if composite_source.is_some() {
+                        composite_output = Some(final_rt);
                     }
                 } else if is_compose {
                     skipped_layers.push(format!(
@@ -3630,6 +3644,40 @@ impl SceneRenderer {
                 prepared_passes.insert(0, base_pass);
                 puppet_channelmap_rt = Some(Arc::clone(&ping_a));
                 puppet_effect_output_rt = Some(ping_a);
+            }
+
+            // Hand the finished image of this layer to the effects that sample it by layer ID.
+            let mut composite_into: Option<(Arc<GpuTexture>, Arc<GpuTexture>)> = None;
+            if let Some(CompositeSource { key, .. }) = composite_source {
+                let output = match composite_output {
+                    Some(rt) => rt,
+                    None if is_compose => continue,
+                    None => {
+                        let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                        prepared_passes.push(compile_material_pass(
+                            gpu,
+                            assets,
+                            &format!("base-{}", obj.name),
+                            &mat_pass,
+                            base_textures.clone(),
+                            &spritesheet_pages,
+                            &user_props,
+                            OFFSCREEN_FORMAT,
+                            wgpu::BlendState::REPLACE,
+                            None,
+                            PassTarget::Offscreen(Arc::clone(&ping_a)),
+                            None,
+                            &mut tex_cache,
+                            &fallback_white,
+                            &mut stats,
+                        )?);
+                        ping_a
+                    }
+                };
+                let (w, h) = output.texture_size;
+                let shared = Arc::new(GpuTexture::render_target(gpu, w, h, OFFSCREEN_FORMAT, key));
+                tex_cache.insert(key.clone(), Arc::clone(&shared));
+                composite_into = Some((output, shared));
             }
 
             let mut puppet_vb: Option<wgpu::Buffer> = None;
@@ -3968,22 +4016,27 @@ impl SceneRenderer {
                     .any(|u| u.name.starts_with("g_AudioSpectrum"))
             });
             let skip_when_silent = is_compose && !fullscreen && layer_uses_audio;
-            let scripts = compile_layer_scripts(
-                &mut script_engine,
-                (ortho_w, ortho_h),
-                &user_props,
-                &doc.objects,
-                obj,
-                initial_visible,
-                origin,
-                scale,
-                angles,
-                color,
-                alpha,
-                "",
-                puppet_rig.as_ref(),
-                &mut stats,
-            );
+            let scripts = if composite_source.is_some() {
+                // The original layer already runs them.
+                LayerScripts::default()
+            } else {
+                compile_layer_scripts(
+                    &mut script_engine,
+                    (ortho_w, ortho_h),
+                    &user_props,
+                    &doc.objects,
+                    obj,
+                    initial_visible,
+                    origin,
+                    scale,
+                    angles,
+                    color,
+                    alpha,
+                    "",
+                    puppet_rig.as_ref(),
+                    &mut stats,
+                )
+            };
             let init_vis = scripts
                 .visible
                 .as_ref()
@@ -4014,6 +4067,7 @@ impl SceneRenderer {
                 skip_when_silent,
                 capture_scene_into,
                 clear_rt_before_passes,
+                composite_into,
                 vertex_buffer,
                 unpadded_vertex_buffer,
                 rt_size: [rt_w as f32, rt_h as f32],
@@ -6270,6 +6324,18 @@ impl SceneRenderer {
                 continue;
             }
 
+            // Skip a composite source while no visible layer samples it.
+            if let Some((_, shared)) = &layer.composite_into
+                && !self.nodes.iter().any(|node| {
+                    matches!(node, SceneNode::Image(user) if user.visible.get()
+                    && user.passes.iter().any(|pass| {
+                        pass.textures.iter().any(|t| Arc::ptr_eq(t, shared))
+                    }))
+                })
+            {
+                continue;
+            }
+
             let layer_visible = layer.visible.get();
             let layer_alpha = layer.alpha.get();
             // Opacity applies to the layer's own image, before its effects. Effects that write their
@@ -6905,6 +6971,18 @@ impl SceneRenderer {
                 });
             } else {
                 run_passes(None, None);
+            }
+
+            if let Some((output, shared)) = &layer.composite_into {
+                encoder.copy_texture_to_texture(
+                    output.texture.as_image_copy(),
+                    shared.texture.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: output.texture_size.0,
+                        height: output.texture_size.1,
+                        depth_or_array_layers: 1,
+                    },
+                );
             }
         }
 
@@ -8471,6 +8549,10 @@ fn build_layer_effect_passes(
                         stats,
                     ) {
                         resolved_textures[slot] = gpu_tex;
+                        slot_is_bound[slot] = true;
+                    } else if tref.starts_with(COMPOSITE_KEY_PREFIX) {
+                        // The source layer could not be prepared: blend with this layer itself.
+                        resolved_textures[slot] = Arc::clone(&prev_rt);
                         slot_is_bound[slot] = true;
                     }
                 }
@@ -10120,6 +10202,134 @@ fn create_scene_bloom_pass(
         blur_v_add_pipeline,
         blur_v_add_bg,
     }
+}
+
+/// Internal texture key for the finished image of another layer.
+const COMPOSITE_KEY_PREFIX: &str = "_rt_we_composite_";
+
+/// Hidden copy of a layer whose finished image other layers sample.
+struct CompositeSource {
+    /// Texture key the image is published under.
+    key: String,
+    /// Name of the copied layer.
+    layer_name: String,
+}
+
+/// Layer ID in `_rt_imageLayerComposite_<id>_a` when it names a layer other than `own_id`.
+fn foreign_composite_id(texture: &str, own_id: Option<u64>) -> Option<u64> {
+    let id = texture
+        .strip_prefix("_rt_imageLayerComposite_")?
+        .split('_')
+        .next()?
+        .parse()
+        .ok()?;
+    (Some(id) != own_id).then_some(id)
+}
+
+/// Effects can sample the finished image of another layer (`_rt_imageLayerComposite_<id>_a`), often
+/// a hidden one: X-ray reveals, outfit and version switches. This inserts a hidden copy of every
+/// such layer right before its first user and points the texture slots at it. The copies have no
+/// name, which keeps them out of the layer list scripts see. Returns them by object index.
+fn insert_composite_sources(
+    doc: &mut SceneDocument,
+    user_props: &BTreeMap<String, Value>,
+) -> HashMap<usize, CompositeSource> {
+    struct Inserter<'a> {
+        originals: &'a [SceneObject],
+        user_props: &'a BTreeMap<String, Value>,
+        out: Vec<SceneObject>,
+        sources: HashMap<usize, CompositeSource>,
+        /// `false` while a layer is being prepared, to break reference cycles.
+        ready: HashMap<u64, bool>,
+        next_id: u64,
+    }
+
+    impl Inserter<'_> {
+        fn is_active(&self, visible: Option<&DynamicValue>) -> bool {
+            visible.is_none_or(|v| {
+                v.has_script() || dynamic_to_bool(v, self.user_props).unwrap_or(true)
+            })
+        }
+
+        /// Prepares every layer `obj` samples and rewrites its texture slots.
+        fn link(&mut self, obj: &mut SceneObject, own_id: Option<u64>) {
+            for effect in &mut obj.effects {
+                if !self.is_active(effect.visible.as_ref()) {
+                    continue;
+                }
+                for texture in effect.passes.iter_mut().flat_map(|p| p.textures.iter_mut()) {
+                    if let Some(name) = texture
+                        && let Some(id) = foreign_composite_id(name, own_id)
+                        && self.insert(id)
+                    {
+                        *name = format!("{COMPOSITE_KEY_PREFIX}{id}");
+                    }
+                }
+            }
+        }
+
+        fn insert(&mut self, id: u64) -> bool {
+            if let Some(ready) = self.ready.get(&id) {
+                return *ready;
+            }
+            let Some(original) = self.originals.iter().find(|o| o.id == Some(id)) else {
+                return false;
+            };
+            if original.image.is_none() {
+                return false;
+            }
+            self.ready.insert(id, false);
+            let mut copy = original.clone();
+            self.link(&mut copy, Some(id));
+            let key = format!("{COMPOSITE_KEY_PREFIX}{id}");
+            copy.id = Some(self.next_id);
+            self.next_id += 1;
+            let layer_name = std::mem::take(&mut copy.name);
+            copy.visible = None;
+            self.sources
+                .insert(self.out.len(), CompositeSource { key, layer_name });
+            self.out.push(copy);
+            self.ready.insert(id, true);
+            true
+        }
+    }
+
+    // Scripts can show layers that start hidden.
+    let any_can_show = scene_has_dynamic_layer_scripts(doc);
+    let objects = &mut doc.objects;
+    let uses_composites = objects.iter().any(|o| {
+        o.effects.iter().flat_map(|e| &e.passes).any(|p| {
+            p.textures
+                .iter()
+                .flatten()
+                .any(|t| foreign_composite_id(t, o.id).is_some())
+        })
+    });
+    if !uses_composites {
+        return HashMap::new();
+    }
+
+    let originals = std::mem::take(objects);
+    let mut inserter = Inserter {
+        originals: &originals,
+        user_props,
+        out: Vec::with_capacity(originals.len() + 4),
+        sources: HashMap::new(),
+        ready: HashMap::new(),
+        next_id: originals.iter().filter_map(|o| o.id).max().unwrap_or(0) + 1,
+    };
+    for original in &originals {
+        let mut obj = original.clone();
+        if any_can_show || obj_can_become_visible(&obj) || inserter.is_active(obj.visible.as_ref())
+        {
+            let own_id = obj.id;
+            inserter.link(&mut obj, own_id);
+        }
+        inserter.out.push(obj);
+    }
+    let Inserter { out, sources, .. } = inserter;
+    *objects = out;
+    sources
 }
 
 fn resolve_rt_ref(
@@ -12577,5 +12787,56 @@ void main() {
             default_object_origin(&child, 3840.0, 2160.0),
             [0.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn composite_sources_are_inserted_before_their_first_user() {
+        let scene = r#"{"objects":[
+            {"id":1,"name":"body","image":"a.json","effects":[
+                {"file":"effects/blend/effect.json","visible":{"user":"v2","value":false},
+                 "passes":[{"textures":[null,"_rt_imageLayerComposite_2_a","_rt_imageLayerComposite_1_a"]}]}]},
+            {"id":2,"name":"outfit","image":"b.json","visible":false,"effects":[
+                {"file":"effects/blend/effect.json","passes":[{"textures":[null,"_rt_imageLayerComposite_3_a"]}]}]},
+            {"id":3,"name":"extra","image":"c.json","visible":false}]}"#;
+        let load = |v2: bool| {
+            let mut doc = SceneDocument::parse_str(scene).expect("scene");
+            let props = BTreeMap::from([("v2".to_string(), Value::from(v2))]);
+            let sources = insert_composite_sources(&mut doc, &props);
+            (doc.objects, sources)
+        };
+
+        let (objects, sources) = load(true);
+        let names: Vec<&str> = objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["", "", "body", "outfit", "extra"],
+            "scripts must not see the copies"
+        );
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[&0].key, "_rt_we_composite_3");
+        assert_eq!(sources[&1].key, "_rt_we_composite_2");
+        assert_eq!(sources[&1].layer_name, "outfit");
+        let slots = &objects[2].effects[0].passes[0].textures;
+        assert_eq!(slots[1].as_deref(), Some("_rt_we_composite_2"));
+        // A layer sampling itself keeps reading its own previous pass.
+        assert_eq!(slots[2].as_deref(), Some("_rt_imageLayerComposite_1_a"));
+        assert!(objects[0].visible.is_none() && objects[3].visible.is_some());
+        let ids: std::collections::HashSet<_> = objects.iter().map(|o| o.id).collect();
+        assert_eq!(ids.len(), objects.len());
+
+        // Nothing is prepared while the switch is off.
+        let (objects, sources) = load(false);
+        assert_eq!((objects.len(), sources.len()), (3, 0));
+    }
+
+    #[test]
+    fn composite_reference_cycles_terminate() {
+        let scene = r#"{"objects":[
+            {"id":1,"name":"a","image":"a.json","effects":[{"file":"e","passes":[{"textures":["_rt_imageLayerComposite_2_a"]}]}]},
+            {"id":2,"name":"b","image":"b.json","effects":[{"file":"e","passes":[{"textures":["_rt_imageLayerComposite_1_a"]}]}]}]}"#;
+        let mut doc = SceneDocument::parse_str(scene).expect("scene");
+        let sources = insert_composite_sources(&mut doc, &BTreeMap::new());
+        assert_eq!(doc.objects.len(), 2 + sources.len());
+        assert!(sources.len() <= 2);
     }
 }
