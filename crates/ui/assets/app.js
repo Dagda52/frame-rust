@@ -1244,7 +1244,7 @@
     const isWh = next === "wallhaven";
 
     document.getElementById("ws-search-wrap").hidden = isFree || next === "wallsflow";
-    document.getElementById("ws-btn-search").hidden = isFree;
+    document.getElementById("ws-btn-search").hidden = isFree || next === "wallsflow";
     document.getElementById("btn-ws-filters").hidden = !isWs;
     document.getElementById("btn-ws-guide-help").hidden = !isWs;
     document.getElementById("ws-sort").hidden = !isWs;
