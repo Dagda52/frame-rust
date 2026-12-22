@@ -15,7 +15,7 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever `we_shader.rs` translation/reflection semantics change so stale disk entries invalidate.
-const SHADER_CACHE_VERSION: &str = "v2";
+const SHADER_CACHE_VERSION: &str = "v3";
 
 /// Shader pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,29 +281,25 @@ where
         WeShaderStage::Vertex => naga::ShaderStage::Vertex,
         WeShaderStage::Fragment => naga::ShaderStage::Fragment,
     };
-    let mut frontend = Frontend::default();
-    let opts = glsl::Options::from(naga_stage);
-    let module =
-        frontend
-            .parse(&opts, &glsl_450)
-            .map_err(|errs| ShaderTranslateError::GlslParse {
-                message: errs
-                    .errors
-                    .iter()
-                    .take(3)
-                    .map(|e| format!("{:?}: {}", e.meta, e.kind))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                glsl_450: glsl_450.clone(),
-            })?;
-
-    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-    let info = validator
-        .validate(&module)
-        .map_err(|err| ShaderTranslateError::NagaValidate {
-            message: err.emit_to_string(&glsl_450),
-            glsl_450: glsl_450.clone(),
-        })?;
+    let (glsl_450, module, info) = match parse_and_validate(naga_stage, &glsl_450) {
+        Ok((module, info)) => (glsl_450, module, info),
+        // Workshop effects lean on HLSL implicit conversions that GLSL rejects: spell them out
+        // and retry, keeping the original diagnostics if that does not help either.
+        Err(err) => {
+            let retry = crate::hlsl_implicit::legalize(&glsl_450).and_then(|fixed| {
+                parse_and_validate(naga_stage, &fixed)
+                    .map(|(module, info)| (fixed, module, info))
+                    .map_err(|e| e.to_string())
+            });
+            match retry {
+                Ok(fixed) => fixed,
+                Err(why) => {
+                    tracing::debug!("HLSL implicit-conversion retry failed: {why}");
+                    return Err(err);
+                }
+            }
+        }
+    };
 
     // Extract exact std140 offsets and total uniform buffer span directly from naga IR.
     let uniform_buffer_size = reflect_ubo_layout(&module, &mut uniforms);
@@ -335,6 +331,31 @@ where
         }
     }
     Ok(translated)
+}
+
+fn parse_and_validate(
+    stage: naga::ShaderStage,
+    glsl_450: &str,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), ShaderTranslateError> {
+    let module = Frontend::default()
+        .parse(&glsl::Options::from(stage), glsl_450)
+        .map_err(|errs| ShaderTranslateError::GlslParse {
+            message: errs
+                .errors
+                .iter()
+                .take(3)
+                .map(|e| format!("{:?}: {}", e.meta, e.kind))
+                .collect::<Vec<_>>()
+                .join("; "),
+            glsl_450: glsl_450.to_string(),
+        })?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|err| ShaderTranslateError::NagaValidate {
+            message: err.emit_to_string(glsl_450),
+            glsl_450: glsl_450.to_string(),
+        })?;
+    Ok((module, info))
 }
 
 fn shader_cache_dir() -> Option<&'static PathBuf> {
@@ -543,6 +564,12 @@ struct CondFrame {
     currently_active: bool,
 }
 
+/// Matches `#if EXPR` as well as `#if(EXPR)` / `#if!EXPR`, but not `#ifdef`.
+fn strip_directive<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
+    line.strip_prefix(directive)
+        .filter(|rest| rest.starts_with([' ', '\t', '(', '!']))
+}
+
 fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> String {
     let mut stack: Vec<CondFrame> = Vec::new();
     let mut out = String::with_capacity(source.len());
@@ -571,7 +598,7 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
             });
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("#if ") {
+        if let Some(rest) = strip_directive(trimmed, "#if") {
             let cond = active && eval_pp_expr(rest, defines) != 0;
             stack.push(CondFrame {
                 parent_active: active,
@@ -580,7 +607,7 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
             });
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("#elif ") {
+        if let Some(rest) = strip_directive(trimmed, "#elif") {
             if let Some(top) = stack.last_mut() {
                 if top.parent_active && !top.branch_taken {
                     let clean_expr = rest.trim().trim_end_matches(';').trim();
@@ -1096,6 +1123,85 @@ struct RewrittenGlsl {
     attribute_locations: BTreeMap<String, u32>,
 }
 
+/// Locations at or above this value are slots shared by packed varyings.
+const PACKED_VARYING_BASE: u32 = 1 << 16;
+/// Varying slots every desktop adapter accepts without packing.
+const MAX_UNPACKED_VARYING_SLOTS: u32 = 28;
+
+/// One `varying` declaration that may be packed into shared `vec4` slots.
+struct VaryingDecl {
+    line: usize,
+    name: String,
+    ty: String,
+    suffix: String,
+    count: u32,
+}
+
+fn float_width(ty: &str) -> Option<u32> {
+    match ty {
+        "float" => Some(1),
+        "vec2" => Some(2),
+        "vec3" => Some(3),
+        "vec4" => Some(4),
+        _ => None,
+    }
+}
+
+impl VaryingDecl {
+    /// Components each array element occupies so that none straddles two slots.
+    fn stride(&self) -> Option<u32> {
+        float_width(&self.ty).map(|w| if w == 3 { 4 } else { w })
+    }
+
+    fn packed_slots(&self) -> u32 {
+        (self.count * self.stride().unwrap_or(4)).div_ceil(4)
+    }
+
+    /// Returns the slot + global declarations and the statements copying between them.
+    /// `local_ty` is the type this stage declares, which may differ from the vertex output type.
+    fn packed(&self, slot: u32, stage: WeShaderStage, local_ty: &str) -> (String, String) {
+        let stride = self.stride().unwrap_or(4);
+        let width = float_width(&self.ty).unwrap_or(4);
+        let local = float_width(local_ty).unwrap_or(width);
+        let dir = match stage {
+            WeShaderStage::Vertex => "out",
+            WeShaderStage::Fragment => "in",
+        };
+        let mut decls = String::new();
+        let mut copies = String::new();
+        for s in slot..slot + self.packed_slots() {
+            decls.push_str(&format!("layout(location = {s}) {dir} vec4 _we_pack{s};\n"));
+            if stage == WeShaderStage::Vertex {
+                copies.push_str(&format!("    _we_pack{s} = vec4(0.0);\n"));
+            }
+        }
+        decls.push_str(&format!("{local_ty} {}{};", self.name, self.suffix));
+        for i in 0..self.count {
+            let first = (i * stride % 4) as usize;
+            let shared = width.min(local) as usize;
+            let part = format!(
+                "_we_pack{}.{}",
+                slot + i * stride / 4,
+                &"xyzw"[first..first + shared]
+            );
+            let element = if self.suffix.is_empty() {
+                self.name.clone()
+            } else {
+                format!("{}[{i}]", self.name)
+            };
+            copies.push_str(&match stage {
+                WeShaderStage::Vertex => format!("    {part} = {element};\n"),
+                WeShaderStage::Fragment if local > width => {
+                    let zeros = ", 0.0".repeat((local - width) as usize);
+                    format!("    {element} = {local_ty}({part}{zeros});\n")
+                }
+                WeShaderStage::Fragment => format!("    {element} = {part};\n"),
+            });
+        }
+        (decls, copies)
+    }
+}
+
 fn rewrite_to_glsl_450(
     src: &str,
     stage: WeShaderStage,
@@ -1121,6 +1227,18 @@ fn rewrite_to_glsl_450(
     let mut sampler_decls = String::new();
     let mut body_lines = Vec::new();
     let mut inside_block_depth: i32 = 0;
+    // Vertex outputs in declaration order, plus copies between packed slots and their globals.
+    let mut vs_varyings: Vec<VaryingDecl> = Vec::new();
+    let mut varying_copies = String::new();
+    let array_len = |suffix: &str| -> Option<u32> {
+        let len = suffix.trim_matches(|c| c == '[' || c == ']').trim();
+        len.parse().ok().or_else(|| {
+            let combo = override_combos
+                .get(len)
+                .or_else(|| discovered_combos.get(len));
+            combo.and_then(|v| u32::try_from(*v).ok())
+        })
+    };
 
     for raw_line in src.lines() {
         let code_only = strip_line_comment(raw_line).trim();
@@ -1208,8 +1326,12 @@ fn rewrite_to_glsl_450(
             continue;
         } else if top_level
             && let Some(rest) = code_only.strip_prefix("varying ")
-            && let Some((ty, name, arr)) = parse_simple_decl(rest)
+            && let Some((ty, mut name, arr)) = parse_simple_decl(rest)
         {
+            // WE tolerates a stray swizzle in the declaration (`varying vec4 v_Size.xy;`).
+            if let Some(dot) = name.find('.') {
+                name.truncate(dot);
+            }
             // If this is a fragment shader linked against a vertex shader, and the FS declares
             // an unused/unmatched `varying` that the VS did not output (e.g. `v_Scroll` in
             // stock `waterripple.frag`), emit a zero-initialized global instead of an unmatched
@@ -1222,16 +1344,7 @@ fn rewrite_to_glsl_450(
                 body_lines.push(format!("{ty} {name}{suffix};"));
                 continue;
             }
-            let slots = arr
-                .as_deref()
-                .and_then(|a| {
-                    a.trim_matches(|c| c == '[' || c == ']')
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
-                })
-                .unwrap_or(1)
-                .max(1);
+            let slots = arr.as_deref().and_then(array_len).unwrap_or(1).max(1);
             let loc = *local_varying_map.entry(name.clone()).or_insert_with(|| {
                 let l = next_varying_loc;
                 next_varying_loc += slots;
@@ -1243,22 +1356,49 @@ fn rewrite_to_glsl_450(
             };
             let suffix = arr.unwrap_or_default();
             local_varying_types.insert(name.clone(), ty.clone());
+            if loc >= PACKED_VARYING_BASE {
+                let vs_ty = vs_varying_types.and_then(|m| m.get(&name)).unwrap_or(&ty);
+                let decl = VaryingDecl {
+                    line: 0,
+                    name,
+                    ty: vs_ty.clone(),
+                    suffix,
+                    count: slots,
+                };
+                let (text, copies) = decl.packed(loc - PACKED_VARYING_BASE, stage, &ty);
+                body_lines.push(text);
+                varying_copies.push_str(&copies);
+                continue;
+            }
+            if stage == WeShaderStage::Vertex {
+                vs_varyings.push(VaryingDecl {
+                    line: body_lines.len(),
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    suffix: suffix.clone(),
+                    count: slots,
+                });
+            }
             // Adapt VS->FS vector-width mismatches (e.g. VS `varying vec4 v_TexCoord` with
             // FS `varying vec2 v_TexCoord` in community Workshop shaders like `color_grading`).
             if stage == WeShaderStage::Fragment
                 && suffix.is_empty()
                 && let Some(vs_ty) = vs_varying_types.and_then(|m| m.get(&name))
                 && vs_ty != &ty
-                && let Some(swizzle) = match (vs_ty.as_str(), ty.as_str()) {
-                    ("vec4", "vec2") | ("vec3", "vec2") => Some("xy"),
-                    ("vec4", "vec3") => Some("xyz"),
-                    ("vec4", "float") | ("vec3", "float") | ("vec2", "float") => Some("x"),
+                && let Some((open, close)) = match (vs_ty.as_str(), ty.as_str()) {
+                    ("vec4", "vec2") | ("vec3", "vec2") => Some(("(", ".xy)")),
+                    ("vec4", "vec3") => Some(("(", ".xyz)")),
+                    ("vec4", "float") | ("vec3", "float") | ("vec2", "float") => Some(("(", ".x)")),
+                    // D3D leaves components the VS never wrote undefined; read them as zero.
+                    ("vec2", "vec4") => Some(("vec4(", ", 0.0, 0.0)")),
+                    ("vec3", "vec4") => Some(("vec4(", ", 0.0)")),
+                    ("vec2", "vec3") => Some(("vec3(", ", 0.0)")),
                     _ => None,
                 }
             {
                 let backing = format!("_we_var_{name}");
                 body_lines.push(format!(
-                    "layout(location = {loc}) {dir} {vs_ty} {backing};\n#define {name} ({backing}.{swizzle})"
+                    "layout(location = {loc}) {dir} {vs_ty} {backing};\n#define {name} {open}{backing}{close}"
                 ));
                 continue;
             }
@@ -1276,6 +1416,22 @@ fn rewrite_to_glsl_450(
             }
         }
         body_lines.push(raw_line.to_string());
+    }
+
+    // D3D exposes 32 vertex output registers. Effects sampling a large neighbourhood (a 7x7
+    // outline kernel is 49 UVs) only fit once small varyings share `vec4` slots.
+    if stage == WeShaderStage::Vertex
+        && next_varying_loc > MAX_UNPACKED_VARYING_SLOTS
+        && vs_varyings.iter().all(|v| v.stride().is_some())
+    {
+        let mut slot = 0;
+        for v in &vs_varyings {
+            let (text, copies) = v.packed(slot, stage, &v.ty);
+            body_lines[v.line] = text;
+            varying_copies.push_str(&copies);
+            local_varying_map.insert(v.name.clone(), PACKED_VARYING_BASE + slot);
+            slot += v.packed_slots();
+        }
     }
 
     let mut glsl = String::with_capacity(src.len() + 1024);
@@ -1429,6 +1585,18 @@ fn rewrite_to_glsl_450(
         if alpha_out_mode == 1 || alpha_out_mode == 2 {
             rewritten_body = wrap_frag_main_alpha_output(&rewritten_body, alpha_out_mode);
         }
+    }
+    if !varying_copies.is_empty() {
+        // Wrapping `main` keeps the copies correct even when the shader returns early.
+        rewritten_body = rewritten_body.replacen("void main", "void _we_unpacked_main", 1);
+        rewritten_body.push_str(&match stage {
+            WeShaderStage::Vertex => {
+                format!("\nvoid main() {{\n    _we_unpacked_main();\n{varying_copies}}}\n")
+            }
+            WeShaderStage::Fragment => {
+                format!("\nvoid main() {{\n{varying_copies}    _we_unpacked_main();\n}}\n")
+            }
+        });
     }
     glsl.push_str(&rewritten_body);
 
@@ -1853,8 +2021,8 @@ fn rewrite_mutated_frag_varyings(src: &str, varying_types: &BTreeMap<String, Str
         if code.starts_with("layout(") || code.starts_with('#') {
             continue;
         }
-        // Check each statement separated by `;`.
-        for stmt in code.split(';') {
+        // Check each statement, including ones sharing a line with a block's braces.
+        for stmt in code.split([';', '{', '}']) {
             let s = stmt.trim();
             let Some(eq_idx) = s.find('=') else {
                 continue;
@@ -1908,16 +2076,16 @@ fn rewrite_mutated_frag_varyings(src: &str, varying_types: &BTreeMap<String, Str
                     break;
                 } else if trimmed.ends_with(&adapted_tail) {
                     let ty = varying_types.get(name).map_or("vec2", String::as_str);
-                    let swizzle = match ty {
-                        "vec2" => "xy",
-                        "vec3" => "xyz",
-                        "float" => "x",
-                        _ => "xyzw",
-                    };
+                    // `#define NAME <adapted expression>` follows the adapted declaration.
+                    let define = format!("#define {name} ");
+                    let adapted = src
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix(&define))
+                        .map_or_else(|| format!("_we_var_{name}"), ToString::to_string);
                     out.push_str(line);
                     out.push('\n');
                     out.push_str(&format!("{ty} {name};\n"));
-                    init_stmts.push(format!("    {name} = _we_var_{name}.{swizzle};\n"));
+                    init_stmts.push(format!("    {name} = {adapted};\n"));
                     skip_next_define = Some(name.clone());
                     handled = true;
                     break;
@@ -3492,5 +3660,60 @@ void main() {
             "local vec4 narrowing WGSL must parse cleanly:\n{}",
             vs_narrow_local.wgsl
         );
+    }
+
+    fn frag(src: &str) -> Result<TranslatedShader, ShaderTranslateError> {
+        translate_we_shader(src, WeShaderStage::Fragment, &BTreeMap::new(), None, |_| {
+            None
+        })
+    }
+
+    #[test]
+    fn retries_hlsl_implicit_conversions() {
+        let cases = [
+            // vec2 -> float, vec4 -> vec2 and vec4 -> vec3 truncation.
+            "uniform vec2 g_P;\nuniform sampler2D g_Texture0;\nvarying vec4 v_T;\nvoid main() {\n float p = g_P * 0.5;\n vec4 t = texSample2D(g_Texture0, v_T.xy - (0.1 * v_T + p));\n vec3 c = vec4(t.r, t.g, t.b, 0.1);\n gl_FragColor = vec4(c, 1.0);\n}",
+            // Scalar splat, several declarators and an int return value.
+            "varying vec2 v_T;\nfloat f(float a) { if (a > 1.0) { return 0; } return a; }\nvoid main() {\n vec2 r = 0.0, q = 1;\n float c[2], k;\n k = f(v_T.x);\n c[0] = k; c[1] = 0;\n gl_FragColor = vec4(r + q, c[0], c[1]);\n}",
+            // `int *= float` and a local alias of a uniform array.
+            "uniform float g_A[16];\nvarying vec2 v_T;\nvoid main() {\n float a[] = g_A;\n int bar = int(step(1 - v_T.y, a[3]));\n bar *= step(v_T.x, 0.5);\n gl_FragColor = vec4(bar);\n}",
+            // Mixed intrinsic arguments and `mul` with a scalar.
+            "varying vec4 v_T;\nvoid main() {\n vec3 m = mix(v_T, v_T.xyz, step(0, v_T.x));\n m *= mul(2, v_T.y);\n gl_FragColor = vec4(max(m, v_T), 1);\n}",
+        ];
+        for src in cases {
+            if let Err(err) = frag(src) {
+                panic!("{err}\n{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_keeps_original_error_for_broken_shaders() {
+        assert!(frag("void main() { gl_FragColor = undefined_fn(1.0); }").is_err());
+    }
+
+    #[test]
+    fn directives_without_space_are_evaluated() {
+        let src = "#define A 1\nvoid main() {\n#if(A == 1)\n gl_FragColor = vec4(1.0);\n#else\n broken\n#endif\n}";
+        assert!(frag(src).is_ok());
+    }
+
+    #[test]
+    fn packs_varyings_beyond_the_register_limit() {
+        let vert = "uniform mat4 g_M;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_T;\nvarying vec2 v_K[49];\nvoid main() {\n gl_Position = mul(vec4(a_Position, 1.0), g_M);\n v_T = a_TexCoord;\n for (int i = 0; i < 49; i++) { v_K[i] = a_TexCoord + float(i); }\n}";
+        let frag = "varying vec2 v_T;\nvarying vec2 v_K[49];\nvoid main() {\n vec2 s = v_T;\n for (int i = 0; i < 49; i++) { s += v_K[i]; }\n gl_FragColor = vec4(s, 0.0, 1.0);\n}";
+        let (vs, fs) = translate_we_shader_pair(vert, frag, &BTreeMap::new(), |_| None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(vs.wgsl.contains("@location(25)") && !vs.wgsl.contains("@location(26)"));
+        assert!(fs.wgsl.contains("@location(25)") && !fs.wgsl.contains("@location(26)"));
+    }
+
+    #[test]
+    fn widens_vertex_outputs_narrower_than_the_fragment_input() {
+        let vert = "attribute vec3 a_Position;\nvarying vec2 v_T;\nvoid main() {\n gl_Position = vec4(a_Position, 1.0);\n v_T = a_Position.xy;\n}";
+        let frag = "varying vec4 v_T;\nvoid main() { v_T.x += 0.5; gl_FragColor = v_T; }";
+        let (_, fs) = translate_we_shader_pair(vert, frag, &BTreeMap::new(), |_| None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(fs.wgsl.contains("vec2<f32>"));
     }
 }
