@@ -1020,7 +1020,9 @@ version = "2.4.0"
 dependencies = [
  "libloading 0.9.1",
  "rodio",
+ "rustix",
  "tracing",
+ "ureq",
  "windows 0.101.0",
  "zbus",
 ]
