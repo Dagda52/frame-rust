@@ -89,6 +89,27 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Upgrade the `.deb`, log out and in | Settings kept; extension still on |
 | `sudo apt remove frame-rust` | Programs and extension gone; user folders stay |
 
+## Try on desktop
+
+| Step | Expected |
+| --- | --- |
+| Put a different wallpaper on each display, try one on All Displays, press Go back | Each display shows its old wallpaper; `settings.json` unchanged |
+| Try, close the window, wait 60 s | Old wallpapers back |
+| Try on one display, press Keep, restart the app | Only that display changed |
+| Try, kill the app, start it again | Saved wallpapers; `trial` folder in the app's cache is empty |
+| Pause, try, press Go back | Old wallpaper back and still paused |
+| Try a Wallhaven item, press Keep | Moved to the downloads folder without a second download |
+| Try a NASA item, press Cancel while it downloads | Nothing changes; no files left |
+| Unplug a display during a try | Goes back and says the displays changed |
+| Plug the display back in | Each display shows its saved wallpaper |
+| During a try: Apply another, next wallpaper, Stop, playlist due | The try ends as in the user guide; rotation waits |
+| Kill the tried wallpaper's `run-wallpaper` process | Old wallpapers back with a message |
+| Make the cache's `trial` folder read-only, try a Discover item | Error message; desktop unchanged |
+| Fill the disk holding the cache, try a Discover item | Error message; desktop unchanged |
+| Reach the button and both bar buttons with Tab, press Enter | Each works |
+| Switch the language to Turkish and Chinese | Button, bar and messages are translated |
+| Windows: repeat the first eight rows | Same results (not run) |
+
 ## What has been run so far
 
 | Area | State |
@@ -100,3 +121,4 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Several real monitors, real hotplug | Not run (virtual displays only) |
 | Drag and drop from a file manager | Not run |
 | NVIDIA-only systems | Not run |
+| Try on desktop | Headless GNOME 50, virtual displays: go back, keep, timeout, cancel, restart, unplug, crash. Full disk, real monitors and Windows not run. |
