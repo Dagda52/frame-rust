@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use super::UiApp;
-use crate::catalog::{catalog_install_root, install_catalog_wallpaper_into};
+use crate::catalog::{catalog_install_root, install_catalog_wallpaper_into, list_free_catalog};
 use crate::ipc::{UiToast, UiTrial};
 use crate::sources::{
     ExternalDownloadProgress, ExternalWallpaperItem, download_external_wallpaper_into,
@@ -175,7 +175,8 @@ impl UiApp {
             self.try_failed_toast(&title, &format!("`{path}` is missing"));
             return;
         }
-        self.start_playing(path.to_string(), title, target, wallpaper, None);
+        let (id, _) = self.trial.next();
+        self.start_playing(id, path.to_string(), title, target, wallpaper, None);
     }
 
     /// The path of the library wallpaper with the ID `id`, unless it is missing.
@@ -191,7 +192,7 @@ impl UiApp {
             self.try_wallpaper(&path, Some(title), Some("default".into()));
             return;
         }
-        let (_, dir) = self.trial.next();
+        let (trial_id, dir) = self.trial.next();
         let installed = prepare_root(&self.trial.root)
             .map_err(|e| e.to_string())
             .and_then(|()| install_catalog_wallpaper_into(&dir, id));
@@ -202,6 +203,7 @@ impl UiApp {
                     library: catalog_install_root(),
                 };
                 self.start_playing(
+                    trial_id,
                     id.to_string(),
                     title,
                     "default".into(),
@@ -211,7 +213,11 @@ impl UiApp {
             }
             Err(err) => {
                 self.trial.doomed.push(dir);
-                self.try_failed_toast(id, &err);
+                let title = list_free_catalog(&BTreeSet::new())
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .map_or_else(|| id.to_string(), |c| c.title);
+                self.try_failed_toast(&title, &err);
             }
         }
     }
@@ -265,9 +271,11 @@ impl UiApp {
         self.push_trial();
     }
 
-    /// Plays `path` on `target` without saving it, replacing whatever is being tried.
+    /// Plays `path` on `target` without saving it, replacing whatever is being tried. A download
+    /// keeps its `id`, so that a **Cancel** clicked just as it finished still counts.
     fn start_playing(
         &mut self,
+        id: u64,
         what: String,
         title: String,
         target: String,
@@ -339,7 +347,6 @@ impl UiApp {
             Some(title.clone()),
             &self.settings,
         );
-        let (id, _) = self.trial.next();
         self.trial.current = Some(Trial {
             id,
             what,
@@ -563,7 +570,7 @@ impl UiApp {
         let changed = self.supervisor.poll();
         let error = self.supervisor.status(&self.settings).last_error;
         if !self.supervisor.has_live(&path) || (changed && error.is_some()) {
-            let error = error.unwrap_or_else(|| {
+            let error = crate::trial::failure_reason(error).unwrap_or_else(|| {
                 self.tr_ui("toast.tryNotStarted", "the wallpaper did not start")
             });
             self.fail_trial(&error);
@@ -601,7 +608,14 @@ impl UiApp {
                         dir,
                         library: external_downloads_dir(),
                     };
-                    self.start_playing(trial.what, trial.title, trial.target, path, Some(download));
+                    self.start_playing(
+                        id,
+                        trial.what,
+                        trial.title,
+                        trial.target,
+                        path,
+                        Some(download),
+                    );
                     self.push_trial();
                 }
                 Err(err) => {

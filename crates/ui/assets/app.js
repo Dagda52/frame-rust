@@ -834,19 +834,15 @@
     const item = discoverTryItem();
     btn.hidden = !item;
     if (!item) return;
-    const loading = trying && trying.downloading === item.id;
-    btn.textContent = loading ? t("try.cancel", "Cancel") : t("try.button", "Try on desktop");
-    // An ordinary download of this item is already running.
-    btn.disabled = !loading && state.downloadingExternalIds.has(item.id);
+    // Off while the item downloads; the bar below has Cancel. A button that turned into Cancel
+    // would cancel on a double click.
+    btn.disabled = state.downloadingExternalIds.has(item.id)
+      || Boolean(trying && trying.downloading === item.id);
   }
 
   function tryDiscoverItem() {
     const item = discoverTryItem();
     if (!item) return;
-    if (trying && trying.downloading === item.id) {
-      post({ cmd: "tryGoBack", id: trying.id });
-      return;
-    }
     if (state.discoverSource === "free") {
       post({ cmd: "tryCatalogItem", id: item.id });
       return;

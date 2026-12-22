@@ -267,9 +267,34 @@ fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The worker's last error line as a reason for a failed try, or `None` when it is only an
+/// ordinary `tracing` line, as happens when a worker is killed and wrote no error.
+#[must_use]
+pub fn failure_reason(error: Option<String>) -> Option<String> {
+    error.filter(|line| {
+        !line
+            .split_whitespace()
+            .take(2)
+            .any(|word| matches!(word, "TRACE" | "DEBUG" | "INFO" | "WARN"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_line_is_not_a_failure_reason() {
+        for line in [
+            "INFO frame_desktop_host::linux::host: wallpaper pause states changed",
+            "2026-12-22T10:00:00Z  WARN frame_video: slow frame",
+        ] {
+            assert_eq!(failure_reason(Some(line.into())), None);
+        }
+        let error = "libmpv could not play the media (code -17)".to_string();
+        assert_eq!(failure_reason(Some(error.clone())), Some(error));
+        assert_eq!(failure_reason(None), None);
+    }
 
     struct Temp(PathBuf);
 
