@@ -1,8 +1,8 @@
 //! Detects whether another application is audibly playing, by listing PulseAudio sink inputs and
 //! metering each candidate with a peak-detect record stream (the mechanism volume meters use).
 //!
-//! A stream counts when it is not corked, not muted, not an event sound, not from frame-rust and
-//! its peak exceeds the Windows threshold (`0.002`, about -54 dB) within a 750 ms window. A
+//! A stream counts when it is not corked, not muted, not an event sound, not from frame-rust, not
+//! from a program with a "Keep Running" rule and its peak exceeds the Windows threshold (`0.002`, about -54 dB) within a 750 ms window. A
 //! stream that cannot be metered counts as playing.
 
 use std::collections::HashMap;
@@ -40,13 +40,24 @@ impl OtherAudioMonitor {
     /// server nothing is ever reported as playing.
     #[must_use]
     pub fn start() -> Self {
+        Self::start_ignoring(Vec::new())
+    }
+
+    /// Like [`Self::start`], but sound from the `ignored` programs (e.g. `"easyeffects"`) never
+    /// counts as another app playing. Names are matched like the pause rules: ignoring case and
+    /// a `.exe` suffix, against the program's file name, `argv[0]`, `comm` or Flatpak id.
+    ///
+    /// frame-rust's own workers are always left out.
+    #[must_use]
+    pub fn start_ignoring(ignored: Vec<String>) -> Self {
+        let ignored: Vec<String> = ignored.iter().map(|name| stem(name)).collect();
         let signal = Signal::new();
         let other_playing = Arc::new(AtomicBool::new(false));
         let signal_bg = Arc::clone(&signal);
         let playing_bg = Arc::clone(&other_playing);
         let thread = thread::Builder::new()
             .name("frame-audio-session-watch".to_string())
-            .spawn(move || monitor_thread(&signal_bg, &playing_bg))
+            .spawn(move || monitor_thread(&signal_bg, &playing_bg, &ignored))
             .ok();
         Self {
             signal,
@@ -76,7 +87,7 @@ impl Drop for OtherAudioMonitor {
     }
 }
 
-fn monitor_thread(signal: &Signal, playing: &AtomicBool) {
+fn monitor_thread(signal: &Signal, playing: &AtomicBool, ignored: &[String]) {
     if !pulse::available() {
         return;
     }
@@ -84,7 +95,7 @@ fn monitor_thread(signal: &Signal, playing: &AtomicBool) {
     let mut warned = false;
     while !signal.stopped() {
         let started = Instant::now();
-        if let Err(error) = session(signal, playing, &mut warned) {
+        if let Err(error) = session(signal, playing, ignored, &mut warned) {
             playing.store(false, Ordering::Release);
             if started.elapsed() > MAX_BACKOFF {
                 backoff = Duration::from_secs(1);
@@ -111,7 +122,12 @@ struct Meter<'a> {
 }
 
 /// Runs detection on one server connection; `lost` is cleared once the server answers again.
-fn session(signal: &Signal, playing: &AtomicBool, lost: &mut bool) -> Result<(), String> {
+fn session(
+    signal: &Signal,
+    playing: &AtomicBool,
+    ignored: &[String],
+    lost: &mut bool,
+) -> Result<(), String> {
     let conn = Connection::open(signal)?;
     let own_pid = std::process::id();
     let mut meters: HashMap<u32, Meter<'_>> = HashMap::new();
@@ -130,9 +146,10 @@ fn session(signal: &Signal, playing: &AtomicBool, lost: &mut bool) -> Result<(),
             // Listed after the streams, so that every stream's client is already there.
             let clients = conn.clients(signal)?;
             inputs.retain(|input| {
-                !is_own_stream(input, clients.get(&input.client), |pid| {
+                let client = clients.get(&input.client);
+                !is_own_stream(input, client, |pid| {
                     is_own_process(pid, own_pid, process_stat)
-                })
+                }) && !is_ignored(input, client, ignored, process_names)
             });
         }
         meters.retain(|index, meter| {
@@ -233,6 +250,67 @@ fn is_own_stream(
                     .flatten()
                     .any(&is_own)
         })
+}
+
+/// Lowercases `name` and drops a `.exe` suffix.
+fn stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .map_or_else(|| lower.clone(), str::to_owned)
+}
+
+/// Returns `true` when `input`, owned by `client`, comes from a program named in `ignored`
+/// (stems). `names` maps a pid to the names its process is known by.
+fn is_ignored(
+    input: &SinkInput,
+    client: Option<&Identity>,
+    ignored: &[String],
+    names: impl Fn(u32) -> Vec<String>,
+) -> bool {
+    if ignored.is_empty() {
+        return false;
+    }
+    let listed = |name: &str| !name.is_empty() && ignored.contains(&stem(name));
+    let sandboxed = client.is_some_and(|c| c.sandboxed || !c.portal_app_id.is_empty());
+    [Some(&input.identity), client]
+        .into_iter()
+        .flatten()
+        .any(|id| {
+            let app_id = &id.portal_app_id;
+            listed(&id.binary)
+                || listed(app_id)
+                || listed(app_id.rsplit('.').next().unwrap_or_default())
+                || [id.pid.filter(|_| !sandboxed), id.peer_pid]
+                    .into_iter()
+                    .flatten()
+                    .any(|pid| names(pid).iter().any(|name| listed(name)))
+        })
+}
+
+/// The `/proc/<pid>/exe` basename, `argv[0]` basename (the `.exe` under Wine) and `comm`.
+/// Empty for a sound server, which stands in as the peer of every PulseAudio client.
+fn process_names(pid: u32) -> Vec<String> {
+    let base = |path: &str| {
+        path.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .trim()
+            .trim_end_matches(" (deleted)")
+            .to_string()
+    };
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if SOUND_SERVERS.iter().any(|server| comm.starts_with(server)) {
+        return Vec::new();
+    }
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+    vec![
+        base(&exe.to_string_lossy()),
+        base(&String::from_utf8_lossy(argv0)),
+        base(&comm),
+    ]
 }
 
 /// Walks `pid` and its ancestors looking for this process or any frame-rust executable (which
@@ -376,6 +454,36 @@ mod tests {
         assert!(is_own_process(40, 10, table), "child of this process");
         assert!(!is_own_process(12345, 999, table));
         assert!(!is_own_process(50, 10, table), "our own child sound server");
+    }
+
+    #[test]
+    fn keep_running_programs_are_recognised_by_binary_app_id_or_process() {
+        let ignored = [stem("Spotify.exe"), stem("easyeffects")];
+        let none = |_: u32| Vec::new();
+        let client = |identity: Identity| is_ignored(&input(), Some(&identity), &ignored, none);
+        assert!(client(Identity {
+            binary: "spotify".into(),
+            ..Identity::default()
+        }));
+        assert!(client(Identity {
+            portal_app_id: "com.github.wwmm.easyeffects".into(),
+            ..Identity::default()
+        }));
+        assert!(!client(Identity {
+            binary: "firefox".into(),
+            app_name: "spotify".into(),
+            ..Identity::default()
+        }));
+        let names = |pid| {
+            if pid == 7 {
+                vec!["wine64-preloader".to_string(), "Spotify.exe".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        assert!(is_ignored(&input(), Some(&pids(7, 9)), &ignored, names));
+        assert!(!is_ignored(&input(), Some(&pids(8, 9)), &ignored, names));
+        assert!(!is_ignored(&input(), Some(&pids(7, 9)), &[], names));
     }
 
     #[test]

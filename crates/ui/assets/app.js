@@ -108,6 +108,10 @@
     "yt.libmpvNote": "Direct streaming requires <code>libmpv.so.2</code> (not found). Install your distribution's libmpv package, or use <strong>Download &amp; Save</strong> for shorter videos.",
     "yt.toolMissingDetail": "Install yt-dlp with your package manager or pipx, put it on PATH or in ~/.local/bin, or set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp.",
     "yt.downloadFromGithubTitle": "Open the official yt-dlp GitHub Releases page",
+    "music.subtitle": "Wallpaper showing what Spotify or another media player on this computer is playing, with its album art. No web view.",
+    "music.vizToggleHint": "When off, the system sound is not captured or analysed, for the lowest CPU use.",
+    "music.showArtHint": "Shows the cover the player names: a local file, or downloaded from its https address.",
+    "music.disclaimer": "Track details come from the media player on this computer over MPRIS. Album art is read from the file or https address the player names. No account, API key or lyrics lookup.",
   };
 
   /** Applies Linux wording and defaults once the backend reports `platform: "linux"`. */
@@ -121,6 +125,7 @@
         .replace(/^obs64$/, "obs");
     }
     for (const el of document.querySelectorAll("[data-linux-only]")) el.hidden = false;
+    for (const el of document.querySelectorAll("[data-windows-only]")) el.hidden = true;
     // Spanning one wallpaper across monitors is not supported on Linux yet.
     for (const el of document.querySelectorAll('[data-display-mode="span"]')) el.hidden = true;
     const cmd = document.querySelector(".yt-cmd-chip");
@@ -715,6 +720,9 @@
         openOnboardingFromSettings(state.settings);
       }
     }
+    if (window.__frameMusicReceiveState) {
+      window.__frameMusicReceiveState(snapshot);
+    }
 
     const ids = new Set(state.library.map((w) => w.id));
     if (state.workshop.items.length > 0) {
@@ -756,6 +764,9 @@
     renderTopLiveStatus();
     renderStatusbar();
     recordStreamNetworkTelemetry(state.status);
+    if (window.__frameMusicReceiveStatus) {
+      window.__frameMusicReceiveStatus(state.status);
+    }
   };
 
   window.__frameDragState = function (active) {
@@ -3652,6 +3663,7 @@
     const isLib = viewName === "installed" || viewName === "favorites";
     document.getElementById("view-library").classList.toggle("is-active", isLib);
     document.getElementById("view-discover").classList.toggle("is-active", viewName === "discover");
+    document.getElementById("view-music").classList.toggle("is-active", viewName === "music");
     document.getElementById("view-youtube").classList.toggle("is-active", viewName === "youtube");
     document.getElementById("view-displays").classList.toggle("is-active", viewName === "displays");
     document.getElementById("view-settings").classList.toggle("is-active", viewName === "settings");

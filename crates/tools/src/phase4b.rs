@@ -115,6 +115,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             state: AudioMediaPlaybackState::Playing,
             position_sec: 42.0,
             duration_sec: 354.0,
+            ..Default::default()
         });
         // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
         let mut t = 0.0f32;
@@ -565,7 +566,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
     let mut other_audio_mon =
         (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
-            .then(OtherAudioMonitor::start);
+            .then(crate::start_other_audio_monitor);
     let scene_label = scene_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -839,6 +840,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     let eff_muted = muted || ev.app_rule_mute || other_audio_active;
                     sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
                     sp.set_paused(eff_muted);
+                    sp.tick();
                 }
                 last_sim_tick = None;
                 host.wait_for_events(500);
@@ -867,6 +869,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if let Some(ref mut sp) = sound_player {
             sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
             sp.set_paused(eff_muted);
+            sp.tick();
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();

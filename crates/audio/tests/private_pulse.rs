@@ -200,6 +200,7 @@ fn scene_sound() -> SceneSoundPlayer {
             volume: 1.0,
             mode: SoundPlaybackMode::Loop,
             start_silent: false,
+            delay_range: (0.0, 0.0),
         }],
         1.0,
         false,
@@ -331,7 +332,42 @@ fn own_and_foreign_streams(capture: &WasapiLoopbackCapture, other: &OtherAudioMo
     boxed.extend(["mpv", "--no-config", "--really-quiet", "--ao=pulse", &wav]);
     assert_other("sandboxed PulseAudio player", &boxed, other);
     settle();
+    keep_running_programs(other, &link("keptplayer", Path::new("/usr/bin/mpv")), &mpv);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program with a "Keep Running" rule does not count, on either sound protocol; others still do.
+fn keep_running_programs(
+    other: &OtherAudioMonitor,
+    player: &str,
+    mpv: &dyn Fn(&str, u32) -> [String; 6],
+) {
+    let exempting = OtherAudioMonitor::start_ignoring(vec!["KeptPlayer.exe".to_string()]);
+    for output in ["--ao=pipewire", "--ao=pulse"] {
+        let args = mpv(player, 5);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.insert(1, output);
+        detached(&args, &[]);
+        assert!(
+            wait_for(4, || other.is_other_app_playing()),
+            "{output}: the plain monitor hears nothing"
+        );
+        let until = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < until {
+            assert!(!exempting.is_other_app_playing(), "{output}: rule ignored");
+            sleep(Duration::from_millis(20));
+        }
+        assert!(wait_for(8, || !other.is_other_app_playing()));
+        println!("keep running program ({output}): not counted");
+    }
+    let args = mpv("mpv", 3);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    detached(&args, &[]);
+    assert!(
+        wait_for(4, || exempting.is_other_app_playing()),
+        "a program without a rule must count"
+    );
+    assert!(wait_for(8, || !exempting.is_other_app_playing()));
 }
 
 fn checks() {

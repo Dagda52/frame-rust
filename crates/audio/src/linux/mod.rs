@@ -5,6 +5,7 @@
 //! The types keep the names and method signatures of the Windows `WasapiLoopbackCapture`,
 //! `OtherAudioMonitor` and `SmtcMediaMonitor` so `frame-tools` compiles unchanged.
 
+mod artwork;
 mod capture;
 mod mpris;
 pub(crate) mod output;

@@ -69,6 +69,7 @@ impl WallpaperLibraryEntry {
             WallpaperType::Application => "Application",
             WallpaperType::Preset => "Preset",
             WallpaperType::Live2D => "Live2D",
+            WallpaperType::Music => "Music",
             WallpaperType::Other(raw) if !raw.is_empty() => raw.as_str(),
             WallpaperType::Other(_) => "Unknown",
         }

@@ -91,11 +91,14 @@ fn a_timeout_quiets_a_player_and_signals_are_merged_per_sender() {
     assert_eq!(mail.owners.len(), MAX_PENDING);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct MockState {
     status: String,
     title: String,
     position_us: i64,
+    art_url: String,
+    /// Transport methods that were called.
+    calls: Vec<&'static str>,
 }
 
 struct MockPlayer(Arc<Mutex<MockState>>);
@@ -109,10 +112,12 @@ impl MockPlayer {
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
-        let title = self.0.lock().unwrap().title.clone();
+        let state = self.0.lock().unwrap().clone();
+        let title = state.title;
         let own = |v: Value<'_>| OwnedValue::try_from(v).unwrap();
         HashMap::from([
             ("xesam:title".into(), own(Value::from(title))),
+            ("mpris:artUrl".into(), own(Value::from(state.art_url))),
             ("xesam:artist".into(), own(Value::from(vec!["Mock Artist"]))),
             ("xesam:album".into(), own(Value::from("Mock Album"))),
             ("mpris:length".into(), own(Value::from(200_000_000_i64))),
@@ -122,6 +127,18 @@ impl MockPlayer {
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
         self.0.lock().unwrap().position_us
+    }
+
+    fn previous(&self) {
+        self.0.lock().unwrap().calls.push("Previous");
+    }
+
+    fn play_pause(&self) {
+        self.0.lock().unwrap().calls.push("PlayPause");
+    }
+
+    fn next(&self) {
+        self.0.lock().unwrap().calls.push("Next");
     }
 }
 
@@ -200,9 +217,10 @@ fn follows_mock_players_on_a_private_bus() {
             status: "Playing".into(),
             title: "Song A".into(),
             position_us: 42_000_000,
+            ..MockState::default()
         },
     );
-    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()));
+    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()), Options::default());
     let mut meta_rev = 0;
     let mut time_rev = 0;
 
@@ -258,6 +276,7 @@ fn follows_mock_players_on_a_private_bus() {
             status: "Playing".into(),
             title: "Other".into(),
             position_us: 0,
+            ..MockState::default()
         },
     );
     until("second player", || monitor.latest().title == "Other");
@@ -275,8 +294,10 @@ fn follows_mock_players_on_a_private_bus() {
 
 #[test]
 fn missing_bus_reports_nothing_and_stops_promptly() {
-    let mut monitor =
-        SmtcMediaMonitor::start_on(Some("unix:path=/nonexistent/frame-rust-bus".into()));
+    let mut monitor = SmtcMediaMonitor::start_on(
+        Some("unix:path=/nonexistent/frame-rust-bus".into()),
+        Options::default(),
+    );
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(monitor.latest(), MediaMetadataSnapshot::default());
     let begin = Instant::now();
@@ -309,7 +330,7 @@ fn stop_is_prompt_with_five_hung_players() {
     let _players: Vec<Connection> = (0..5).map(|i| hung(&bus, &format!("hung{i}"))).collect();
     // Stopped during the first calls, and again well into the list.
     for after in [100, 700] {
-        let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()));
+        let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()), Options::default());
         std::thread::sleep(Duration::from_millis(after));
         let took = stop_time(&mut monitor);
         eprintln!("5 hung players, stop after {after} ms took {took:?}");
@@ -356,9 +377,10 @@ fn flooding_hung_players_neither_delay_stop_nor_starve_a_healthy_one() {
             status: "Playing".into(),
             title: "Before".into(),
             position_us: 0,
+            ..MockState::default()
         },
     );
-    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()));
+    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()), Options::default());
     until("healthy player among floods", || {
         monitor.latest().title == "Before"
     });
@@ -373,4 +395,103 @@ fn flooding_hung_players_neither_delay_stop_nor_starve_a_healthy_one() {
     done.store(true, Ordering::Release);
     floods.into_iter().for_each(|f| f.join().unwrap());
     assert!(took < CALL_TIMEOUT + Duration::from_millis(250), "{took:?}");
+}
+
+#[test]
+fn players_are_named_filtered_and_browsers_left_out() {
+    let named = |bus: &str, entry: &str, identity: &str| {
+        let name = format!("{PREFIX}{bus}");
+        let mut p = player("x", MediaPlaybackState::Playing, 1);
+        p.source = source_id(&name, entry, identity);
+        p
+    };
+    let spotify = named("spotify", "com.spotify.Client", "Spotify");
+    let cider = named("chromium.instance42", "sh.cider.genten", "Cider");
+    let chrome = named("chromium.instance7", "google-chrome", "Chrome");
+    let librewolf = named("firefox.instance_1_2", "librewolf", "LibreWolf");
+    let vlc = named("vlc", "", "");
+    assert_eq!(cider.source, "Apple Music (Cider)");
+    assert_eq!(vlc.source, "vlc");
+    assert_eq!(named("chromium.instance7", "", "").source, "chromium");
+    let only = |filter, exclude_browsers| {
+        let options = Options {
+            filter,
+            fetch_artwork: false,
+            exclude_browsers,
+        };
+        [&spotify, &cider, &chrome, &librewolf, &vlc].map(|p| options.allows(p))
+    };
+    use MediaSourceFilter::{All, AppleMusic, Spotify};
+    assert_eq!(only(All, false), [true; 5]);
+    assert_eq!(only(All, true), [true, true, false, false, true]);
+    assert_eq!(only(Spotify, false), [true, false, false, false, false]);
+    assert_eq!(only(AppleMusic, false), [false, true, false, false, false]);
+}
+
+#[test]
+fn artwork_follows_the_track_and_commands_reach_the_player() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("SKIPPED: dbus-daemon is not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("frame-mpris-art-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = |tag: &str| [&b"\x89PNG\r\n\x1a\n"[..], tag.as_bytes()].concat();
+    let cover = dir.join("cover.png");
+    std::fs::write(&cover, png("a")).unwrap();
+    let (conn, state) = mock(
+        &bus,
+        "covers",
+        MockState {
+            status: "Playing".into(),
+            title: "Song A".into(),
+            art_url: format!("file://{}", cover.display()),
+            ..MockState::default()
+        },
+    );
+    let mut monitor = SmtcMediaMonitor::start_on(
+        Some(bus.1.clone()),
+        Options {
+            fetch_artwork: true,
+            ..Options::default()
+        },
+    );
+    let bytes = |monitor: &SmtcMediaMonitor| monitor.latest().thumbnail_bytes;
+    until("first cover", || {
+        bytes(&monitor).as_deref() == Some(&png("a"))
+    });
+    assert_eq!(monitor.latest().source_app_id, "covers");
+    let first_rev = monitor.latest().thumbnail_rev;
+
+    // The same file name with another picture, for another track.
+    std::fs::write(&cover, png("b")).unwrap();
+    state.lock().unwrap().title = "Song B".into();
+    notify(&conn, "metadata");
+    until("second cover", || {
+        bytes(&monitor).as_deref() == Some(&png("b"))
+    });
+    assert!(monitor.latest().thumbnail_rev > first_rev);
+
+    // Art that cannot be used clears the picture.
+    state.lock().unwrap().art_url = "data:image/png;base64,AAAA".into();
+    state.lock().unwrap().title = "Song C".into();
+    notify(&conn, "metadata");
+    until("no cover", || {
+        monitor.latest().title == "Song C" && bytes(&monitor).is_none()
+    });
+
+    use MediaTransportCommand::{Next, PlayPause, Previous};
+    for cmd in [PlayPause, Next, Previous] {
+        monitor.send_transport(cmd);
+    }
+    until("commands", || {
+        state.lock().unwrap().calls == ["PlayPause", "Next", "Previous"]
+    });
+
+    drop(conn);
+    until("no players", || {
+        monitor.latest().title.is_empty() && bytes(&monitor).is_none()
+    });
+    monitor.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }

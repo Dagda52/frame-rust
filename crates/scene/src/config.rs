@@ -98,6 +98,94 @@ pub struct MonitorWallpaperAssignment {
     pub property_overrides: BTreeMap<String, Value>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_music_source_filter() -> String {
+    "all".to_string()
+}
+
+fn default_music_visualizer_style() -> String {
+    "bars".to_string()
+}
+
+fn default_music_backdrop_style() -> String {
+    "blur".to_string()
+}
+
+/// Persistent preferences for the built-in native `wgpu` Now Playing / Music wallpaper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MusicWallpaperConfig {
+    /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
+    #[serde(default = "default_music_source_filter")]
+    pub source_filter: String,
+    /// Enable live WASAPI loopback FFT audio visualizer (`false` stops audio capture completely).
+    #[serde(default = "default_true")]
+    pub visualizer_enabled: bool,
+    /// Audio visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
+    #[serde(default = "default_music_visualizer_style")]
+    pub visualizer_style: String,
+    /// Backdrop rendering style: `"blur"`, `"gradient"`, or `"minimal"`.
+    #[serde(default = "default_music_backdrop_style")]
+    pub backdrop_style: String,
+    /// Render the framed SMTC album cover card (or procedural disc emblem when absent).
+    #[serde(default = "default_true")]
+    pub show_album_art: bool,
+    /// Render track title, artist, and source badge.
+    #[serde(default = "default_true")]
+    pub show_track_info: bool,
+    /// Render timeline progress bar and timestamps.
+    #[serde(default = "default_true")]
+    pub show_progress: bool,
+    /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
+    #[serde(default)]
+    pub exclude_browsers: bool,
+    /// Render clickable Prev / Play-Pause / Next transport buttons on the desktop.
+    #[serde(default = "default_true")]
+    pub show_controls: bool,
+}
+
+impl Default for MusicWallpaperConfig {
+    fn default() -> Self {
+        Self {
+            source_filter: default_music_source_filter(),
+            visualizer_enabled: true,
+            visualizer_style: default_music_visualizer_style(),
+            backdrop_style: default_music_backdrop_style(),
+            show_album_art: true,
+            show_track_info: true,
+            show_progress: true,
+            exclude_browsers: false,
+            show_controls: true,
+        }
+    }
+}
+
+impl MusicWallpaperConfig {
+    /// Normalizes string fields to supported canonical identifiers.
+    pub fn sanitize(&mut self) {
+        self.source_filter = match self.source_filter.trim().to_ascii_lowercase().as_str() {
+            "spotify" => "spotify".to_string(),
+            "apple_music" | "apple-music" | "applemusic" | "apple" | "itunes" => {
+                "apple_music".to_string()
+            }
+            _ => "all".to_string(),
+        };
+        self.visualizer_style = match self.visualizer_style.trim().to_ascii_lowercase().as_str() {
+            "mirror" | "mirrored" => "mirror".to_string(),
+            "wave" | "waveform" => "wave".to_string(),
+            _ => "bars".to_string(),
+        };
+        self.backdrop_style = match self.backdrop_style.trim().to_ascii_lowercase().as_str() {
+            "gradient" | "mesh" => "gradient".to_string(),
+            "minimal" | "dark" => "minimal".to_string(),
+            _ => "blur".to_string(),
+        };
+    }
+}
+
 /// Top-level persistent `frame-rust` configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -207,6 +295,9 @@ pub struct AppSettings {
     /// Currently selected named playlist ID used for rotation and Next Wallpaper (if any).
     #[serde(default)]
     pub active_playlist_id: Option<String>,
+    /// Persistent toggles for the built-in Now Playing / Music wallpaper mode.
+    #[serde(default)]
+    pub music: MusicWallpaperConfig,
 }
 
 impl Default for AppSettings {
@@ -255,6 +346,7 @@ impl Default for AppSettings {
             wallpaper_display: BTreeMap::new(),
             playlists: Vec::new(),
             active_playlist_id: None,
+            music: MusicWallpaperConfig::default(),
         }
     }
 }
@@ -697,6 +789,7 @@ impl AppSettings {
         if self.version == 0 {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
+        self.music.sanitize();
     }
 }
 
@@ -1124,5 +1217,33 @@ mod tests {
         assert_eq!(replugged.get("D2"), Some(&b));
         assert_eq!(replugged.get("D3"), Some(&a));
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn music_config_defaults_backward_compat_and_sanitizes() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"target_fps": 30}"#).unwrap();
+        assert_eq!(legacy.music, MusicWallpaperConfig::default());
+        assert_eq!(legacy.music.source_filter, "all");
+        assert!(legacy.music.visualizer_enabled);
+
+        let mut cfg = AppSettings {
+            music: MusicWallpaperConfig {
+                source_filter: "apple-music".to_string(),
+                visualizer_enabled: false,
+                visualizer_style: "WAVEFORM".to_string(),
+                backdrop_style: "unknown".to_string(),
+                show_album_art: true,
+                show_track_info: false,
+                show_progress: true,
+                exclude_browsers: true,
+                show_controls: false,
+            },
+            ..AppSettings::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.music.source_filter, "apple_music");
+        assert!(!cfg.music.visualizer_enabled);
+        assert_eq!(cfg.music.visualizer_style, "wave");
+        assert_eq!(cfg.music.backdrop_style, "blur");
     }
 }

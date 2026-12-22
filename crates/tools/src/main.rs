@@ -7,6 +7,8 @@ mod audio_owner;
 mod linux;
 mod live2d;
 #[cfg(any(windows, target_os = "linux"))]
+mod music;
+#[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
 mod phase4b;
@@ -113,6 +115,8 @@ fn main() -> ExitCode {
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
+        "run-music" => music::cmd_run_music(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
         "run-web" => phase3::cmd_run_web(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
@@ -126,7 +130,7 @@ fn main() -> ExitCode {
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
-        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-web"
+        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-music" | "run-web"
         | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
@@ -771,6 +775,22 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts the "mute when another app plays audio" monitor, exempting apps the user gave a
+/// `Keep Running` rule.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn start_other_audio_monitor() -> frame_audio::OtherAudioMonitor {
+    let settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let exempt = settings
+        .app_rules
+        .into_iter()
+        .filter(|r| r.action == frame_scene::AppRuleAction::KeepRunning)
+        .map(|r| r.exe_name)
+        .collect();
+    frame_audio::OtherAudioMonitor::start_ignoring(exempt)
+}
+
 /// Monitors owed one frame even while paused: all of them at the start and after every monitor
 /// change, because a new or resized Wayland surface shows nothing (or a stale picture) until it
 /// is painted. Always empty on Windows, where the runners behave as before.
@@ -1064,7 +1084,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut first_frame = linux::FirstFrameGate::new(ready_event.clone(), &media_path);
     frame_desktop_host::lower_process_priority_below_normal();
 
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1263,7 +1283,7 @@ fn run_media_with_builtin_webview(
     frame_desktop_host::lower_process_priority_below_normal();
 
     let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
-        .then(OtherAudioMonitor::start);
+        .then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1717,6 +1737,7 @@ fn print_help() {
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
+          run-music [--source all|spotify|apple_music] [--fps N] [--seconds N] [--monitor NAME] [--no-visualizer] [--viz-style bars|mirror|wave] [--backdrop blur|gradient|minimal] [--exclude-browsers]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--scale fill|fit|stretch|center] [--backend software] [--unmute] [--volume 0..100] [--no-pause]
           run-stream <stream-project-dir> [--monitor NAME] [--unmute] [--seconds N] (needs yt-dlp)
           run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--no-pause]

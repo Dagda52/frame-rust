@@ -2967,12 +2967,15 @@ impl SceneRenderer {
                         .unwrap_or(1.0);
                     let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
                     let start_silent = obj.startsilent.unwrap_or(false);
+                    let min_delay = obj.mintime.unwrap_or(1.0).max(0.0);
+                    let max_delay = obj.maxtime.unwrap_or(5.0).max(min_delay);
                     sound_specs.push(SoundLayerSpec {
                         name: obj.name.clone(),
                         tracks,
                         volume,
                         mode,
                         start_silent,
+                        delay_range: (min_delay, max_delay),
                     });
                     stats.sounds_loaded += 1;
                 }
@@ -7256,6 +7259,59 @@ impl SceneMonitorSurface {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         renderer.render_to_view(gpu, &view, self.config.width, self.config.height);
+        gpu.queue().present(frame);
+        if reconfigure_after_present {
+            self.reconfigure(gpu);
+        }
+        Ok(())
+    }
+
+    /// Presents one native Now Playing / Music wallpaper frame onto this monitor's swapchain.
+    pub fn render_music_frame(
+        &self,
+        gpu: &GpuContext,
+        renderer: &mut crate::music::MusicRenderer,
+        time_sec: f32,
+    ) -> Result<()> {
+        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.reconfigure(gpu);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        return Err(RenderError::SurfaceAcquire(
+                            SurfaceAcquireFailure::Validation,
+                        ));
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(RenderError::SurfaceAcquire(
+                    SurfaceAcquireFailure::Validation,
+                ));
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.render_to_view(gpu, &view, self.config.width, self.config.height, time_sec);
         gpu.queue().present(frame);
         if reconfigure_after_present {
             self.reconfigure(gpu);

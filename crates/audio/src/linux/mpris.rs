@@ -5,13 +5,18 @@
 //! position of the selected player is re-read, every 2 s while it plays, because MPRIS does not
 //! signal position changes; in between it is extrapolated like the Windows SMTC monitor does.
 //! Everything a player sends is treated as untrusted: strings are length-limited and stripped of
-//! control characters. Album art is not read, as the shared snapshot carries none.
+//! control characters.
+//!
+//! For the Music wallpaper it can also follow only some players (by their `DesktopEntry`,
+//! `Identity` or bus name), leave browsers out, load the album art of `mpris:artUrl` on a thread
+//! of its own (see [`super::artwork`]) and send `Previous`, `PlayPause` and `Next` to the
+//! reported player.
 //!
 //! A hung or flooding player cannot hold the monitor up: signals are merged per sender in a
 //! mailbox that never blocks its reader, every call is short and skipped once a stop is asked
 //! for, and a player that lets a call time out is left alone for a while.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -22,14 +27,33 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::Signal;
-use crate::media::{MediaMetadataSnapshot, MediaPlaybackState};
+use super::{Signal, artwork};
+use crate::media::{
+    MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
+};
+use crate::media_types::is_browser_source_id;
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// Proxy that mirrors another player and would double every entry.
 const PLAYERCTLD: &str = "org.mpris.MediaPlayer2.playerctld";
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const ROOT: &str = "org.mpris.MediaPlayer2";
+/// Transport commands kept until the worker sends them.
+const MAX_COMMANDS: usize = 8;
+/// Reads of one picture before giving up on it, a second apart.
+const ART_TRIES: u32 = 3;
+/// Linux browsers that [`is_browser_source_id`] does not know.
+const LINUX_BROWSERS: [&str; 8] = [
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "epiphany",
+    "falkon",
+    "microsoft-edge",
+    "zen_browser",
+    "zen-browser",
+];
 const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -64,6 +88,119 @@ struct Shared {
     mailbox: Mutex<Mailbox>,
     /// Signalled on new mail and on stop.
     mail: Condvar,
+    options: Options,
+    art: Mutex<Art>,
+}
+
+/// What [`SmtcMediaMonitor::start_with_options`] was asked for.
+#[derive(Debug, Clone, Copy, Default)]
+struct Options {
+    filter: MediaSourceFilter,
+    fetch_artwork: bool,
+    exclude_browsers: bool,
+}
+
+impl Options {
+    fn allows(self, player: &Player) -> bool {
+        let source = player.source.to_ascii_lowercase();
+        let linux_browser = LINUX_BROWSERS.iter().any(|b| source.contains(b))
+            || source == "zen"
+            || source == "edge";
+        !(self.exclude_browsers && (linux_browser || is_browser_source_id(&source)))
+            && self.filter.matches(&source)
+    }
+}
+
+/// The picture asked for: its URL and the track it belongs to, as players reuse file names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArtKey {
+    url: String,
+    title: String,
+    artist: String,
+    album: String,
+}
+
+/// Album art of the reported track, filled by a loader thread.
+#[derive(Default)]
+struct Art {
+    wanted: Option<ArtKey>,
+    /// `bytes` belong to this key.
+    loaded: Option<ArtKey>,
+    bytes: Option<Arc<[u8]>>,
+    /// Bumped whenever `bytes` change.
+    rev: u64,
+    loading: bool,
+}
+
+impl Art {
+    fn set(&mut self, bytes: Option<Arc<[u8]>>) {
+        if self.bytes.as_deref() != bytes.as_deref() {
+            self.bytes = bytes;
+            self.rev += 1;
+        }
+    }
+}
+
+/// Asks for the picture of `key`. The previous one stays until the new one is there.
+fn want_art(shared: &Arc<Shared>, key: Option<ArtKey>) {
+    let mut art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
+    if art.wanted == key {
+        return;
+    }
+    art.wanted.clone_from(&key);
+    if key.is_none() {
+        art.loaded = None;
+        art.set(None);
+    } else if !art.loading {
+        let loader = Arc::clone(shared);
+        // Detached: a download must not delay `stop`.
+        art.loading = thread::Builder::new()
+            .name("frame-mpris-art".to_string())
+            .spawn(move || load_art(&loader))
+            .is_ok();
+    }
+}
+
+/// Loads pictures until the one wanted last is there.
+fn load_art(shared: &Shared) {
+    let mut tries = 0;
+    let mut previous = None;
+    loop {
+        let key = {
+            let mut art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
+            match &art.wanted {
+                Some(key) if art.loaded.as_ref() != Some(key) && !shared.signal.stopped() => {
+                    key.clone()
+                }
+                _ => {
+                    art.loading = false;
+                    return;
+                }
+            }
+        };
+        if previous.as_ref() != Some(&key) {
+            previous = Some(key.clone());
+            tries = 0;
+        }
+        tries += 1;
+        let bytes = artwork::load(&key.url).map(Arc::from);
+        // A player may name a file before it has written it.
+        let retry = bytes.is_none() && tries < ART_TRIES && key.url.starts_with("file:");
+        let mut art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
+        if art.wanted.as_ref() != Some(&key) {
+            continue;
+        }
+        if retry {
+            drop(art);
+            shared.signal.wait(Duration::from_secs(1));
+            continue;
+        }
+        art.loaded = Some(key);
+        art.set(bytes);
+        drop(art);
+        shared.mailbox().art_ready = true;
+        shared.mail.notify_all();
+    }
 }
 
 impl Shared {
@@ -84,11 +221,38 @@ impl SmtcMediaMonitor {
     /// bus no media session is reported.
     #[must_use]
     pub fn start() -> Self {
-        Self::start_on(None)
+        Self::start_on(None, Options::default())
+    }
+
+    /// Like [`Self::start`], following only the players `source_filter` matches, without web
+    /// browsers if `exclude_browsers`, and filling `thumbnail_bytes` if `fetch_artwork`.
+    #[must_use]
+    pub fn start_with_options(
+        source_filter: MediaSourceFilter,
+        fetch_artwork: bool,
+        exclude_browsers: bool,
+    ) -> Self {
+        Self::start_on(
+            None,
+            Options {
+                filter: source_filter,
+                fetch_artwork,
+                exclude_browsers,
+            },
+        )
+    }
+
+    /// Sends a transport command to the reported player, without blocking the caller.
+    pub fn send_transport(&self, cmd: MediaTransportCommand) {
+        let mut mailbox = self.shared.mailbox();
+        if mailbox.commands.len() < MAX_COMMANDS {
+            mailbox.commands.push_back(cmd);
+        }
+        self.shared.mail.notify_all();
     }
 
     /// Starts on an explicit bus address (tests use a private bus).
-    fn start_on(address: Option<String>) -> Self {
+    fn start_on(address: Option<String>, options: Options) -> Self {
         let shared = Arc::new(Shared {
             signal: Signal::new(),
             revision: AtomicU64::new(0),
@@ -96,6 +260,8 @@ impl SmtcMediaMonitor {
             state: Mutex::new(SharedMediaState::default()),
             mailbox: Mutex::new(Mailbox::default()),
             mail: Condvar::new(),
+            options,
+            art: Mutex::new(Art::default()),
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -194,12 +360,18 @@ struct Mailbox {
     /// Newest owner of each player name that changed; empty when the name was released.
     owners: HashMap<String, String>,
     senders: HashMap<String, Pending>,
+    commands: VecDeque<MediaTransportCommand>,
+    art_ready: bool,
     closed: bool,
 }
 
 impl Mailbox {
     fn is_empty(&self) -> bool {
-        self.owners.is_empty() && self.senders.is_empty() && !self.closed
+        self.owners.is_empty()
+            && self.senders.is_empty()
+            && self.commands.is_empty()
+            && !self.art_ready
+            && !self.closed
     }
 
     fn owner(&mut self, name: String, owner: String) {
@@ -227,6 +399,7 @@ struct Track {
     album: String,
     album_artist: String,
     duration_sec: f64,
+    art_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +408,10 @@ struct Player {
     owner: String,
     state: MediaPlaybackState,
     track: Track,
+    /// The snapshot's `source_app_id`, see [`source_id`].
+    source: String,
+    /// `source` comes from the player's own properties rather than its bus name.
+    identified: bool,
     position_sec: f64,
     position_at: Instant,
     rate: f64,
@@ -250,6 +427,8 @@ struct Player {
 impl Player {
     fn new(name: String, owner: String) -> Self {
         Self {
+            source: source_id(&name, "", ""),
+            identified: false,
             name,
             owner,
             state: MediaPlaybackState::Stopped,
@@ -404,10 +583,42 @@ fn parse_track(map: &HashMap<String, Value<'_>>) -> Track {
         artist: text_field(map, "xesam:artist"),
         album: text_field(map, "xesam:album"),
         album_artist: text_field(map, "xesam:albumArtist"),
+        // Not shortened: a cut URL would name something else.
+        art_url: map
+            .get("mpris:artUrl")
+            .and_then(as_str)
+            .filter(|url| url.len() <= artwork::MAX_URL && !url.chars().any(char::is_control))
+            .unwrap_or_default()
+            .to_string(),
         duration_sec: map
             .get("mpris:length")
             .and_then(as_i64)
             .map_or(0.0, |us| us.max(0) as f64 / 1e6),
+    }
+}
+
+/// Names the application behind a player: its `DesktopEntry`, else its `Identity`, else the bus
+/// name without the instance suffix. Spotify and Cider (an Apple Music client) are spelled so
+/// that [`MediaSourceFilter`] matches them.
+fn source_id(bus_name: &str, desktop_entry: &str, identity: &str) -> String {
+    let suffix = bus_name.strip_prefix(PREFIX).unwrap_or(bus_name);
+    let suffix = suffix.split(".instance").next().unwrap_or(suffix);
+    let source = [desktop_entry, identity, suffix]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
+    let named = |wanted: &str| {
+        [desktop_entry, identity, suffix].iter().any(|name| {
+            name.split(['.', '-', ' ', '_'])
+                .any(|part| part.eq_ignore_ascii_case(wanted))
+        })
+    };
+    if named("cider") {
+        "Apple Music (Cider)".to_string()
+    } else if named("spotify") {
+        "spotify".to_string()
+    } else {
+        clean(source)
     }
 }
 
@@ -421,8 +632,11 @@ fn parse_status(status: &str) -> MediaPlaybackState {
 
 /// Picks the player to report: playing beats paused beats stopped; among equals the currently
 /// selected one stays, otherwise the most recently active one wins.
-fn select<'a>(players: &'a [Player], current: Option<&str>) -> Option<&'a Player> {
-    players.iter().max_by_key(|p| {
+fn select<'a>(
+    players: impl IntoIterator<Item = &'a Player>,
+    current: Option<&str>,
+) -> Option<&'a Player> {
+    players.into_iter().max_by_key(|p| {
         let rank = match p.state {
             MediaPlaybackState::Playing => 2,
             MediaPlaybackState::Paused => 1,
@@ -432,11 +646,40 @@ fn select<'a>(players: &'a [Player], current: Option<&str>) -> Option<&'a Player
     })
 }
 
-fn snapshot_of(player: Option<&Player>) -> MediaMetadataSnapshot {
+/// [`select`] among the players the options allow.
+fn choose<'a>(shared: &Shared, players: &'a [Player], current: Option<&str>) -> Option<&'a Player> {
+    select(players.iter().filter(|p| shared.options.allows(p)), current)
+}
+
+/// The snapshot of `player`, asking for its album art if that is wanted.
+fn snapshot_of(shared: &Arc<Shared>, player: Option<&Player>) -> MediaMetadataSnapshot {
+    if shared.options.fetch_artwork {
+        want_art(
+            shared,
+            player
+                .filter(|p| !p.track.art_url.is_empty())
+                .map(|p| ArtKey {
+                    url: p.track.art_url.clone(),
+                    title: p.track.title.clone(),
+                    artist: p.track.artist.clone(),
+                    album: p.track.album.clone(),
+                }),
+        );
+    }
+    let (thumbnail_bytes, thumbnail_rev) = {
+        let art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
+        (art.bytes.clone(), art.rev)
+    };
     let Some(player) = player else {
-        return MediaMetadataSnapshot::default();
+        return MediaMetadataSnapshot {
+            thumbnail_rev,
+            ..MediaMetadataSnapshot::default()
+        };
     };
     MediaMetadataSnapshot {
+        source_app_id: player.source.clone(),
+        thumbnail_bytes,
+        thumbnail_rev,
         title: player.track.title.clone(),
         artist: player.track.artist.clone(),
         sub_title: String::new(),
@@ -456,7 +699,7 @@ fn worker_thread(shared: &Arc<Shared>, address: Option<&str>) {
             Ok(()) => backoff = Duration::from_secs(1),
             Err(error) => {
                 tracing::debug!(%error, "MPRIS session bus unavailable");
-                publish(shared, MediaMetadataSnapshot::default(), &mut published);
+                publish(shared, snapshot_of(shared, None), &mut published);
                 shared.signal.wait(backoff);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
@@ -538,8 +781,44 @@ fn read_player(signal: &Signal, conn: &Connection, player: &mut Player, activity
     match all {
         Ok(all) => {
             player.apply(&all, activity);
+            identify(signal, conn, player);
         }
         Err(error) => tracing::debug!(player = %player.name, %error, "MPRIS GetAll failed"),
+    }
+}
+
+/// Reads `DesktopEntry` and `Identity` once, to tell which application the player is.
+fn identify(signal: &Signal, conn: &Connection, player: &mut Player) {
+    if player.identified || signal.stopped() || !player.reachable() {
+        return;
+    }
+    let all: zbus::Result<HashMap<String, OwnedValue>> =
+        call(conn, &player.owner, PATH, PROPERTIES, "GetAll", &(ROOT,));
+    player.called(&all);
+    let all = all.unwrap_or_default();
+    let text = |key: &str| all.get(key).and_then(|v| as_str(v)).map(clean);
+    player.source = source_id(
+        &player.name,
+        &text("DesktopEntry").unwrap_or_default(),
+        &text("Identity").unwrap_or_default(),
+    );
+    player.identified = player.reachable();
+}
+
+/// Calls the transport method of `cmd` on the player.
+fn send_command(conn: &Connection, player: &mut Player, cmd: MediaTransportCommand) {
+    if !player.reachable() {
+        return;
+    }
+    let method = match cmd {
+        MediaTransportCommand::Previous => "Previous",
+        MediaTransportCommand::PlayPause => "PlayPause",
+        MediaTransportCommand::Next => "Next",
+    };
+    let reply: zbus::Result<()> = call(conn, &player.owner, PATH, PLAYER, method, &());
+    player.called(&reply);
+    if let Err(error) = reply {
+        tracing::debug!(player = %player.name, %error, method, "MPRIS command failed");
     }
 }
 
@@ -643,7 +922,7 @@ fn session(
 }
 
 fn watch(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     conn: &Connection,
     published: &mut Option<MediaMetadataSnapshot>,
 ) -> Result<(), String> {
@@ -681,14 +960,18 @@ fn watch(
             read_player(signal, conn, &mut player, activity);
             players.push(player);
             // A hung player further down the list must not hold this one back.
-            publish(shared, snapshot_of(select(&players, None)), published);
+            publish(
+                shared,
+                snapshot_of(shared, choose(shared, &players, None)),
+                published,
+            );
         }
     }
 
     let mut selected: Option<String> = None;
     let mut position_read = Instant::now();
     while !signal.stopped() {
-        let chosen = select(&players, selected.as_deref()).map(|p| p.name.clone());
+        let chosen = choose(shared, &players, selected.as_deref()).map(|p| p.name.clone());
         let switched = chosen != selected;
         selected = chosen;
         let current = players
@@ -702,9 +985,9 @@ fn watch(
                 position_read = Instant::now();
                 read_position(signal, conn, player);
             }
-            publish(shared, snapshot_of(Some(player)), published);
+            publish(shared, snapshot_of(shared, Some(player)), published);
         } else {
-            publish(shared, snapshot_of(None), published);
+            publish(shared, snapshot_of(shared, None), published);
         }
 
         let tick = if playing { PLAYING_TICK } else { IDLE_TICK };
@@ -747,6 +1030,15 @@ fn watch(
         for player in &mut players {
             if player.stale {
                 read_player(signal, conn, player, activity);
+            }
+        }
+        for cmd in mail.commands {
+            let chosen = choose(shared, &players, selected.as_deref()).map(|p| p.name.clone());
+            if let Some(player) = players
+                .iter_mut()
+                .find(|p| Some(&p.name) == chosen.as_ref())
+            {
+                send_command(conn, player, cmd);
             }
         }
         if busy {

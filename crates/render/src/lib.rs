@@ -7,6 +7,11 @@ pub mod compare;
 pub mod context;
 pub mod error;
 pub mod live2d;
+pub mod music;
+pub mod music_palette;
+#[cfg(target_os = "linux")]
+#[path = "linux/music_text.rs"]
+mod music_text;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
@@ -30,6 +35,9 @@ pub use context::{
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
 pub use live2d::{Live2DLoadReport, Live2DRenderer, parse_live2d_bg_color};
+pub use music::{
+    MusicBackdropStyle, MusicControlButton, MusicRenderConfig, MusicRenderer, MusicVisualizerStyle,
+};
 pub use particles::ParticleLayer;
 pub use scene_renderer::{
     SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
