@@ -274,7 +274,7 @@ impl MdlFile {
         }
 
         let mut submeshes = Vec::with_capacity(submesh_count as usize);
-        for _ in 0..submesh_count {
+        for submesh_index in 0..submesh_count {
             let material_path = r.read_nul_string(MAX_PATH_LEN, "MDLV submesh material_path")?;
             for _ in 1..material_count {
                 let _alt_material =
@@ -357,9 +357,9 @@ impl MdlFile {
                 indices.push(u16::from_le_bytes(*chunk));
             }
 
-            // MDLV0023 appends a 6-byte trailer after every submesh.
-            if mdlv_version >= 23 && r.remaining() >= 6 {
-                let _trailer = r.read_exact(6, "MDLV0023 submesh trailer")?;
+            // The sections that follow the last submesh are found by their tags.
+            if submesh_index + 1 < submesh_count {
+                skip_submesh_trailer(&mut r, mdlv_version)?;
             }
 
             submeshes.push(MdlSubmesh {
@@ -490,6 +490,27 @@ const fn vertex_stride_for_flags(flags: u32) -> usize {
         stride += 16;
     }
     stride
+}
+
+/// Skips what `MDLV0021` and newer store between two submeshes: an optional second position per
+/// vertex and an optional list of the parts the mesh is made of.
+fn skip_submesh_trailer(r: &mut BinReader<'_>, mdlv_version: u32) -> Result<()> {
+    if mdlv_version < 21 {
+        return Ok(());
+    }
+    if r.read_u8("MDLV has_second_positions")? != 0 {
+        let _unk = r.read_u32("MDLV second_positions unk")?;
+        let byte_len = r.read_u32("MDLV second_positions byte_len")? as usize;
+        let _positions = r.read_exact(byte_len, "MDLV second_positions")?;
+    }
+    if r.read_u8("MDLV has_parts")? != 0 {
+        let byte_len = r.read_u32("MDLV parts byte_len")? as usize;
+        let _parts = r.read_exact(byte_len, "MDLV parts")?;
+    }
+    if mdlv_version >= 23 {
+        let _reserved = r.read_exact(4, "MDLV0023 submesh trailer")?;
+    }
+    Ok(())
 }
 
 /// Vertices whose 4th position component names an entry of the morph targets (counted from 1).
@@ -1690,5 +1711,39 @@ mod tests {
             unpack_morph_slots(&vertices, MDL_VFLAG_POSITION4, 16),
             [(1, 1)]
         );
+    }
+
+    #[test]
+    fn finds_the_submesh_after_second_positions_and_parts() {
+        let submesh = |out: &mut Vec<u8>, material: &str| {
+            out.extend_from_slice(material.as_bytes());
+            out.extend_from_slice(&[0; 1 + 4 + 24]); // end of the name, kind, bounds
+            out.extend_from_slice(&MDL_VFLAG_POSITION.to_le_bytes());
+            out.extend_from_slice(&12u32.to_le_bytes());
+            out.extend_from_slice(&[0; 12]);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&[0; 2]);
+        };
+        let mut positions = vec![1u8, 1, 0, 0, 0, 12, 0, 0, 0];
+        positions.extend_from_slice(&[7; 12]);
+        let mut parts = vec![1u8, 16, 0, 0, 0];
+        parts.extend_from_slice(&[7; 16]);
+        for (version, trailer) in [
+            (19, Vec::new()),
+            (21, [positions.clone(), parts.clone()].concat()),
+            (21, [vec![0], parts.clone()].concat()),
+            (23, [positions, parts, vec![0; 4]].concat()),
+            (23, vec![0; 6]),
+        ] {
+            let mut out = format!("MDLV{version:04}\0").into_bytes();
+            out.extend_from_slice(&MDL_VFLAG_POSITION.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            submesh(&mut out, "materials/base.json");
+            out.extend_from_slice(&trailer);
+            submesh(&mut out, "materials/channels.json");
+            let mdl = MdlFile::from_bytes(&out).expect("two submeshes");
+            assert_eq!(mdl.submeshes[1].material_path, "materials/channels.json");
+        }
     }
 }
