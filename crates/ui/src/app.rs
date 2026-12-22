@@ -785,6 +785,8 @@ impl UiApp {
                 let (ok, toast) = match outcome.result {
                     Ok(dir) => {
                         self.rescan_library();
+                        // Already announced here, so the folder watcher must not repeat it.
+                        let _ = self.watcher.poll_changes();
                         let toast = if outcome.apply {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             if target_mon == "default" {
@@ -1359,6 +1361,7 @@ impl UiApp {
             config_path: self.config_path.to_string_lossy().into_owned(),
             app_version: CURRENT_VERSION.to_string(),
             we_installed: self.we_installed,
+            steamcmd: crate::steamcmd::status(),
             catalog: list_free_catalog(&installed_ids),
             update_info: self.latest_update.clone(),
             toast,
@@ -2632,6 +2635,65 @@ impl UiApp {
                     let result = fetch_workshop_page(&query, &installed_ids);
                     let _ = tx.send(result);
                 });
+            }
+            UiRequest::DownloadWorkshopItem { id, title, size } => {
+                let tx = self.external_dl_tx.clone();
+                let ptx = self.external_dl_prog_tx.clone();
+                let content_dir = detect_workshop_dir(self.settings.we_assets_override.as_deref());
+                self.active_external_downloads = self.active_external_downloads.saturating_add(1);
+                std::thread::spawn(move || {
+                    let result = content_dir
+                        .ok_or_else(|| "The wallpaper library folder was not found".to_string())
+                        .and_then(|dir| {
+                            crate::steamcmd::download_item(&dir, &id, size, |stage| {
+                                let _ = ptx.send(ExternalDownloadProgress {
+                                    id: id.clone(),
+                                    stage: stage.to_string(),
+                                    percent: 0,
+                                    downloaded_bytes: 0,
+                                    // Steam reserves the full size up front: no real percentage.
+                                    total_bytes: 0,
+                                    message: String::new(),
+                                });
+                            })
+                        });
+                    let _ = tx.send(ExternalDownloadOutcome {
+                        id,
+                        title,
+                        apply: false,
+                        result,
+                    });
+                });
+            }
+            UiRequest::OpenSteamcmdLogin => {
+                // The button keeps its old text until the UI hears about the new session.
+                let signed_in = crate::steamcmd::status() == "ready";
+                let opened = if signed_in {
+                    Ok(())
+                } else {
+                    crate::steamcmd::open_login_window()
+                };
+                let toast = match opened {
+                    Ok(()) if signed_in => UiToast {
+                        kind: "ok".into(),
+                        message: self.tr_ui(
+                            "toast.steamcmdReady",
+                            "Signed in to Steam. You can download now.",
+                        ),
+                    },
+                    Ok(()) => UiToast {
+                        kind: "info".into(),
+                        message: self.tr_ui(
+                            "toast.steamcmdLogin",
+                            "Sign in to Steam in the window that just opened, then try again",
+                        ),
+                    },
+                    Err(err) => UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    },
+                };
+                self.push_state_to_ui(Some(toast));
             }
             UiRequest::OpenSteamWorkshop { id } => match open_in_steam_client(&id) {
                 Ok(()) => {
