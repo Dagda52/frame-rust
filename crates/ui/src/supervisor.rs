@@ -562,6 +562,26 @@ impl WallpaperSupervisor {
         }
     }
 
+    /// Stops the workers showing `normalized_key` and returns their monitor keys. Other displays
+    /// keep their wallpapers.
+    pub fn stop_wallpaper(&mut self, normalized_key: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .workers
+            .iter()
+            .filter(|(_, slot)| {
+                frame_scene::normalize_wallpaper_key(&slot.wallpaper_path) == normalized_key
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.stop_monitor(key);
+        }
+        if !keys.is_empty() && self.workers.is_empty() {
+            self.stop();
+        }
+        keys
+    }
+
     /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
     /// properties or settings take effect with zero desktop flash.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {
@@ -1704,6 +1724,19 @@ mod tests {
         assert_eq!(shown(&sup), [("D1", "/a"), ("D2", "/c"), ("D3", "/a")]);
         assert!(sup.workers.values().all(|slot| slot.child.is_some()));
         assert_eq!(audible(&sup, "/a"), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_one_wallpaper_leaves_the_other_displays_running() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        assert_eq!(sup.stop_wallpaper("/b"), ["D2"]);
+        assert_eq!(shown(&sup), [("D1", "/a"), ("D3", "/a")]);
+        assert!(sup.stop_wallpaper("/b").is_empty());
+        assert_eq!(sup.stop_wallpaper("/a"), ["D1", "D3"]);
+        assert_eq!(sup.worker_keys(), None);
     }
 
     #[cfg(target_os = "linux")]

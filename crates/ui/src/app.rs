@@ -2206,10 +2206,8 @@ impl UiApp {
                 } else {
                     let norm = normalize_wallpaper_key(&wp_path);
                     self.end_trial_using(&norm);
-                    if self.supervisor.has_active_path(&norm) {
-                        self.supervisor.stop();
-                        self.sync_tray_tooltip();
-                    }
+                    let stopped = self.supervisor.stop_wallpaper(&norm);
+                    self.sync_tray_tooltip();
                     let del_res = if wp_path.is_dir() {
                         std::fs::remove_dir_all(&wp_path)
                     } else {
@@ -2237,6 +2235,22 @@ impl UiApp {
                             }));
                         }
                         Err(e) => {
+                            // Whatever is left decides: a wallpaper that is still whole plays on.
+                            self.rescan_library();
+                            if let Some(wp) = self.library.iter().find(|w| w.norm_key == norm) {
+                                let title = wp.title.clone();
+                                for key in &stopped {
+                                    if let Err(err) = self.supervisor.apply_on_monitor(
+                                        key,
+                                        wp_path.clone(),
+                                        Some(title.clone()),
+                                        &self.settings,
+                                    ) {
+                                        tracing::warn!("could not restart the wallpaper: {err}");
+                                    }
+                                }
+                                self.sync_tray_tooltip();
+                            }
                             self.push_state_to_ui(Some(UiToast {
                                 kind: "error".into(),
                                 message: self.tr_ui_fmt(
