@@ -104,6 +104,19 @@
     return key ? t(key, value) : (value || "");
   }
 
+  const EXTRA_TAG_KEYS = {
+    Customizable: "filter.customizable", Approved: "filter.approved",
+    "Audio responsive": "filter.audioResponsive", "Media Integration": "filter.mediaIntegration",
+    Everyone: "rating.everyone", Questionable: "rating.questionable", Mature: "rating.mature",
+    Scene: "type.scene", Video: "type.video", Web: "type.web", Application: "type.application",
+    "Video Texture": "tag.videoTexture",
+  };
+
+  function tagLabel(value) {
+    const key = EXTRA_TAG_KEYS[value];
+    return key ? t(key, value) : genreLabel(value);
+  }
+
   function resolutionLabel(value) {
     const key = RESOLUTION_KEYS[value];
     return key ? t(key, value) : (value || "");
@@ -1384,7 +1397,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -1598,7 +1611,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -2091,7 +2104,7 @@
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
-    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    document.getElementById("ws-insp-type").textContent = tagLabel(item.wallpaperType);
     const resEl = document.getElementById("ws-insp-res");
     if (item.resolution) {
       resEl.hidden = false;
@@ -2111,7 +2124,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
