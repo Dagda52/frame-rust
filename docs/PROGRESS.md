@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.3.1` Released** — Fixed scaled `composelayer` black screen (#4) and alpha-weighted hardware blend modes (`screen`/`multiply`/`lighten`/`darken`, #5), local video preview thumbnails (#2), persistent global Default Display (#3), deep CPU/GPU/RAM optimization pass, native Live2D Cubism 3/4/5 support, UI/tray polish, and pinned/attested release pipeline (`main`).
+- **`v2.5.0` Release** — Static Windows desktop wallpaper & lock screen still sync with backup/restore (`#57`), per-wallpaper color & tone controls (saturation, hue, brightness, contrast, gamma — `#11`), native low-power `wgpu` Now Playing / Music wallpaper (`#58`), zero-copy D3D11→D3D12 embedded `.tex` video decode on the drawing GPU (`#70`), zero-copy D3D11 Blt-model presentation (`--presentation blt`, `#30`), full-resolution static texture preservation (`#20`), non-uniform particle sprite scaling & missing-texture attenuation (`#50`), MotionBGs & Wallsflow Discover sources (`#52`), Turkish (`tr`) localization (`#48`), updated Simplified Chinese (`zh-CN`) localization (`#69`), Workshop shader/effect/particle/audio parity fixes (`#49`, `#53`–`#56`, `#59`–`#67`, `#71`), and `mpv` `stop-screensaver=no` display-sleep fix.
 
 ## Completed
   - **Native Live2D Cubism 3/4/5 Support (`crates/render/src/live2d.rs`, `crates/scene/src/{project,library}.rs`, `crates/tools/src/{live2d,main,phase5}.rs`, `crates/ui/src/{ipc,window,app}.rs`, `crates/ui/assets/{app.js,index.html}`)**:
