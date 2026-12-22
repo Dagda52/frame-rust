@@ -29,13 +29,14 @@ mode=${FAKE_STEAMCMD_MODE:-}
 if [ -z "$mode" ]; then
     case $id in
         1) mode=ok ;; 2) mode=signed-out ;; 3) mode=fail ;; 4) mode=hang ;;
-        6) mode=empty ;; 7) mode=flaky ;; *) mode=strange ;;
+        6) mode=empty ;; 7) mode=flaky ;; 8) mode=links ;; *) mode=strange ;;
     esac
 fi
 mkdir -p "$dir/steamapps/workshop/downloads/431960/$id"
 case $mode in
     ok) finish ;;
     slow) sleep "${FAKE_STEAMCMD_SECONDS:-8}"; finish ;;
+    links) finish; ln -s /etc "$item/outside" ;;
     flaky)
         if [ -e "$dir/tried" ]; then finish; else
             : >"$dir/tried"

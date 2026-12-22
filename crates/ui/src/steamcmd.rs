@@ -16,6 +16,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 const WALLPAPER_ENGINE_APP: &str = "431960";
+/// Holds SteamCMD's console text while it runs.
+const LOG_FILE: &str = "steamcmd-output.txt";
 /// Time one run gets besides what the item's size needs; short in tests, to try a hang.
 const BASE_WAIT_SECS: u64 = if cfg!(test) { 3 } else { 600 };
 /// Why [`open_login_window`] fails on a desktop without a known terminal emulator (Linux).
@@ -292,10 +294,18 @@ pub fn download_item(
 ) -> Result<PathBuf, String> {
     let steamcmd = locate().ok_or("SteamCMD was not found")?;
     let account = saved_account(&steamcmd).ok_or("Sign in to Steam first")?;
+    #[cfg(target_os = "linux")]
+    let private = data_dir(frame_scene::linux_paths::data_home())?;
+    #[cfg(target_os = "linux")]
+    private_dir(&private).map_err(|e| format!("Could not prepare `{}`: {e}", private.display()))?;
+    // Windows keeps the log in the download folder.
+    #[cfg(windows)]
+    let private = PathBuf::new();
     let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     let installed = fetch(
         &steamcmd,
         &account,
+        &private,
         content_dir,
         id,
         size_bytes,
@@ -303,15 +313,25 @@ pub fn download_item(
     )?;
     // Presets only carry settings and need their base wallpaper.
     if let Some(base) = missing_dependency(&installed, content_dir) {
-        fetch(&steamcmd, &account, content_dir, &base, 0, &mut on_stage)
-            .map_err(|e| format!("Downloaded, but its base wallpaper {base} failed: {e}"))?;
+        fetch(
+            &steamcmd,
+            &account,
+            &private,
+            content_dir,
+            &base,
+            0,
+            &mut on_stage,
+        )
+        .map_err(|e| format!("Downloaded, but its base wallpaper {base} failed: {e}"))?;
     }
     Ok(installed)
 }
 
+/// `private` is frame-rust's own folder; Linux writes the log there.
 fn fetch(
     steamcmd: &Path,
     account: &str,
+    private: &Path,
     content_dir: &Path,
     id: &str,
     size_bytes: u64,
@@ -321,30 +341,111 @@ fn fetch(
         return Err(format!("invalid Steam Workshop ID `{id}`"));
     }
     let target = content_dir.join(id);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(format!("{} already exists", target.display()));
     }
     // Next to the collection, so the finished folder is moved in one step. Kept out of the
     // collection itself, which is scanned for wallpapers.
     let staging = staging_dir(content_dir, id)?;
-    let _ = fs::remove_dir_all(&staging);
-    // The last step fails on a folder that is still there, which someone else may control.
-    staging
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::create_dir(&staging))
-        .map_err(|e| format!("Could not create a download folder: {e}"))?;
-    let result = run(steamcmd, account, &staging, id, size_bytes, on_stage).and_then(|()| {
+    prepare_staging(&staging).map_err(|e| format!("Could not create a download folder: {e}"))?;
+    #[cfg(windows)]
+    let log_path = {
+        let _ = private;
+        staging.join(LOG_FILE)
+    };
+    #[cfg(target_os = "linux")]
+    let log_path = private.join(LOG_FILE);
+    let result = run(
+        steamcmd, account, &log_path, &staging, id, size_bytes, on_stage,
+    )
+    .and_then(|()| {
         on_stage("saving");
         let staged = workshop_dir(&staging, "content").join(id);
+        // Checked before anything is read through it: a link could lead out of the folder.
+        if !is_plain_folder_tree(&staging, &staged) {
+            return Err("Steam sent something that is not a wallpaper".to_string());
+        }
         if !staged.join("project.json").is_file() {
             return Err("Steam sent something that is not a wallpaper".to_string());
         }
         fs::rename(&staged, &target)
             .map_err(|e| format!("Could not move it into your library: {e}"))
     });
+    // The log names the account. Removing a tree or a file never follows a link.
+    let _ = fs::remove_file(&log_path);
     let _ = fs::remove_dir_all(&staging);
     result.map(|()| target)
+}
+
+/// Empties and creates `staging`, which is `frame-staging/<id>`.
+#[cfg(windows)]
+fn prepare_staging(staging: &Path) -> std::io::Result<()> {
+    let _ = fs::remove_dir_all(staging);
+    fs::create_dir_all(staging)
+}
+
+/// Empties and creates `staging`, which is `frame-staging/<id>`, both readable by the user only.
+/// A `frame-staging` that is a link, another user's or writable by others is refused: whoever
+/// controls it chooses where SteamCMD writes.
+#[cfg(target_os = "linux")]
+fn prepare_staging(staging: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    let parent = staging.parent().ok_or(ErrorKind::InvalidInput)?;
+    match builder.create(parent) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(parent)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(Error::other(format!(
+            "`{}` must be a folder of your own that others cannot write to; remove it or \
+             change its permissions",
+            parent.display()
+        )));
+    }
+    // A leftover from an interrupted run; a link is removed, not followed.
+    match fs::remove_dir_all(staging) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    builder.create(staging)
+}
+
+/// `true` if `item` and every folder from `staging` down to it are real folders, and nothing
+/// inside is a link. Workshop wallpapers have none.
+fn is_plain_folder_tree(staging: &Path, item: &Path) -> bool {
+    let real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !item
+        .ancestors()
+        .take_while(|p| p.starts_with(staging))
+        .all(real)
+    {
+        return false;
+    }
+    let mut folders = vec![item.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok((entry, kind)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+                return false;
+            };
+            if kind.is_symlink() {
+                return false;
+            }
+            if kind.is_dir() {
+                folders.push(entry);
+            }
+        }
+    }
+    true
 }
 
 fn staging_dir(content_dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -362,19 +463,19 @@ fn staging_dir(content_dir: &Path, id: &str) -> Result<PathBuf, String> {
 fn run(
     steamcmd: &Path,
     account: &str,
+    log_path: &Path,
     staging: &Path,
     id: &str,
     size_bytes: u64,
     on_stage: &mut impl FnMut(&str),
 ) -> Result<(), String> {
-    let log_path = staging.join("steamcmd-output.txt");
     // Ten minutes plus the time the item needs at 250 KB/s.
     let limit = Duration::from_secs(BASE_WAIT_SECS + size_bytes / 250_000);
     let mut last_error = String::new();
     // Steam gives up on slow items by itself; a new run resumes where it stopped.
     for _ in 0..3 {
         on_stage("connecting");
-        let log = create_log(&log_path).map_err(|e| format!("Could not write a log: {e}"))?;
+        let log = create_log(log_path).map_err(|e| format!("Could not write a log: {e}"))?;
         let mut command = Command::new(steamcmd);
         command
             .args([
@@ -416,7 +517,7 @@ fn run(
         {
             GROUP.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
         }
-        let output = fs::read(&log_path).unwrap_or_default();
+        let output = fs::read(log_path).unwrap_or_default();
         match read_outcome(&String::from_utf8_lossy(&output), id) {
             Outcome::Done => return Ok(()),
             Outcome::Retry(reason) => last_error = reason,
@@ -437,7 +538,7 @@ fn create_log(path: &Path) -> std::io::Result<File> {
     File::create(path)
 }
 
-/// The log names the account, so only the user may read it.
+/// The log names the account, so only the user may read it. A link in its place is not followed.
 #[cfg(target_os = "linux")]
 fn create_log(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -446,6 +547,7 @@ fn create_log(path: &Path) -> std::io::Result<File> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .open(path)
 }
 
@@ -654,22 +756,107 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linux/scripts/fake-steamcmd.sh")
     }
 
-    /// Runs one download of `id` with the fake SteamCMD into a fresh library.
+    /// A fresh library and private folder for one test.
     #[cfg(target_os = "linux")]
-    fn fake_fetch(id: &str) -> (PathBuf, Vec<String>, Result<PathBuf, String>) {
-        let root = std::env::temp_dir().join(format!("frame-fake-{id}-{}", std::process::id()));
+    fn fake_root(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("frame-fake-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let library = root.join("content/431960");
         fs::create_dir_all(&library).expect("library");
+        private_dir(&root.join("private")).expect("private");
+        (root, library)
+    }
+
+    /// One download of `id` with the fake SteamCMD under `root`.
+    #[cfg(target_os = "linux")]
+    fn fetch_in(root: &Path, id: &str, stages: &mut Vec<String>) -> Result<PathBuf, String> {
+        let library = root.join("content/431960");
+        fetch(
+            &fake(),
+            "someone",
+            &root.join("private"),
+            &library,
+            id,
+            0,
+            &mut |s| stages.push(s.to_string()),
+        )
+    }
+
+    /// Runs one download of `id` with the fake SteamCMD into a fresh library.
+    #[cfg(target_os = "linux")]
+    fn fake_fetch(id: &str) -> (PathBuf, Vec<String>, Result<PathBuf, String>) {
+        let (root, _) = fake_root(id);
         let mut stages = Vec::new();
-        let result = fetch(&fake(), "someone", &library, id, 0, &mut |s| {
-            stages.push(s.to_string());
-        });
+        let result = fetch_in(&root, id, &mut stages);
         assert!(
             !root.join("content/frame-staging").join(id).exists(),
             "{id}"
         );
+        assert!(!root.join("private").join(LOG_FILE).exists(), "{id}");
         (root, stages, result)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_at_the_staging_folder_is_refused_and_one_at_the_item_folder_not_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (root, _) = fake_root("planted");
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).expect("victim");
+        fs::write(victim.join("keep"), "keep").expect("keep");
+        let untouched = |victim: &Path| {
+            assert_eq!(fs::read_dir(victim).expect("victim").count(), 1);
+            assert_eq!(
+                fs::read_to_string(victim.join("keep")).expect("keep"),
+                "keep"
+            );
+        };
+        let staging = root.join("content/frame-staging");
+
+        symlink(&victim, &staging).expect("link");
+        let refused = fetch_in(&root, "1", &mut Vec::new()).unwrap_err();
+        assert!(refused.contains("folder of your own"), "{refused}");
+        untouched(&victim);
+        fs::remove_file(&staging).expect("unlink");
+
+        fs::create_dir(&staging).expect("staging");
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o775)).expect("mode");
+        assert!(fetch_in(&root, "1", &mut Vec::new()).is_err());
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).expect("mode");
+
+        symlink(&victim, staging.join("1")).expect("link");
+        fetch_in(&root, "1", &mut Vec::new()).expect("downloaded");
+        untouched(&victim);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_staging_folder_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _) = fake_root("closed");
+        let staging = root.join("content/frame-staging/5");
+        prepare_staging(&staging).expect("staging");
+        for dir in [staging.as_path(), staging.parent().expect("parent")] {
+            let mode = fs::metadata(dir).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_at_the_log_is_not_written_through() {
+        use std::os::unix::fs::symlink;
+        let (root, library) = fake_root("log");
+        let victim = root.join("victim");
+        fs::write(&victim, "keep").expect("victim");
+        symlink(&victim, root.join("private").join(LOG_FILE)).expect("link");
+        let refused = fetch_in(&root, "1", &mut Vec::new()).unwrap_err();
+        assert!(refused.starts_with("Could not write a log"), "{refused}");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep");
+        assert_eq!(fs::read_dir(library).expect("library").count(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]
@@ -681,14 +868,7 @@ mod tests {
             assert_eq!(item, root.join("content/431960").join(id));
             assert!(item.join("project.json").is_file());
             assert_eq!(stages.last().map(String::as_str), Some("saving"));
-            let again = fetch(
-                &fake(),
-                "someone",
-                item.parent().unwrap(),
-                id,
-                0,
-                &mut |_| {},
-            );
+            let again = fetch_in(&root, id, &mut Vec::new());
             assert!(again.unwrap_err().contains("already exists"));
             let _ = fs::remove_dir_all(&root);
         }
@@ -702,6 +882,8 @@ mod tests {
             ("3", "Steam could not download it: File Not Found"),
             ("5", "Steam did not finish the download"),
             ("6", "Steam sent something that is not a wallpaper"),
+            // Content with a link that leads out of its folder.
+            ("8", "Steam sent something that is not a wallpaper"),
         ] {
             let (root, _, result) = fake_fetch(id);
             assert_eq!(result.unwrap_err(), message);
