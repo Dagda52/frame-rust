@@ -48,6 +48,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 const YOUTUBE_JS: &str = include_str!("../assets/youtube.js");
+const MUSIC_JS: &str = include_str!("../assets/music.js");
 
 /// Embedded Simplified Chinese translation catalog (served only when `zh-CN` is selected).
 pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
@@ -106,6 +107,11 @@ pub fn serve_ui_request(
             StatusCode::OK,
             "application/javascript; charset=utf-8",
             YOUTUBE_JS,
+        ),
+        "music.js" => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            MUSIC_JS,
         ),
         "i18n/zh-CN.json" if language == "zh-CN" => text_response(
             StatusCode::OK,

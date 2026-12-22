@@ -571,6 +571,9 @@
         openOnboardingFromSettings(state.settings);
       }
     }
+    if (window.__frameMusicReceiveState) {
+      window.__frameMusicReceiveState(snapshot);
+    }
 
     const ids = new Set(state.library.map((w) => w.id));
     if (state.workshop.items.length > 0) {
@@ -608,6 +611,9 @@
     renderTopLiveStatus();
     renderStatusbar();
     recordStreamNetworkTelemetry(state.status);
+    if (window.__frameMusicReceiveStatus) {
+      window.__frameMusicReceiveStatus(state.status);
+    }
   };
 
   window.__frameDragState = function (active) {
@@ -3010,6 +3016,7 @@
     const isLib = viewName === "installed" || viewName === "favorites";
     document.getElementById("view-library").classList.toggle("is-active", isLib);
     document.getElementById("view-discover").classList.toggle("is-active", viewName === "discover");
+    document.getElementById("view-music").classList.toggle("is-active", viewName === "music");
     document.getElementById("view-youtube").classList.toggle("is-active", viewName === "youtube");
     document.getElementById("view-displays").classList.toggle("is-active", viewName === "displays");
     document.getElementById("view-settings").classList.toggle("is-active", viewName === "settings");
