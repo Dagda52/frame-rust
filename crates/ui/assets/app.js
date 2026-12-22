@@ -674,6 +674,22 @@
     ext.totalCount = res.totalCount || 0;
     ext.items = res.items || [];
     ext.error = res.error || null;
+    // If an HTML-scraped source returns empty/fails on an unfiltered page-1 browse (e.g. upstream
+    // markup changed), auto-hide its tab and jump shortcuts for this session and fall back cleanly.
+    const isScrapedSource = src === "motionbgs" || src === "wallsflow";
+    if (isScrapedSource && !ext.query && ext.page === 1 && (ext.error || ext.items.length === 0)) {
+      document
+        .querySelectorAll(`[data-discover-src="${src}"], [data-jump-src="${src}"]`)
+        .forEach((btn) => {
+          btn.hidden = true;
+        });
+      const meta = EXTERNAL_SOURCE_META[src];
+      showToast("info", `${meta ? meta.label : src} is currently unavailable`);
+      if (state.discoverSource === src) {
+        setDiscoverSource("wallhaven");
+      }
+      return;
+    }
     if (!ext.items.some((i) => i.id === ext.selectedId)) {
       ext.selectedId = ext.items[0] ? ext.items[0].id : null;
     }

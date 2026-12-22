@@ -1230,6 +1230,7 @@ impl ParticleLayer {
         let mut sprite_uv_frames: Vec<[f32; 4]> = Vec::new();
         let mut first_frame_aspect: Option<f32> = None;
         let mut uploaded_bc = false;
+        let mut used_fallback_tex = false;
         let texture = mat_pass
             .textures
             .first()
@@ -1265,7 +1266,10 @@ impl ParticleLayer {
                 tex_cache.insert(tref.to_string(), Arc::clone(&arc));
                 Some(arc)
             })
-            .unwrap_or_else(|| Arc::clone(fallback_particle));
+            .unwrap_or_else(|| {
+                used_fallback_tex = true;
+                Arc::clone(fallback_particle)
+            });
 
         let tex_aspect = first_frame_aspect.unwrap_or_else(|| {
             (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
@@ -1664,7 +1668,18 @@ impl ParticleLayer {
             speed_mult: ov.speed,
             lifetime_mult: ov.lifetime,
             size_mult: ov.size,
-            alpha_mult: ov.alpha,
+            // When a stock WE particle texture (e.g. wispy `particle/fog/fog3`) is missing and
+            // falls back to our dense radial glow circle, attenuate opacity so stacked additive
+            // fog/glow emitters never blow out into a blinding white blotch.
+            alpha_mult: if used_fallback_tex {
+                let is_additive = mat_pass
+                    .blending
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case("additive"));
+                ov.alpha * if is_additive { 0.12 } else { 0.25 }
+            } else {
+                ov.alpha
+            },
             rate_mult: ov.rate,
             tex_aspect,
             perspective,
