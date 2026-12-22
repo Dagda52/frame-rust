@@ -224,7 +224,7 @@
   }
 
   const WE_TYPES = ["Scene", "Video", "Web", "Application"];
-  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D"];
+  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "Image"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
