@@ -10,6 +10,8 @@
 //! another user may be able to swap folders.
 
 use std::fs::{self, File};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -490,44 +492,141 @@ fn move_item(staged: &Path, target: &Path) -> std::io::Result<()> {
 
 /// Copies the wallpaper folder `from` into the new folder `target`. Fails if anything, a link
 /// included, is already there, and leaves nothing behind when the copy fails.
+///
+/// Everything below the library is created and removed through folder handles, so renaming the
+/// new folder and putting a link in its place redirects nothing. Known limit: someone who can
+/// write to the library can always replace finished wallpapers there; what is guaranteed is only
+/// that nothing is written or deleted outside it.
 #[cfg(target_os = "linux")]
 fn copy_item(from: &Path, target: &Path) -> std::io::Result<()> {
-    fs::create_dir(target)?;
-    copy_tree(from, target).inspect_err(|_| {
-        // Only what was created here; removing a tree never follows a link.
-        let _ = fs::remove_dir_all(target);
-    })
+    let item = NewItem::create(target)?;
+    copy_folder(from, item.folder.as_fd(), true).inspect_err(|_| item.remove())
 }
 
-/// Fills the empty folder `to`. `project.json` comes last: without it a half-copied folder is
-/// not listed as a wallpaper.
+/// The folder a copy is made in, held open together with the library it was created in.
 #[cfg(target_os = "linux")]
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    let project = Path::new("project.json");
-    let mut folders = vec![PathBuf::new()];
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(from.join(&folder))? {
-            let entry = entry?;
-            let relative = folder.join(entry.file_name());
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                fs::create_dir(to.join(&relative))?;
-                folders.push(relative);
-            } else if !kind.is_file() {
-                return Err(std::io::Error::other("not a plain file or folder"));
-            } else if relative != project {
-                copy_file(&entry.path(), &to.join(&relative))?;
-            }
+struct NewItem {
+    library: OwnedFd,
+    name: std::ffi::OsString,
+    folder: OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl NewItem {
+    /// Creates `target` (`0700` until the copy is complete) and opens it.
+    fn create(target: &Path) -> std::io::Result<Self> {
+        use rustix::fs::{CWD, Mode, fstat, mkdirat};
+        let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let library = open_folder(CWD, fs::canonicalize(parent)?.as_os_str())?;
+        mkdirat(&library, name, Mode::RWXU)?;
+        let folder = open_folder(library.as_fd(), name)?;
+        // What was opened may no longer be what was just made.
+        if fstat(&folder)?.st_uid != rustix::process::geteuid().as_raw()
+            || !names_in(folder.as_fd())?.is_empty()
+        {
+            return Err(std::io::Error::other("the new folder was replaced"));
+        }
+        Ok(Self {
+            library,
+            name: name.to_os_string(),
+            folder,
+        })
+    }
+
+    /// Takes back a failed copy. The folder's name is removed only while it still means the
+    /// folder made here, and only when that is empty.
+    fn remove(&self) {
+        use rustix::fs::{AtFlags, fstat, statat, unlinkat};
+        empty_folder(self.folder.as_fd());
+        let (Ok(ours), Ok(named)) = (
+            fstat(&self.folder),
+            statat(&self.library, &self.name, AtFlags::SYMLINK_NOFOLLOW),
+        ) else {
+            return;
+        };
+        if (ours.st_dev, ours.st_ino) == (named.st_dev, named.st_ino) {
+            let _ = unlinkat(&self.library, &self.name, AtFlags::REMOVEDIR);
         }
     }
-    copy_file(&from.join(project), &to.join(project))
+}
+
+/// Opens the folder `name` inside `parent`; a link is refused.
+#[cfg(target_os = "linux")]
+fn open_folder(parent: BorrowedFd<'_>, name: &std::ffi::OsStr) -> std::io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(openat(parent, name, flags, Mode::empty())?)
+}
+
+#[cfg(target_os = "linux")]
+fn names_in(folder: BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(folder)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
+        }
+    }
+    Ok(names)
+}
+
+/// Removes what is inside `folder`, as far as it can, without following any link.
+#[cfg(target_os = "linux")]
+fn empty_folder(folder: BorrowedFd<'_>) {
+    use rustix::fs::{AtFlags, Mode, fchmod, unlinkat};
+    // A finished subfolder may already carry a mode without the owner's write bit.
+    let _ = fchmod(folder, Mode::RWXU);
+    for name in names_in(folder).unwrap_or_default() {
+        if unlinkat(folder, &name, AtFlags::empty()).is_ok() {
+            continue;
+        }
+        if let Ok(inner) = open_folder(folder, &name) {
+            empty_folder(inner.as_fd());
+        }
+        let _ = unlinkat(folder, &name, AtFlags::REMOVEDIR);
+    }
+}
+
+/// Fills the empty folder `to`, then gives it the mode `from` has. In the `top` folder
+/// `project.json` comes last: without it a half-copied folder is not listed as a wallpaper.
+#[cfg(target_os = "linux")]
+fn copy_folder(from: &Path, to: BorrowedFd<'_>, top: bool) -> std::io::Result<()> {
+    use rustix::fs::{Mode, fchmod, mkdirat};
+    use std::os::unix::fs::PermissionsExt;
+    let project = std::ffi::OsStr::new("project.json");
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            mkdirat(to, &name, Mode::RWXU)?;
+            copy_folder(&entry.path(), open_folder(to, &name)?.as_fd(), false)?;
+        } else if !kind.is_file() {
+            return Err(std::io::Error::other("not a plain file or folder"));
+        } else if !(top && name == project) {
+            copy_file(&entry.path(), to, &name)?;
+        }
+    }
+    if top {
+        copy_file(&from.join(project), to, project)?;
+    }
+    // Some filesystems have no modes to set.
+    let mode = fs::metadata(from)?.permissions().mode();
+    let _ = fchmod(to, Mode::from_raw_mode(mode & 0o7777));
+    Ok(())
 }
 
 /// Copies into a file that must not exist yet, so no link is written through.
 #[cfg(target_os = "linux")]
-fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_file(from: &Path, folder: BorrowedFd<'_>, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
     let mut source = File::open(from)?;
-    let mut copy = File::create_new(to)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut copy = File::from(openat(folder, name, flags, Mode::from_raw_mode(0o666))?);
     std::io::copy(&mut source, &mut copy).map(drop)
 }
 
@@ -976,10 +1075,82 @@ mod tests {
         assert!(fs::symlink_metadata(library.join("1")).is_err());
 
         // Without the clean-up: the failure comes before `project.json` is there.
-        let partial = library.join("2");
-        fs::create_dir(&partial).expect("partial");
-        assert!(copy_tree(&staged, &partial).is_err());
-        assert!(!partial.join("project.json").exists());
+        let partial = NewItem::create(&library.join("2")).expect("partial");
+        assert!(copy_folder(&staged, partial.folder.as_fd(), true).is_err());
+        assert!(!library.join("2/project.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A new item whose name was taken over by a link before anything was copied into it.
+    #[cfg(target_os = "linux")]
+    fn swapped_item(root: &Path, library: &Path) -> (NewItem, PathBuf) {
+        let victim = root.join("victim");
+        fs::create_dir_all(victim.join("materials")).expect("victim");
+        fs::write(victim.join("materials/keep"), "keep").expect("keep");
+        let item = NewItem::create(&library.join("1")).expect("item");
+        fs::rename(library.join("1"), library.join("moved")).expect("rename");
+        std::os::unix::fs::symlink(&victim, library.join("1")).expect("link");
+        (item, victim)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_untouched(victim: &Path, library: &Path) {
+        assert_eq!(fs::read_dir(victim).expect("victim").count(), 1);
+        assert_eq!(
+            fs::read_dir(victim.join("materials"))
+                .expect("inner")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(victim.join("materials/keep")).expect("keep"),
+            "keep"
+        );
+        assert!(
+            fs::symlink_metadata(library.join("1"))
+                .expect("link")
+                .is_symlink()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_swapped_in_for_the_new_folder_is_neither_written_nor_cleaned_through() {
+        let (root, library) = fake_root("swapped");
+        let staged = root.join("staged");
+        staged_item(&staged);
+        let (item, victim) = swapped_item(&root, &library);
+        copy_folder(&staged, item.folder.as_fd(), true).expect("copy");
+        assert_untouched(&victim, &library);
+        assert_copied(&library.join("moved"));
+
+        item.remove();
+        assert_untouched(&victim, &library);
+        assert_eq!(
+            fs::read_dir(library.join("moved")).expect("moved").count(),
+            0
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copied_folders_get_the_modes_of_the_staged_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, library) = fake_root("modes");
+        let staged = root.join("staged");
+        staged_item(&staged);
+        let set = |p: &Path, mode| {
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set(&staged, 0o775);
+        set(&staged.join("materials"), 0o750);
+        set(&staged.join("materials/deep"), 0o755);
+        copy_item(&staged, &library.join("1")).expect("copy");
+        for (folder, mode) in [("", 0o775), ("materials", 0o750), ("materials/deep", 0o755)] {
+            let meta = fs::metadata(library.join("1").join(folder)).expect("meta");
+            assert_eq!(meta.permissions().mode() & 0o7777, mode, "{folder}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
