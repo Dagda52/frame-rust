@@ -34,31 +34,49 @@ pub(crate) const APP_UNSUPPORTED: &str = "Application wallpapers are not support
 /// The Vulkan loader variable that names driver manifests it must not load.
 const VULKAN_DRIVERS_DISABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
 
-/// Keeps scene and Live2D wallpapers in low-power mode from opening the NVIDIA GPU of a hybrid
-/// laptop: enumerating Vulkan adapters loads NVIDIA's driver, which holds `/dev/nvidia0` open
-/// (and the GPU awake) although the integrated GPU renders.
+/// The glvnd variable that lists the only EGL vendor manifests to load.
+const EGL_VENDOR_FILES: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+
+/// Where glvnd finds the vendor manifests of the distribution.
+const EGL_VENDOR_DIR: &str = "/usr/share/glvnd/egl_vendor.d";
+
+/// Keeps a wallpaper in low-power mode from loading NVIDIA's drivers on a hybrid laptop.
+/// Enumerating Vulkan adapters (scene, Live2D) loads NVIDIA's driver, which holds `/dev/nvidia0`
+/// open (and the GPU awake) although the integrated GPU renders. EGL (video, images, web) loads
+/// the libraries of every vendor, NVIDIA's first: about 6 MB of private memory for nothing.
 ///
-/// Does nothing in high performance mode, when the variable is already set, or unless an Intel or
-/// AMD GPU drives the boot display and has a Mesa Vulkan driver.
+/// Does nothing in high performance mode or unless an Intel or AMD GPU drives the boot display.
+/// A variable that is already set is left alone, as is the loader whose Mesa driver is missing.
 ///
 /// # Safety
 ///
 /// Changes the environment: call it while the process has only one thread.
 pub(crate) unsafe fn leave_nvidia_asleep(high_performance: bool) {
-    if high_performance
-        || std::env::var_os(VULKAN_DRIVERS_DISABLE).is_some()
-        || std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_some()
-        || !integrated_gpu_is_primary(Path::new("/sys/class/drm"))
-    {
+    if high_performance || !integrated_gpu_is_primary(Path::new("/sys/class/drm")) {
         return;
     }
-    let has_mesa_driver = ["intel_icd", "intel_hasvk_icd", "radeon_icd"]
+    let has_mesa_vulkan = ["intel_icd", "intel_hasvk_icd", "radeon_icd"]
         .iter()
         .any(|name| Path::new(&format!("/usr/share/vulkan/icd.d/{name}.json")).exists());
-    if has_mesa_driver {
+    if has_mesa_vulkan
+        && std::env::var_os(VULKAN_DRIVERS_DISABLE).is_none()
+        && std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_none()
+    {
         // SAFETY: the caller guarantees that no other thread reads the environment.
         unsafe { std::env::set_var(VULKAN_DRIVERS_DISABLE, "*nvidia*") };
     }
+    if std::env::var_os(EGL_VENDOR_FILES).is_none()
+        && std::env::var_os("__EGL_VENDOR_LIBRARY_DIRS").is_none()
+        && let Some(manifest) = mesa_egl_manifest(Path::new(EGL_VENDOR_DIR))
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(EGL_VENDOR_FILES, manifest) };
+    }
+}
+
+/// Mesa's EGL vendor manifest in `dir`, when it is installed.
+fn mesa_egl_manifest(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("50_mesa.json")).filter(|path| path.is_file())
 }
 
 /// Whether an Intel or AMD GPU is the boot display's GPU (`boot_vga`) under `drm`.
@@ -561,6 +579,19 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     use super::*;
+
+    #[test]
+    fn mesa_egl_is_selected_only_when_its_manifest_exists() {
+        let dir = std::env::temp_dir().join(format!("frame-egl-vendor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the vendor directory");
+        assert_eq!(super::mesa_egl_manifest(&dir), None);
+        std::fs::write(dir.join("50_mesa.json"), "{}").expect("write the manifest");
+        assert_eq!(
+            super::mesa_egl_manifest(&dir),
+            Some(dir.join("50_mesa.json"))
+        );
+        std::fs::remove_dir_all(&dir).expect("remove the vendor directory");
+    }
 
     #[test]
     fn the_nvidia_gpu_is_only_left_out_when_another_gpu_drives_the_boot_display() {
