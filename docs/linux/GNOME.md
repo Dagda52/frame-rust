@@ -210,8 +210,8 @@ Log out and in to unload it from a running session.
 
 ## Owner questions
 
-- **Licence of the extension directory:** MIT is in `LICENSE` next to `extension.js`, pending the
-  owner's sign-off.
+- **Licence of the extension directory:** GPL-3.0-only like the rest of the project; `LICENSE` next to
+  `extension.js` is a copy of the project's.
 - **extensions.gnome.org (EGO) submission:** the extension is written to be submittable (no
   subprocesses, no unsafe mode, no eval), but nobody has submitted it. EGO requires a GPL-compatible
   licence and a review that may question the `unlock-dialog` mode and the D-Bus name.
