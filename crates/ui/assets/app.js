@@ -358,6 +358,8 @@
     },
   };
 
+  const EXTERNAL_SOURCE_KEYS = ["wallhaven", "nasa", "wikimedia", "motionbgs", "wallsflow"];
+
   const EXTERNAL_SOURCE_META = {
     wallhaven: {
       label: "Wallhaven (4K)",
@@ -391,6 +393,30 @@
       emptyTitle: "No Wikimedia open-license videos found",
       emptySubKey: "discover.wikimedia.emptySub",
       emptySub: "Try searching for timelapse, nature, clouds, night sky, or ocean.",
+    },
+    motionbgs: {
+      label: "MotionBGs",
+      noteKey: "discover.motionbgs.note",
+      note: "Animated live wallpaper from MotionBGs. It belongs to its creator and may not be free to reuse.",
+      placeholderKey: "discover.motionbgs.placeholder",
+      placeholder: "Search free 4K live wallpapers on MotionBGs (e.g. anime, nature, cyberpunk)…",
+      loadingKey: "discover.motionbgs.loading",
+      loadingText: "Loading MotionBGs live wallpapers…",
+      emptyTitleKey: "discover.motionbgs.emptyTitle",
+      emptyTitle: "No MotionBGs wallpapers found",
+      emptySubKey: "discover.motionbgs.emptySub",
+      emptySub: "Try another keyword or clear the search to browse the latest wallpapers.",
+    },
+    wallsflow: {
+      label: "Wallsflow",
+      noteKey: "discover.wallsflow.note",
+      note: "Live wallpaper from Wallsflow. It belongs to its creator and may not be free to reuse.",
+      loadingKey: "discover.wallsflow.loading",
+      loadingText: "Loading Wallsflow live wallpapers…",
+      emptyTitleKey: "discover.wallsflow.emptyTitle",
+      emptyTitle: "No Wallsflow wallpapers found",
+      emptySubKey: "discover.wallsflow.emptySub",
+      emptySub: "Retry, or browse the latest wallpapers on wallsflow.com.",
     },
   };
 
@@ -478,6 +504,8 @@
       wallhaven: makeExternalSourceState(),
       nasa: makeExternalSourceState(),
       wikimedia: makeExternalSourceState(),
+      motionbgs: makeExternalSourceState(),
+      wallsflow: makeExternalSourceState(),
     },
     downloadingExternalIds: new Set(),
     externalDownloadProgress: new Map(),
@@ -684,7 +712,7 @@
     if (state.workshop.items.length > 0) {
       state.workshop.items.forEach((it) => { it.installed = ids.has(it.id); });
     }
-    for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+    for (const srcKey of EXTERNAL_SOURCE_KEYS) {
       const ext = state.external[srcKey];
       if (ext && ext.items.length > 0) {
         ext.items.forEach((it) => { it.installed = ids.has(it.id); });
@@ -773,7 +801,7 @@
       state.externalDownloadProgress.delete(id);
     }
     if (ok && id) {
-      for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+      for (const srcKey of EXTERNAL_SOURCE_KEYS) {
         const it = state.external[srcKey].items.find((x) => x.id === id);
         if (it) it.installed = true;
       }
@@ -784,7 +812,7 @@
   };
 
   function isExternalDiscoverSource(src) {
-    return src === "wallhaven" || src === "nasa" || src === "wikimedia";
+    return EXTERNAL_SOURCE_KEYS.includes(src);
   }
 
   window.__frameUpdateProgress = function (prog) {
@@ -1155,7 +1183,7 @@
     if (!ext) return;
     ext.loading = true;
     ext.error = null;
-    ext.search = document.getElementById("ws-search-input").value.trim();
+    ext.search = src === "wallsflow" ? "" : document.getElementById("ws-search-input").value.trim();
     if (state.discoverSource === src) {
       renderExternalSource(src);
     }
@@ -1195,7 +1223,7 @@
   }
 
   function setDiscoverSource(src) {
-    const valid = ["workshop", "wallhaven", "nasa", "wikimedia", "free"];
+    const valid = ["workshop", ...EXTERNAL_SOURCE_KEYS, "free"];
     const next = valid.includes(src) ? src : "workshop";
     const prev = state.discoverSource;
     const searchInp = document.getElementById("ws-search-input");
@@ -1215,8 +1243,8 @@
     const isExt = isExternalDiscoverSource(next);
     const isWh = next === "wallhaven";
 
-    document.getElementById("ws-search-wrap").hidden = isFree;
-    document.getElementById("ws-btn-search").hidden = isFree;
+    document.getElementById("ws-search-wrap").hidden = isFree || next === "wallsflow";
+    document.getElementById("ws-btn-search").hidden = isFree || next === "wallsflow";
     document.getElementById("btn-ws-filters").hidden = !isWs;
     document.getElementById("btn-ws-guide-help").hidden = !isWs;
     document.getElementById("ws-sort").hidden = !isWs;
@@ -1303,7 +1331,12 @@
           totalPages: Math.min(ext.totalPages, 999),
           total: formatCount(ext.totalCount),
         })
-        : t("common.page", "Page {page}", { page: ext.page });
+        : ext.totalPages > 1 && src !== "motionbgs"
+          ? t("common.pageOf", "Page {page} / {totalPages}", {
+            page: ext.page,
+            totalPages: Math.min(ext.totalPages, 999),
+          })
+          : t("common.page", "Page {page}", { page: ext.page });
 
     grid.innerHTML = "";
     if (ext.loading) {
@@ -1424,7 +1457,9 @@
       item.fileSizeBytes > 0 ? formatBytes(item.fileSizeBytes) : (item.license || t("common.free", "Free"));
     document.getElementById("ws-insp-subs").textContent =
       item.installed ? t("common.downloaded", "Downloaded") : (item.license || t("common.free", "Free"));
-    document.getElementById("ws-insp-desc").textContent = item.description || "";
+    document.getElementById("ws-insp-desc").textContent = meta.noteKey
+      ? t(meta.noteKey, meta.note)
+      : item.description || "";
     document.getElementById("ws-insp-id").textContent =
       `${item.author || meta.label} · ${item.license || t("common.open", "Open")} · ${t("common.idValue", "ID: {id}", { id: item.id })}`;
 
@@ -1457,6 +1492,10 @@
     } else if (item.installed) {
       subBtn.textContent = t("discover.applyInstalled", "Apply Installed Wallpaper");
       hint.textContent = t("discover.hintSavedLocally", "Saved locally in your Installed library — works offline with zero re-downloading.");
+    } else if (item.source === "wallsflow") {
+      browserBtn.hidden = true;
+      subBtn.textContent = t("discover.wallsflow.open", "Open on Wallsflow");
+      hint.textContent = t("discover.wallsflow.hint", "Wallsflow offers the full video only on its own page. Download it there, then add it with Import.");
     } else {
       subBtn.textContent = t("discover.downloadApply", "Download & Apply");
       hint.textContent = t("discover.hintDownloadsFrom", "Downloads from {source} ({license}).", {
@@ -1541,6 +1580,11 @@
         });
         return;
       }
+    }
+    // Wallsflow has no download for apps to use; its own page has the button.
+    if (item.source === "wallsflow") {
+      post({ cmd: "openExternalUrl", url: item.sourceUrl });
+      return;
     }
     state.downloadingExternalIds.add(item.id);
     state.externalDownloadProgress.set(item.id, {
