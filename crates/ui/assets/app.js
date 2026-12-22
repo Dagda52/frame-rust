@@ -760,6 +760,11 @@
   };
 
   window.__frameReceiveWorkshop = function (res) {
+    rememberPage(state.workshop, res);
+    showWorkshopPage(res);
+  };
+
+  function showWorkshopPage(res) {
     state.workshop.loading = false;
     state.workshop.loaded = true;
     state.workshop.page = res.page || 1;
@@ -773,9 +778,16 @@
     if (state.discoverSource === "workshop") {
       renderWorkshop();
     }
-  };
+  }
 
   window.__frameReceiveExternal = function (res) {
+    const list = res && state.external[res.source];
+    if (!list) return;
+    rememberPage(list, res);
+    showExternalPage(res);
+  };
+
+  function showExternalPage(res) {
     const src = res && res.source;
     const ext = src && state.external[src];
     if (!ext) return;
@@ -792,7 +804,7 @@
     if (state.discoverSource === src) {
       renderExternalSource(src);
     }
-  };
+  }
 
   window.__frameExternalDownloadProgress = function (prog) {
     if (!prog || !prog.id) return;
@@ -981,7 +993,43 @@
       : t("filter.results", "Filter Results");
   }
 
-  function fetchWorkshop(pageNum) {
+  /** Result pages already seen, so that paging back asks the site nothing. */
+  const PAGE_CACHE_MS = 10 * 60 * 1000;
+  const PAGE_CACHE_MAX = 20;
+  const pageCache = new Map();
+
+  /**
+   * Sends `payload`, unless its answer is cached: then `receive` gets that at once. `list` is the
+   * source's state; `fresh` (Search, Retry) asks the site again.
+   */
+  function requestPage(list, payload, receive, fresh) {
+    const key = JSON.stringify(payload);
+    const hit = pageCache.get(key);
+    // Not while an answer is outstanding: it would arrive later and replace the cached page.
+    if (!fresh && !list.pending && hit && Date.now() - hit.at < PAGE_CACHE_MS) {
+      const ids = new Set(state.library.map((w) => w.id));
+      hit.res.items.forEach((item) => { item.installed = ids.has(item.id); });
+      receive(hit.res);
+      return;
+    }
+    list.pending = (list.pending || 0) + 1;
+    // Answers do not say what they answer, so only a lone request is remembered.
+    list.requestKey = list.pending === 1 ? key : null;
+    post(payload);
+  }
+
+  function rememberPage(list, res) {
+    list.pending = Math.max(0, (list.pending || 0) - 1);
+    const key = list.requestKey;
+    if (list.pending > 0 || !key) return;
+    list.requestKey = null;
+    if (res.error || !(res.items || []).length) return;
+    pageCache.delete(key);
+    pageCache.set(key, { at: Date.now(), res });
+    if (pageCache.size > PAGE_CACHE_MAX) pageCache.delete(pageCache.keys().next().value);
+  }
+
+  function fetchWorkshop(pageNum, fresh) {
     state.workshop.loading = true;
     state.workshop.error = null;
     renderWorkshop();
@@ -1002,7 +1050,7 @@
       for (const type of typeArr) extraTags.push(type);
     }
 
-    post({
+    requestPage(state.workshop, {
       cmd: "fetchWorkshop",
       query: {
         sort: document.getElementById("ws-sort").value || "trend",
@@ -1013,7 +1061,7 @@
         hideAnime: Boolean(f.hideAnime),
         page: Math.max(1, pageNum || 1),
       },
-    });
+    }, showWorkshopPage, fresh);
   }
 
   function selectedWallpaper() {
@@ -1186,7 +1234,7 @@
     }
   }
 
-  function fetchExternalSource(src, pageNum) {
+  function fetchExternalSource(src, pageNum, fresh) {
     const ext = state.external[src];
     if (!ext) return;
     ext.loading = true;
@@ -1195,7 +1243,7 @@
     if (state.discoverSource === src) {
       renderExternalSource(src);
     }
-    post({
+    requestPage(ext, {
       cmd: "fetchExternalSource",
       query: {
         source: src,
@@ -1205,7 +1253,7 @@
         hideAnime: src === "wallhaven" ? Boolean(document.getElementById("ext-hide-anime").checked) : false,
         page: Math.max(1, pageNum || 1),
       },
-    });
+    }, showExternalPage, fresh);
   }
 
   function renderWorkshopGuideBanner() {
@@ -1346,8 +1394,9 @@
           })
           : t("common.page", "Page {page}", { page: ext.page });
 
-    grid.innerHTML = "";
+    grid.setAttribute("aria-busy", String(ext.loading));
     if (ext.loading) {
+      showSkeletonCards(grid);
       empty.hidden = true;
       if (retryBtn) retryBtn.hidden = true;
       renderExternalInspector(src);
@@ -1355,6 +1404,7 @@
     }
 
     if (ext.error) {
+      grid.replaceChildren();
       empty.hidden = false;
       emptyTitle.textContent = t("discover.errorLoad", "Could not load {source}", { source: meta.label });
       emptySub.textContent = ext.error;
@@ -1370,22 +1420,19 @@
       emptySub.textContent = t(meta.emptySubKey, meta.emptySub);
     }
 
-    const frag = document.createDocumentFragment();
-    for (const item of ext.items) {
+    showDiscoverCards(grid, ext, (item) => {
       const card = document.createElement("div");
       card.className = "wp-card";
-      if (item.id === ext.selectedId) card.classList.add("is-selected");
       card.tabIndex = 0;
 
       if (item.previewUrl) {
         const img = document.createElement("img");
         img.className = "wp-card-img";
-        img.loading = "lazy";
         img.decoding = "async";
         img.referrerPolicy = "no-referrer";
-        img.src = item.previewUrl;
         img.alt = item.title;
         card.appendChild(img);
+        window.FramePreviews.add(card, img, item.previewUrl, () => {});
       } else {
         const ph = document.createElement("div");
         ph.className = "wp-card-placeholder";
@@ -1393,21 +1440,10 @@
         card.appendChild(ph);
       }
 
-      const footer = document.createElement("div");
-      footer.className = "wp-card-footer";
-      if (item.installed) {
-        const dot = document.createElement("span");
-        dot.className = "card-live-dot";
-        dot.title = t("discover.downloadedInInstalled", "Downloaded in Installed");
-        footer.appendChild(dot);
-      }
-      const titleEl = document.createElement("div");
-      titleEl.className = "wp-card-title";
-      titleEl.textContent = item.title;
-      footer.appendChild(titleEl);
-      card.appendChild(footer);
+      finishDiscoverCard(card, item, t("discover.downloadedInInstalled", "Downloaded in Installed"));
 
       card.addEventListener("click", () => {
+        window.FramePreviews.retry(card);
         if (ext.selectedId !== item.id) {
           ext.selectedId = item.id;
           for (const el of grid.children) {
@@ -1422,9 +1458,8 @@
         triggerExternalPrimaryAction(item);
       });
 
-      frag.appendChild(card);
-    }
-    grid.appendChild(frag);
+      return card;
+    });
     renderExternalInspector(src);
   }
 
@@ -1844,7 +1879,7 @@
    * pointer is on `host` and the window has focus. The first frame comes from a picture outside
    * the document: WebKitGTK keeps advancing one that is in it, even while it is hidden.
    */
-  function stillPreview(host, img, url) {
+  function stillPreview(host, img, url, queued) {
     let still = img._still;
     if (!still) {
       still = document.createElement("canvas");
@@ -1862,13 +1897,19 @@
     still.width = 0;
     const first = new Image();
     first.referrerPolicy = "no-referrer";
-    first.onload = () => {
+    const draw = () => {
       if (img._url !== url) return;
       still.width = first.naturalWidth;
       still.height = first.naturalHeight;
       still.getContext("2d").drawImage(first, 0, 0);
     };
-    first.src = url;
+    // A grid card (`host`) waits its turn; the inspector's one picture loads at once.
+    if (queued) {
+      window.FramePreviews.add(host, first, url, draw);
+    } else {
+      first.onload = draw;
+      first.src = url;
+    }
     playPreview(img, host.matches(":hover") && document.hasFocus());
   }
 
@@ -2170,6 +2211,58 @@
     }
   }
 
+  /** Cards already built for a page of results, so that coming back to it keeps its pictures. */
+  const discoverCards = new WeakMap();
+
+  function showDiscoverCards(grid, page, create) {
+    const lang = state.settings && state.settings.language;
+    let built = discoverCards.get(page.items);
+    if (!built || built.lang !== lang) {
+      window.FramePreviews.newPage(document.getElementById("ws-grid-scroll"));
+      built = { lang, cards: page.items.map(create) };
+      discoverCards.set(page.items, built);
+    }
+    built.cards.forEach((card, i) => {
+      const item = page.items[i];
+      card.classList.toggle("is-selected", item.id === page.selectedId);
+      card._installed.hidden = !item.installed;
+    });
+    if (built.cards.length === grid.childElementCount && built.cards.every((card, i) => grid.children[i] === card)) return;
+    grid.replaceChildren(...built.cards);
+  }
+
+  /** Placeholders the size of real cards, shown while a page of results is on its way. */
+  function showSkeletonCards(grid) {
+    document.getElementById("ws-grid-scroll").scrollTop = 0;
+    grid.replaceChildren(...Array.from({ length: 12 }, () => {
+      const card = document.createElement("div");
+      card.className = "wp-card is-loading is-skeleton";
+      card.setAttribute("aria-hidden", "true");
+      return card;
+    }));
+  }
+
+  /** The parts every Discover card has besides its picture. */
+  function finishDiscoverCard(card, item, installedTitle) {
+    const broken = document.createElement("div");
+    broken.className = "wp-card-broken";
+    broken.textContent = t("discover.previewUnavailable", "Preview unavailable");
+    card.appendChild(broken);
+
+    const footer = document.createElement("div");
+    footer.className = "wp-card-footer";
+    const dot = document.createElement("span");
+    dot.className = "card-live-dot";
+    dot.title = installedTitle;
+    card._installed = dot;
+    footer.appendChild(dot);
+    const titleEl = document.createElement("div");
+    titleEl.className = "wp-card-title";
+    titleEl.textContent = item.title;
+    footer.appendChild(titleEl);
+    card.appendChild(footer);
+  }
+
   function renderWorkshop() {
     const loading = document.getElementById("ws-loading");
     const grid = document.getElementById("ws-grid");
@@ -2192,8 +2285,9 @@
         })
         : t("common.page", "Page {page}", { page: ws.page });
 
-    grid.innerHTML = "";
+    grid.setAttribute("aria-busy", String(ws.loading));
     if (ws.loading) {
+      showSkeletonCards(grid);
       empty.hidden = true;
       if (retryBtn) retryBtn.hidden = true;
       renderWorkshopInspector();
@@ -2201,6 +2295,7 @@
     }
 
     if (ws.error) {
+      grid.replaceChildren();
       empty.hidden = false;
       emptyTitle.textContent = t("workshop.errorLoad", "Could not load Steam Workshop");
       emptySub.textContent = ws.error;
@@ -2216,11 +2311,9 @@
       emptySub.textContent = t("workshop.emptySub", "Try broadening your search keyword or resetting filters.");
     }
 
-    const frag = document.createDocumentFragment();
-    for (const item of ws.items) {
+    showDiscoverCards(grid, ws, (item) => {
       const card = document.createElement("div");
       card.className = "wp-card";
-      if (item.id === ws.selectedId) card.classList.add("is-selected");
       card.tabIndex = 0;
 
       if (item.previewUrl) {
@@ -2230,7 +2323,7 @@
         img.referrerPolicy = "no-referrer";
         img.alt = item.title;
         card.appendChild(img);
-        stillPreview(card, img, item.previewUrl);
+        stillPreview(card, img, item.previewUrl, true);
       } else {
         const ph = document.createElement("div");
         ph.className = "wp-card-placeholder";
@@ -2238,21 +2331,10 @@
         card.appendChild(ph);
       }
 
-      const footer = document.createElement("div");
-      footer.className = "wp-card-footer";
-      if (item.installed) {
-        const dot = document.createElement("span");
-        dot.className = "card-live-dot";
-        dot.title = t("common.installedInLibrary", "Installed in library");
-        footer.appendChild(dot);
-      }
-      const titleEl = document.createElement("div");
-      titleEl.className = "wp-card-title";
-      titleEl.textContent = item.title;
-      footer.appendChild(titleEl);
-      card.appendChild(footer);
+      finishDiscoverCard(card, item, t("common.installedInLibrary", "Installed in library"));
 
       card.addEventListener("click", () => {
+        window.FramePreviews.retry(card);
         if (ws.selectedId !== item.id) {
           ws.selectedId = item.id;
           for (const el of grid.children) {
@@ -2267,9 +2349,8 @@
         triggerWorkshopPrimaryAction(item);
       });
 
-      frag.appendChild(card);
-    }
-    grid.appendChild(frag);
+      return card;
+    });
     renderWorkshopInspector();
   }
 
@@ -3599,10 +3680,11 @@
     const wsSearchInp = document.getElementById("ws-search-input");
     const wsSearchClear = document.getElementById("ws-search-clear");
     function runDiscoverSearch(pageNum) {
+      // Search and Retry mean "ask the site again".
       if (isExternalDiscoverSource(state.discoverSource)) {
-        fetchExternalSource(state.discoverSource, pageNum || 1);
+        fetchExternalSource(state.discoverSource, pageNum || 1, true);
       } else if (state.discoverSource === "workshop") {
-        fetchWorkshop(pageNum || 1);
+        fetchWorkshop(pageNum || 1, true);
       }
     }
 
