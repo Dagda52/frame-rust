@@ -56,7 +56,11 @@ const fn default_playback_speed() -> f32 {
     1.0
 }
 
-/// Per-wallpaper display alignment and playback speed override.
+const fn default_one() -> f32 {
+    1.0
+}
+
+/// Per-wallpaper display alignment, playback speed, and color/tone adjustment overrides (#11).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WallpaperDisplayOverride {
     /// Aspect-ratio framing mode (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
@@ -65,6 +69,21 @@ pub struct WallpaperDisplayOverride {
     /// Playback / animation speed multiplier (`0.25..=2.0`, default `1.0`).
     #[serde(default = "default_playback_speed")]
     pub playback_speed: f32,
+    /// Color saturation multiplier (`0.0..=2.0`, default `1.0`; `0.0` = grayscale).
+    #[serde(default = "default_one")]
+    pub saturation: f32,
+    /// Hue rotation in degrees (`-180.0..=180.0`, default `0.0`).
+    #[serde(default)]
+    pub hue: f32,
+    /// Brightness multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub brightness: f32,
+    /// Contrast multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub contrast: f32,
+    /// Gamma exponent (`0.25..=2.5`, default `1.0`; higher values brighten midtones).
+    #[serde(default = "default_one")]
+    pub gamma: f32,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -72,7 +91,72 @@ impl Default for WallpaperDisplayOverride {
         Self {
             alignment: default_alignment(),
             playback_speed: default_playback_speed(),
+            saturation: 1.0,
+            hue: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
         }
+    }
+}
+
+impl WallpaperDisplayOverride {
+    /// Clamps all numeric fields to safe ranges and normalizes `alignment`.
+    pub fn sanitize(&mut self) {
+        self.alignment = normalize_alignment(&self.alignment);
+        self.playback_speed = clamp_finite(self.playback_speed, 0.25, 2.0, 1.0);
+        self.saturation = clamp_finite(self.saturation, 0.0, 2.0, 1.0);
+        self.hue = clamp_finite(self.hue, -180.0, 180.0, 0.0);
+        self.brightness = clamp_finite(self.brightness, 0.0, 2.0, 1.0);
+        self.contrast = clamp_finite(self.contrast, 0.0, 2.0, 1.0);
+        self.gamma = clamp_finite(self.gamma, 0.25, 2.5, 1.0);
+    }
+
+    /// Returns `true` when any color or tone adjustment differs from neutral identity.
+    #[must_use]
+    pub fn has_color_adjustments(&self) -> bool {
+        (self.saturation - 1.0).abs() > 1e-3
+            || self.hue.abs() > 0.1
+            || (self.brightness - 1.0).abs() > 1e-3
+            || (self.contrast - 1.0).abs() > 1e-3
+            || (self.gamma - 1.0).abs() > 1e-3
+    }
+
+    /// Builds a hardware-accelerated CSS `filter` string for Web/Media wallpapers when
+    /// any color/tone adjustment is active, or `None` when neutral.
+    #[must_use]
+    pub fn to_css_filter(&self) -> Option<String> {
+        if !self.has_color_adjustments() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        // CSS has no direct `gamma()` primitive; fold midtone gamma gently into brightness/contrast
+        // approximation while keeping exact CSS `brightness`/`contrast`/`saturate`/`hue-rotate`.
+        let eff_brightness = (self.brightness * self.gamma.powf(0.45)).clamp(0.0, 3.0);
+        if (eff_brightness - 1.0).abs() > 1e-3 {
+            parts.push(format!("brightness({eff_brightness:.3})"));
+        }
+        if (self.contrast - 1.0).abs() > 1e-3 {
+            parts.push(format!("contrast({:.3})", self.contrast.clamp(0.0, 2.0)));
+        }
+        if (self.saturation - 1.0).abs() > 1e-3 {
+            parts.push(format!("saturate({:.3})", self.saturation.clamp(0.0, 2.0)));
+        }
+        if self.hue.abs() > 0.1 {
+            parts.push(format!(
+                "hue-rotate({:.1}deg)",
+                self.hue.clamp(-180.0, 180.0)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -557,7 +641,7 @@ impl AppSettings {
     }
 
     /// Saves per-wallpaper alignment (`"cover"|"contain"|"stretch"|"center"`) and playback speed
-    /// (`0.25..=2.0`) override.
+    /// (`0.25..=2.0`) override while preserving any saved color/tone adjustments.
     pub fn set_display_override_for_path(
         &mut self,
         wallpaper_path: &Path,
@@ -565,19 +649,26 @@ impl AppSettings {
         playback_speed: f32,
     ) {
         let key = normalize_wallpaper_key(wallpaper_path);
-        let norm_align = normalize_alignment(alignment);
-        let clamped_speed = if playback_speed.is_finite() {
-            playback_speed.clamp(0.25, 2.0)
-        } else {
-            1.0
-        };
-        self.wallpaper_display.insert(
-            key,
-            WallpaperDisplayOverride {
-                alignment: norm_align,
-                playback_speed: clamped_speed,
-            },
-        );
+        let mut entry = self
+            .wallpaper_display
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        entry.alignment = alignment.to_string();
+        entry.playback_speed = playback_speed;
+        entry.sanitize();
+        self.wallpaper_display.insert(key, entry);
+    }
+
+    /// Saves the complete per-wallpaper display & color/tone override.
+    pub fn set_full_display_override_for_path(
+        &mut self,
+        wallpaper_path: &Path,
+        mut override_val: WallpaperDisplayOverride,
+    ) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        override_val.sanitize();
+        self.wallpaper_display.insert(key, override_val);
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
@@ -656,12 +747,7 @@ impl AppSettings {
             _ => "per_monitor".to_string(),
         };
         for ov in self.wallpaper_display.values_mut() {
-            ov.alignment = normalize_alignment(&ov.alignment);
-            ov.playback_speed = if ov.playback_speed.is_finite() {
-                ov.playback_speed.clamp(0.25, 2.0)
-            } else {
-                1.0
-            };
+            ov.sanitize();
         }
         let mut seen_exes = std::collections::HashSet::new();
         let mut clean_rules = Vec::with_capacity(self.app_rules.len());

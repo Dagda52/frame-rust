@@ -80,6 +80,8 @@ pub struct WebWallpaperConfig {
     /// Monitor DPI scale factor (`dpi_x / 96.0`, e.g. `1.0`, `1.25`, `1.5`, `2.0`) used to
     /// convert physical monitor pixels into Chromium CSS viewport coordinates for native CDP input.
     pub dpi_scale: f32,
+    /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
+    pub css_filter: Option<String>,
 }
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
@@ -154,12 +156,20 @@ impl WebWallpaperView {
         .map_err(|e| WebError::Serialization(e.to_string()))?;
 
         let render_scale = (f32::from(config.render_scale_percent.clamp(50, 100))) / 100.0;
-        let preload_js = build_preload_shim_js_with_options(
+        let mut preload_js = build_preload_shim_js_with_options(
             &initial_user_json,
             &initial_general_json,
             render_scale,
             !config.high_perf_gpu,
         );
+        if let Some(ref filter) = config.css_filter
+            && !filter.trim().is_empty()
+        {
+            let filter_json = serde_json::to_string(filter).unwrap_or_else(|_| "\"\"".into());
+            preload_js.push_str(&format!(
+                "\n;(function(){{var f={filter_json};function applyFilter(){{if(document.documentElement)document.documentElement.style.filter=f;}}applyFilter();document.addEventListener('DOMContentLoaded',applyFilter,{{once:true}});}})();\n"
+            ));
+        }
         let root_for_protocol = config.root_dir.clone();
         let entry_url = build_entry_url(&config.entry_file);
 

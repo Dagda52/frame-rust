@@ -76,8 +76,72 @@ impl SceneAlignment {
     }
 }
 
+/// Per-wallpaper GPU color & tone adjustments applied in the final scene composite pass (#11).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorAdjustments {
+    /// Saturation multiplier (`0.0..=2.0`, default `1.0`; `0.0` = grayscale).
+    pub saturation: f32,
+    /// Hue rotation in degrees (`-180.0..=180.0`, default `0.0`).
+    pub hue_deg: f32,
+    /// Brightness multiplier (`0.0..=2.0`, default `1.0`).
+    pub brightness: f32,
+    /// Contrast multiplier (`0.0..=2.0`, default `1.0`).
+    pub contrast: f32,
+    /// Gamma exponent (`0.25..=2.5`, default `1.0`).
+    pub gamma: f32,
+}
+
+impl Default for ColorAdjustments {
+    fn default() -> Self {
+        Self {
+            saturation: 1.0,
+            hue_deg: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+impl ColorAdjustments {
+    /// Constructs color adjustments from a persistent [`frame_scene::WallpaperDisplayOverride`].
+    #[must_use]
+    pub fn from_display_override(d: &frame_scene::WallpaperDisplayOverride) -> Self {
+        Self {
+            saturation: d.saturation.clamp(0.0, 2.0),
+            hue_deg: d.hue.clamp(-180.0, 180.0),
+            brightness: d.brightness.clamp(0.0, 2.0),
+            contrast: d.contrast.clamp(0.0, 2.0),
+            gamma: d.gamma.clamp(0.25, 2.5),
+        }
+    }
+
+    /// Returns `true` when all parameters are neutral (zero-cost bypass).
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        (self.saturation - 1.0).abs() <= 1e-3
+            && self.hue_deg.abs() <= 0.1
+            && (self.brightness - 1.0).abs() <= 1e-3
+            && (self.contrast - 1.0).abs() <= 1e-3
+            && (self.gamma - 1.0).abs() <= 1e-3
+    }
+
+    fn to_uniform_f32s(self) -> [f32; 8] {
+        [
+            self.brightness.clamp(0.0, 2.0),
+            self.contrast.clamp(0.0, 2.0),
+            self.saturation.clamp(0.0, 2.0),
+            self.hue_deg.clamp(-180.0, 180.0).to_radians(),
+            self.gamma.clamp(0.25, 2.5),
+            if self.is_identity() { 0.0 } else { 1.0 },
+            0.0,
+            0.0,
+        ]
+    }
+}
+
 /// User-configurable graphics quality knobs applied when loading a [`SceneRenderer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneQualityConfig {
     /// Off-screen render target & uncompressed texture resolution scale percentage (`50..=100`).
     pub render_scale_percent: u8,
@@ -96,6 +160,8 @@ pub struct SceneQualityConfig {
     /// Omit `SceneNode::Text` layers during rendering (used for static desktop/lock-screen stills
     /// so clocks, dates, and live readouts do not freeze at capture time).
     pub skip_text: bool,
+    /// Optional per-wallpaper GPU color & tone adjustments (`Default` = zero-cost identity).
+    pub color: ColorAdjustments,
 }
 
 impl Default for SceneQualityConfig {
@@ -109,6 +175,7 @@ impl Default for SceneQualityConfig {
             ssao_enabled: true,
             alignment: SceneAlignment::Cover,
             skip_text: false,
+            color: ColorAdjustments::default(),
         }
     }
 }
@@ -131,6 +198,7 @@ impl SceneQualityConfig {
             ssao_enabled: s.ssao_enabled,
             alignment: SceneAlignment::Cover,
             skip_text: false,
+            color: ColorAdjustments::default(),
         }
     }
 }
@@ -453,10 +521,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Fullscreen blit shader used only when composition layers require a `scene_rt` -> `target_view` copy.
+/// Fullscreen blit shader used when composition layers or color adjustments require a
+/// `scene_rt` -> `target_view` pass.
 const SCENE_BLIT_WGSL: &str = r#"
+struct BlitColorUniform {
+    // x = brightness, y = contrast, z = saturation, w = hue_rad
+    bcsh: vec4<f32>,
+    // x = gamma, y = enabled (> 0.5), z/w = padding
+    gp: vec4<f32>,
+};
+
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_smp: sampler;
+@group(0) @binding(2) var<uniform> u_color: BlitColorUniform;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -477,10 +554,31 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
+fn apply_color_grade(rgb_in: vec3<f32>) -> vec3<f32> {
+    if (u_color.gp.y < 0.5) {
+        return rgb_in;
+    }
+    var rgb = max(rgb_in, vec3<f32>(0.0));
+    let inv_gamma = 1.0 / max(u_color.gp.x, 0.05);
+    rgb = pow(rgb, vec3<f32>(inv_gamma));
+    rgb = rgb * u_color.bcsh.x;
+    rgb = (rgb - vec3<f32>(0.5)) * u_color.bcsh.y + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3<f32>(luma), rgb, u_color.bcsh.z);
+    let angle = u_color.bcsh.w;
+    if (abs(angle) > 1e-4) {
+        let k = vec3<f32>(0.57735027);
+        let c = cos(angle);
+        let s = sin(angle);
+        rgb = rgb * c + cross(k, rgb) * s + k * dot(k, rgb) * (1.0 - c);
+    }
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(src_tex, src_smp, in.uv);
-    return vec4<f32>(c.rgb, 1.0);
+    return vec4<f32>(apply_color_grade(c.rgb), 1.0);
 }
 "#;
 
@@ -1412,6 +1510,7 @@ struct PreparedLayer {
 struct SceneBlitPass {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    _color_buffer: wgpu::Buffer,
 }
 
 struct SceneBloomPass {
@@ -1965,8 +2064,10 @@ impl SceneRenderer {
                 })
         });
 
-        // Determine if any visible fullscreen composition layer (or scene bloom / planar reflection / refractive particle) requires `scene_rt`.
+        let has_color_adjust = !quality.color.is_identity();
+        // Determine if any visible fullscreen composition layer (or scene bloom / color grading / planar reflection / refractive particle) requires `scene_rt`.
         let needs_scene_rt = active_bloom
+            || has_color_adjust
             || needs_reflection
             || needs_refract_particles
             || doc.objects.iter().any(|obj| {
@@ -3448,6 +3549,7 @@ impl SceneRenderer {
             // be toggled invisible at runtime via dynamic layer scripts!
             let direct_swapchain_final = scene_rt.is_some()
                 && !active_bloom
+                && !has_color_adjust
                 && initial_visible
                 && !has_dynamic_layer_scripts
                 && last_drawable_idx == Some(idx)
@@ -4236,7 +4338,12 @@ impl SceneRenderer {
         // Only allocate `scene_blit` if `scene_rt` is active AND no trailing fullscreen compose
         // pass wrote directly to `PassTarget::FinalSwapchain`.
         let scene_blit = if !used_direct_swapchain_final && let Some(rt) = &scene_rt {
-            Some(create_scene_blit_pass(gpu.device(), rt, target_format))
+            Some(create_scene_blit_pass(
+                gpu.device(),
+                rt,
+                target_format,
+                quality.color,
+            ))
         } else {
             None
         };
@@ -10047,11 +10154,25 @@ fn create_scene_blit_pass(
     device: &wgpu::Device,
     scene_rt: &GpuTexture,
     target_format: wgpu::TextureFormat,
+    color: ColorAdjustments,
 ) -> SceneBlitPass {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("scene-blit-shader"),
         source: wgpu::ShaderSource::Wgsl(SCENE_BLIT_WGSL.into()),
     });
+    let color_floats = color.to_uniform_f32s();
+    let mut color_bytes = [0u8; 32];
+    for (i, f) in color_floats.iter().enumerate() {
+        color_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
+    }
+    let color_buffer = wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("scene-blit-color-ub"),
+            contents: &color_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        },
+    );
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("scene-blit-bgl"),
         entries: &[
@@ -10071,6 +10192,16 @@ fn create_scene_blit_pass(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -10084,6 +10215,10 @@ fn create_scene_blit_pass(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(&scene_rt.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: color_buffer.as_entire_binding(),
             },
         ],
     });
@@ -10120,6 +10255,7 @@ fn create_scene_blit_pass(
     SceneBlitPass {
         pipeline,
         bind_group,
+        _color_buffer: color_buffer,
     }
 }
 
@@ -12965,5 +13101,72 @@ void main() {
         let sources = insert_composite_sources(&mut doc, &BTreeMap::new());
         assert_eq!(doc.objects.len(), 2 + sources.len());
         assert!(sources.len() <= 2);
+    }
+
+    #[test]
+    fn color_adjustments_apply_grayscale_and_brightness_in_gpu_blit() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
+
+        let red_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[220, 40, 20, 255].repeat(16));
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [{
+                "id": 1,
+                "name": "BG",
+                "image": "models/bg.json",
+                "origin": "32 32 0",
+                "size": "64 64"
+            }]
+        }"#;
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &red_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        // Grayscale (saturation = 0.0) should produce R == G == B near Rec.709 luma (~77).
+        let gray_quality = SceneQualityConfig {
+            color: ColorAdjustments {
+                saturation: 0.0,
+                ..ColorAdjustments::default()
+            },
+            ..SceneQualityConfig::default()
+        };
+        let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+            &gpu,
+            &assets,
+            Some((64, 64)),
+            gray_quality,
+        )
+        .expect("load grayscale");
+        assert!(renderer.scene_blit.is_some());
+        let rgba = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let c = (32 * 64 + 32) * 4;
+        assert!(
+            (rgba[c] as i16 - rgba[c + 1] as i16).abs() <= 2
+                && (rgba[c + 1] as i16 - rgba[c + 2] as i16).abs() <= 2,
+            "expected grayscale R≈G≈B, got {:?}",
+            &rgba[c..c + 3]
+        );
+        assert!(
+            rgba[c] > 60 && rgba[c] < 95,
+            "expected Rec.709 luma ~77, got {}",
+            rgba[c]
+        );
     }
 }

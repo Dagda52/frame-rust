@@ -899,6 +899,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let saved_settings =
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
+    let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    let css_filter = display_ov.to_css_filter();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
@@ -925,6 +927,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             muted,
             volume,
             speed,
+            css_filter,
             composition_hint,
             pause_policy,
             watch_other_audio,
@@ -957,6 +960,11 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         muted,
         volume,
         speed,
+        brightness: ((display_ov.brightness - 1.0) * 100.0) as f64,
+        contrast: ((display_ov.contrast - 1.0) * 100.0) as f64,
+        saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
+        hue: (display_ov.hue / 1.8) as f64,
+        gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         loop_file: true,
         d3d11_adapter,
         ..VideoPlayerConfig::default()
@@ -1124,6 +1132,7 @@ fn run_media_with_builtin_webview(
     muted: bool,
     volume: f64,
     speed: f64,
+    css_filter: Option<String>,
     composition_hint: SurfaceCompositionHint,
     pause_policy: PausePolicy,
     watch_other_audio: bool,
@@ -1163,6 +1172,7 @@ fn run_media_with_builtin_webview(
             muted: muted || synthetic,
             volume: vol_norm,
             speed,
+            css_filter: css_filter.clone(),
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1223,6 +1233,7 @@ fn run_media_with_builtin_webview(
                         muted: muted || synthetic,
                         volume: vol_norm,
                         speed,
+                        css_filter: css_filter.clone(),
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);

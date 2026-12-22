@@ -340,6 +340,50 @@
                 </div>
               </div>
 
+              <details class="wp-color-card" id="wp-color-card" hidden>
+                <summary class="wp-color-summary">
+                  <span data-i18n="inspector.colorTone">Color &amp; Tone</span>
+                  <button type="button" class="win-btn btn-xs" id="btn-wp-color-reset" data-i18n="common.reset">Reset</button>
+                </summary>
+                <div class="wp-color-body">
+                  <div class="prop-row is-stacked">
+                    <div class="prop-label" data-i18n="inspector.saturation">Saturation</div>
+                    <div class="prop-slider-wrap">
+                      <input type="range" class="win-slider" id="wp-saturation" min="0" max="2" step="0.05" value="1" />
+                      <span class="mono-val" id="wp-saturation-val">100%</span>
+                    </div>
+                  </div>
+                  <div class="prop-row is-stacked">
+                    <div class="prop-label" data-i18n="inspector.hue">Hue</div>
+                    <div class="prop-slider-wrap">
+                      <input type="range" class="win-slider" id="wp-hue" min="-180" max="180" step="1" value="0" />
+                      <span class="mono-val" id="wp-hue-val">0°</span>
+                    </div>
+                  </div>
+                  <div class="prop-row is-stacked">
+                    <div class="prop-label" data-i18n="inspector.brightness">Brightness</div>
+                    <div class="prop-slider-wrap">
+                      <input type="range" class="win-slider" id="wp-brightness" min="0" max="2" step="0.05" value="1" />
+                      <span class="mono-val" id="wp-brightness-val">100%</span>
+                    </div>
+                  </div>
+                  <div class="prop-row is-stacked">
+                    <div class="prop-label" data-i18n="inspector.contrast">Contrast</div>
+                    <div class="prop-slider-wrap">
+                      <input type="range" class="win-slider" id="wp-contrast" min="0" max="2" step="0.05" value="1" />
+                      <span class="mono-val" id="wp-contrast-val">100%</span>
+                    </div>
+                  </div>
+                  <div class="prop-row is-stacked">
+                    <div class="prop-label" data-i18n="inspector.gamma">Gamma</div>
+                    <div class="prop-slider-wrap">
+                      <input type="range" class="win-slider" id="wp-gamma" min="0.25" max="2.5" step="0.05" value="1" />
+                      <span class="mono-val" id="wp-gamma-val">1.00</span>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
               <div class="wp-playlist-card" id="wp-playlist-card" hidden>
                 <div class="prop-row">
                   <div class="prop-label" data-i18n="inspector.playlist">Playlist</div>

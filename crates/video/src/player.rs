@@ -87,6 +87,16 @@ pub struct VideoPlayerConfig {
     pub volume: f64,
     /// Playback speed multiplier (`1.0` = normal).
     pub speed: f64,
+    /// GPU color brightness adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub brightness: f64,
+    /// GPU color contrast adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub contrast: f64,
+    /// GPU color saturation adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub saturation: f64,
+    /// GPU color hue shift in mpv scale (`-100.0..=100.0`, mapping `-180°..+180°`, default `0.0`).
+    pub hue: f64,
+    /// GPU color gamma adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
+    pub gamma: f64,
     /// Loop file seamlessly forever (`true` by default for wallpapers).
     pub loop_file: bool,
     /// Optional explicit D3D11 adapter name (e.g. `"AMD Radeon 780M Graphics"`) to keep
@@ -116,6 +126,11 @@ impl Default for VideoPlayerConfig {
             muted: true,
             volume: 50.0,
             speed: 1.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            hue: 0.0,
+            gamma: 0.0,
             loop_file: true,
             d3d11_adapter: None,
             stream_mode: false,
@@ -370,6 +385,18 @@ impl VideoPlayer {
         let clamped_speed = config.speed.clamp(0.1, 4.0);
         if (clamped_speed - 1.0).abs() > f64::EPSILON {
             let _ = handle.set_property_f64("speed", clamped_speed);
+        }
+        for (prop, val) in [
+            ("brightness", config.brightness),
+            ("contrast", config.contrast),
+            ("saturation", config.saturation),
+            ("hue", config.hue),
+            ("gamma", config.gamma),
+        ] {
+            let clamped = val.clamp(-100.0, 100.0);
+            if clamped.abs() > 0.01 {
+                let _ = handle.set_property_f64(prop, clamped);
+            }
         }
 
         Ok(Self {

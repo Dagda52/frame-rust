@@ -125,6 +125,9 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let muted = has_flag(flag_args, "--mute") || synthetic;
     let render_scale_percent = saved_settings.render_scale_percent;
     let high_perf_gpu = saved_settings.high_perf_gpu;
+    let css_filter = saved_settings
+        .display_override_for_path(preset_dir.as_deref().unwrap_or(&root_dir))
+        .to_css_filter();
     let mut views: HashMap<String, WebWallpaperView> = HashMap::new();
     for win in host.windows() {
         let cfg = WebWallpaperConfig {
@@ -140,6 +143,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             render_scale_percent,
             high_perf_gpu,
             dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
+            css_filter: css_filter.clone(),
         };
         let view = WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
@@ -273,6 +277,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             render_scale_percent: 100,
             high_perf_gpu: false,
             dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
+            css_filter: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -440,6 +445,11 @@ fn run_web_event_loop(
                             render_scale_percent,
                             high_perf_gpu,
                             dpi_scale: added.dpi_x.max(48) as f32 / 96.0,
+                            css_filter: frame_scene::AppSettings::load_or_default(
+                                &frame_scene::AppSettings::default_path(),
+                            )
+                            .ok()
+                            .and_then(|s| s.display_override_for_path(root_dir).to_css_filter()),
                         };
                         let view = WebWallpaperView::build_for_window(win, cfg)
                             .map_err(|e| e.to_string())?;

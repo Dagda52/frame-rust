@@ -53,6 +53,8 @@ pub struct MediaWallpaperConfig {
     pub volume: f64,
     /// Video playback rate multiplier (`0.1..=4.0`).
     pub speed: f64,
+    /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
+    pub css_filter: Option<String>,
 }
 
 /// Hosted WebView2 view playing a local video or image wallpaper with zero external DLLs.
@@ -135,6 +137,13 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
     } else {
         "false"
     };
+    let filter_css = cfg
+        .css_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| format!(" filter: {f};"))
+        .unwrap_or_default();
 
     if is_image {
         // Upscaled low-resolution GIFs (especially pixel-art animations) become blurry under
@@ -169,7 +178,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none; }}
+  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none;{filter_css} }}
 </style>
 </head>
 <body>
@@ -185,7 +194,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000; }}
+  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000;{filter_css} }}
 </style>
 </head>
 <body>
@@ -516,6 +525,7 @@ mod tests {
             muted: true,
             volume: 0.0,
             speed: 1.0,
+            css_filter: None,
         };
         let gif_html = build_media_player_html(true, true, &cfg);
         assert!(gif_html.contains("imageRendering"));

@@ -1915,6 +1915,46 @@ html, body {
   align-items: center;
   gap: 6px;
 }
+.wp-color-card {
+  margin-top: 8px;
+  border: 1px solid var(--stroke-card);
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  padding: 6px 8px;
+}
+.wp-color-card[hidden] { display: none; }
+.wp-color-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  user-select: none;
+  list-style: none;
+}
+.wp-color-summary::-webkit-details-marker { display: none; }
+.wp-color-summary > span::before {
+  content: "▸ ";
+  color: var(--text-tertiary);
+}
+.wp-color-card[open] > .wp-color-summary > span::before {
+  content: "▾ ";
+}
+.wp-color-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--stroke-divider);
+}
+.btn-xs {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
 
 /* Per-App Rules & Named Playlists Controls */
 .rule-add-row {

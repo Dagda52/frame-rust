@@ -36,7 +36,8 @@ pub use music::{
 };
 pub use particles::ParticleLayer;
 pub use scene_renderer::{
-    SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+    ColorAdjustments, SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig,
+    SceneRenderer,
 };
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;

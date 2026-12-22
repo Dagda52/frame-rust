@@ -205,12 +205,18 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
+    let display_ov = saved_settings.display_override_for_path(Path::new(input));
     let player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
         muted: base_muted,
         volume,
         speed: if resolved.is_live { 1.0 } else { speed },
+        brightness: ((display_ov.brightness - 1.0) * 100.0) as f64,
+        contrast: ((display_ov.contrast - 1.0) * 100.0) as f64,
+        saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
+        hue: (display_ov.hue / 1.8) as f64,
+        gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         loop_file: !resolved.is_live,
         d3d11_adapter,
         stream_mode: true,
