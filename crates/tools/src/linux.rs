@@ -511,9 +511,33 @@ fn log_filter(spec: Option<&str>) -> Targets {
     }
 }
 
+/// Has glibc give every buffer of 128 KiB or more a mapping of its own, returned to the kernel
+/// when freed (`mallopt(3)`; a no-op with other C libraries).
+///
+/// Left alone, glibc raises that threshold up to 32 MB as large buffers are freed, and video
+/// frames then pile up in the heap arenas: a scene with a 1080p video grew by 60 MB over three
+/// pauses and kept most of its memory while paused.
+fn release_large_buffers() {
+    #[cfg(target_env = "gnu")]
+    {
+        /// `M_MMAP_THRESHOLD` of `<malloc.h>`.
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: this is the glibc prototype `int mallopt(int, int)`, which may be called at
+        // any time.
+        unsafe extern "C" {
+            safe fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // The starting value; setting it stops glibc from moving it.
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 /// Prints worker warnings to stderr (stdout carries telemetry). `FRAME_LOG`, then `RUST_LOG`,
 /// override the default `warn` level.
+///
+/// This is the first call of every worker, so the allocator is set up here too.
 pub(crate) fn init_logging() {
+    release_large_buffers();
     let spec = std::env::var("FRAME_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok();
