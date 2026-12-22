@@ -475,6 +475,7 @@
     toastTimer: null,
     appVersion: "1.0.0",
     weInstalled: false,
+    steamcmd: "missing",
     catalog: [],
     catalogSelectedId: null,
     discoverSource: "workshop",
@@ -678,6 +679,7 @@
     state.configPath = snapshot.configPath || state.configPath;
     state.appVersion = snapshot.appVersion || state.appVersion;
     state.weInstalled = Boolean(snapshot.weInstalled);
+    state.steamcmd = snapshot.steamcmd || "missing";
     state.catalog = snapshot.catalog || [];
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
@@ -873,6 +875,8 @@
     renderTryBar();
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalDownloadProgress(state.discoverSource);
+    } else if (state.discoverSource === "workshop") {
+      renderWorkshopInspector();
     }
   };
 
@@ -889,6 +893,8 @@
     }
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalSource(state.discoverSource);
+    } else if (state.discoverSource === "workshop") {
+      renderWorkshopInspector();
     }
   };
 
@@ -1493,7 +1499,12 @@
     banner.hidden = !shouldShow;
     if (!shouldShow) return;
 
-    if (state.weInstalled) {
+    if (state.steamcmd !== "missing") {
+      text.innerHTML = t(
+        "discover.guide.steamcmd",
+        "<strong>Workshop downloads go straight to your library.</strong> Pick a wallpaper below and click <strong>Download</strong>; when it finishes it appears in <strong>Installed</strong>. You can also browse our 100% free built-in sources:"
+      );
+    } else if (state.weInstalled) {
       text.innerHTML = t(
         "discover.guide.weDetected",
         "<strong>Wallpaper Engine detected on Steam.</strong> Click <strong>Subscribe in Steam</strong> on any item below and Steam will download it — frame-rust watches your Workshop folder and adds it to <strong>Installed</strong> automatically. You can also browse our 100% free built-in sources without Steam:"
@@ -1774,6 +1785,13 @@
   }
 
   function externalStageText(prog, item) {
+    if (state.discoverSource === "workshop") {
+      return prog.stage === "connecting"
+        ? t("workshop.stage.connecting", "Connecting to Steam…")
+        : prog.stage === "saving"
+          ? t("workshop.stage.saving", "Adding to your library…")
+          : t("download.stage.downloading", "Downloading wallpaper…");
+    }
     switch (prog && prog.stage) {
       case "connecting":
         return item && item.source === "nasa"
@@ -1791,7 +1809,7 @@
   function renderExternalDownloadProgress(src) {
     const box = document.getElementById("ws-dl-progress");
     if (!box) return;
-    const ext = state.external[src];
+    const ext = src === "workshop" ? state.workshop : state.external[src];
     const item = ext && ext.items.find((i) => i.id === ext.selectedId);
     const active = Boolean(item && state.downloadingExternalIds.has(item.id));
     box.hidden = !active;
@@ -1814,7 +1832,9 @@
     fill.style.width = `${pct}%`;
 
     const downloadedSize = formatBytes(prog.downloadedBytes);
-    const bytesText = prog.stage === "saving"
+    const bytesText = src === "workshop"
+      ? formatBytes(item.fileSizeBytes)
+      : prog.stage === "saving"
       ? t("download.writing", "Writing project metadata & launching…")
       : prog.totalBytes > 0
         ? `${downloadedSize} / ${formatBytes(prog.totalBytes)}`
@@ -2698,16 +2718,25 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
-    const dlProg = document.getElementById("ws-dl-progress");
-    if (dlProg) dlProg.hidden = true;
+    renderExternalDownloadProgress("workshop");
     renderDiscoverTryButton();
-    subBtn.disabled = false;
+    const isDownloading = state.downloadingExternalIds.has(item.id);
+    subBtn.disabled = isDownloading;
     browserBtn.hidden = false;
     browserBtn.textContent = t("workshop.browser", "Browser");
-    if (dlBtn) dlBtn.hidden = !state.weInstalled;
-    if (item.installed) {
+    if (dlBtn) dlBtn.hidden = !state.weInstalled || state.steamcmd !== "missing";
+    if (isDownloading) {
+      subBtn.textContent = t("common.downloading", "Downloading…");
+      hint.textContent = t("workshop.hintDownloading", "You can keep browsing while it downloads.");
+    } else if (item.installed) {
       subBtn.textContent = t("workshop.applyInstalled", "Apply Installed Wallpaper");
       hint.textContent = t("workshop.hintInstalled", "Already downloaded in your local Steam Workshop library.");
+    } else if (state.steamcmd === "ready") {
+      subBtn.textContent = t("workshop.download", "Download");
+      hint.textContent = t("workshop.hintDownload", "Downloads from Steam straight to your library.");
+    } else if (state.steamcmd === "login") {
+      subBtn.textContent = t("workshop.signIn", "Sign in to Steam");
+      hint.textContent = t("workshop.hintSignIn", "Opens Valve's SteamCMD window. Your password stays there.");
     } else if (!state.weInstalled) {
       subBtn.textContent = t("workshop.openInSteam", "Open in Steam");
       hint.textContent = t("workshop.hintNeedWe", "Requires Wallpaper Engine on Steam to subscribe. Use the other tabs for free downloads.");
@@ -2718,7 +2747,7 @@
   }
 
   function triggerWorkshopPrimaryAction(item) {
-    if (!item) return;
+    if (!item || state.downloadingExternalIds.has(item.id)) return;
     if (item.installed) {
       const local = state.library.find((w) => w.id === item.id);
       if (local) {
@@ -2731,6 +2760,17 @@
         });
         return;
       }
+    }
+    if (state.steamcmd === "ready") {
+      state.downloadingExternalIds.add(item.id);
+      state.externalDownloadProgress.set(item.id, { id: item.id, stage: "connecting" });
+      renderWorkshopInspector();
+      post({ cmd: "downloadWorkshopItem", id: item.id, title: item.title, size: item.fileSizeBytes || 0 });
+      return;
+    }
+    if (state.steamcmd === "login") {
+      post({ cmd: "openSteamcmdLogin" });
+      return;
     }
     post({ cmd: "openSteamWorkshop", id: item.id });
   }
@@ -2990,10 +3030,22 @@
     }
   }
 
+  // Apply property edits as soon as a control is committed, like Wallpaper Engine does. Waiting for
+  // "Apply Changes" lost them: any state push in between resets the draft.
+  function commitProps(wp) {
+    const overrides = { ...state.draftProps };
+    clearTimeout(state.propsCommitTimer);
+    state.propsCommitTimer = setTimeout(() => {
+      post({ cmd: "saveWallpaperProperties", path: wp.path, overrides, apply_now: true });
+    }, 120);
+  }
+
   function renderPropertiesEditor(wp) {
     const list = document.getElementById("props-list");
     const countEl = document.getElementById("props-count");
     const footer = document.getElementById("props-footer");
+    // Every commit redraws the list; a keyboard user stays on the control they changed.
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.propKey : null;
     list.innerHTML = "";
 
     const editableProps = wp.properties.filter((p) => p.propType !== "text");
@@ -3040,7 +3092,10 @@
         const inp = document.createElement("input");
         inp.type = "checkbox";
         inp.checked = Boolean(currentVal);
-        inp.addEventListener("change", () => { state.draftProps[prop.key] = inp.checked; });
+        inp.addEventListener("change", () => {
+          state.draftProps[prop.key] = inp.checked;
+          commitProps(wp);
+        });
         const sl = document.createElement("span");
         sl.className = "win-toggle-track";
         sw.appendChild(inp);
@@ -3070,6 +3125,7 @@
           readout.textContent = formatNum(v);
           updateSliderFill(inp);
         });
+        inp.addEventListener("change", () => commitProps(wp));
         wrap.appendChild(inp);
         wrap.appendChild(readout);
         row.appendChild(wrap);
@@ -3087,6 +3143,7 @@
           code.textContent = inp.value.toUpperCase();
           state.draftProps[prop.key] = hexToWeColor(inp.value);
         });
+        inp.addEventListener("change", () => commitProps(wp));
         wrap.appendChild(inp);
         wrap.appendChild(code);
         row.appendChild(wrap);
@@ -3104,6 +3161,7 @@
         sel.addEventListener("change", () => {
           try { state.draftProps[prop.key] = JSON.parse(sel.value); }
           catch { state.draftProps[prop.key] = sel.value; }
+          commitProps(wp);
         });
         row.appendChild(sel);
       } else {
@@ -3113,10 +3171,16 @@
         inp.className = "win-input";
         inp.value = currentVal != null ? String(currentVal) : "";
         inp.addEventListener("input", () => { state.draftProps[prop.key] = inp.value; });
+        inp.addEventListener("change", () => commitProps(wp));
         row.appendChild(inp);
       }
 
       list.appendChild(row);
+      const control = row.querySelector("input, select");
+      if (control) {
+        control.dataset.propKey = prop.key;
+        if (prop.key === focused) control.focus();
+      }
     }
   }
 
@@ -3955,6 +4019,7 @@
           navigator.clipboard.writeText(wp.id).then(() => showToast("info", t("toast.copiedId", "Copied ID: {id}", { id: wp.id })));
         }
       } else if (action === "resetProps") {
+        clearTimeout(state.propsCommitTimer);
         state.draftProps = {};
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
       } else if (action === "removeImported") {
@@ -4296,6 +4361,8 @@
     document.getElementById("btn-save-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
       if (!wp) return;
+      // Leaving a field for this button has already queued the same save.
+      clearTimeout(state.propsCommitTimer);
       post({ cmd: "saveWallpaperProperties", path: wp.path, overrides: state.draftProps, apply_now: true });
     });
 
@@ -4344,6 +4411,7 @@
     document.getElementById("btn-reset-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
       if (!wp) return;
+      clearTimeout(state.propsCommitTimer);
       state.draftProps = {};
       post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
     });

@@ -328,6 +328,15 @@ where
     })
 }
 
+/// Deserializes any `T`, treating JSON `null` as its default value.
+pub fn default_or_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Deserializes a `Vec<T>`, treating JSON `null` as an empty vector.
 pub fn vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where

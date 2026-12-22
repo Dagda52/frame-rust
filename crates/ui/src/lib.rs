@@ -26,6 +26,8 @@ mod linux;
 pub mod protocol;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]
+pub mod steamcmd;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod supervisor;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod trial;

@@ -478,6 +478,7 @@
   "toast.imported": "{name} içe aktarıldı",
   "toast.importedCount": "{count} duvar kağıdı içe aktarıldı",
   "toast.importedFolder": "{name} klasörü içe aktarıldı",
+  "toast.importedFolderCount": "{name} klasörü eklendi ({count} duvar kağıdı)",
   "toast.installed": "{title} kitaplığa yüklendi",
   "toast.installedApplied": "{title} yüklendi ve uygulandı",
   "toast.installedLaunchFailed": "{title} yüklendi ancak başlatılamadı: {error}",
@@ -756,5 +757,16 @@
   "linux.music.subtitle": "Spotify'ın veya bu bilgisayardaki başka bir medya oynatıcının çaldığını albüm kapağıyla gösteren duvar kağıdı. WebView kullanmaz.",
   "linux.music.vizToggleHint": "Kapalıyken sistem sesi yakalanmaz ve analiz edilmez; en düşük işlemci kullanımı.",
   "linux.music.showArtHint": "Oynatıcının belirttiği kapağı gösterir: yerel bir dosya ya da https adresinden indirilir.",
-  "linux.music.disclaimer": "Parça bilgileri bu bilgisayardaki oynatıcıdan MPRIS ile alınır. Albüm kapağı oynatıcının belirttiği dosyadan veya https adresinden okunur. Hesap, API anahtarı veya şarkı sözü araması yoktur."
+  "linux.music.disclaimer": "Parça bilgileri bu bilgisayardaki oynatıcıdan MPRIS ile alınır. Albüm kapağı oynatıcının belirttiği dosyadan veya https adresinden okunur. Hesap, API anahtarı veya şarkı sözü araması yoktur.",
+  "discover.guide.steamcmd": "<strong>Atölye indirmeleri doğrudan kitaplığınıza gider.</strong> Aşağıdan bir duvar kağıdı seçip <strong>İndir</strong> düğmesine tıklayın; indirme bitince <strong>Yüklü</strong> bölümünde görünür. Ayrıca %100 ücretsiz yerleşik kaynaklarımıza da göz atabilirsiniz:",
+  "toast.steamcmdLogin": "Az önce açılan pencerede Steam'de oturum açın, sonra yeniden deneyin",
+  "toast.steamcmdNoTerminal": "Steam'de oturum açmak için bir uçbirim uygulaması bulunamadı. Bir tane kurup yeniden deneyin.",
+  "toast.steamcmdReady": "Steam'de oturum açıldı. Artık indirebilirsiniz.",
+  "workshop.download": "İndir",
+  "workshop.hintDownload": "Steam'den doğrudan kitaplığınıza indirir.",
+  "workshop.hintDownloading": "İndirme sürerken göz atmaya devam edebilirsiniz.",
+  "workshop.hintSignIn": "Valve'ın SteamCMD penceresini açar. Parolanız orada kalır.",
+  "workshop.signIn": "Steam'de oturum aç",
+  "workshop.stage.connecting": "Steam'e bağlanılıyor…",
+  "workshop.stage.saving": "Kitaplığınıza ekleniyor…"
 }
