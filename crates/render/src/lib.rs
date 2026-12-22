@@ -9,6 +9,9 @@ pub mod error;
 pub mod live2d;
 pub mod music;
 pub mod music_palette;
+#[cfg(target_os = "linux")]
+#[path = "linux/music_text.rs"]
+mod music_text;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;

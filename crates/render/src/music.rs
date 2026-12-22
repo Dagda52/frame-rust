@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "linux"))]
 use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
 };
@@ -418,6 +419,7 @@ pub struct MusicRenderer {
     info_layers: HashMap<(u32, u32, bool), OverlayLayer>,
     time_layers: HashMap<(u32, u32), OverlayLayer>,
     font_regular: Option<Font>,
+    #[cfg_attr(target_os = "linux", expect(dead_code, reason = "Pango draws the track"))]
     font_bold: Option<Font>,
     media: MediaMetadataSnapshot,
     media_synced_at: Instant,
@@ -693,12 +695,13 @@ impl MusicRenderer {
         if !self.config.visualizer_enabled {
             return;
         }
-        let was_silent = self.spectrum.is_silent();
-        let is_silent = snap.is_silent();
-        self.spectrum = snap;
-        if !is_silent || !was_silent {
+        // Only a change between silence and sound asks for a frame at once. While sound goes
+        // on, `needs_continuous_redraw` paces the frames; asking here too would ignore the
+        // frame rate limit.
+        if snap.is_silent() != self.spectrum.is_silent() {
             self.needs_redraw = true;
         }
+        self.spectrum = snap;
     }
 
     /// Hit-tests the desktop transport control buttons at physical coordinate `(px, py)`.
@@ -733,8 +736,10 @@ impl MusicRenderer {
             0.0
         };
         let ease_moving = (self.play_ease - play_target).abs() > 0.008;
+        // The bars follow the sound only while the track plays; other programs' sound must not
+        // keep a paused or idle wallpaper drawing.
         let viz_active = self.config.visualizer_enabled
-            && (!self.spectrum.is_silent() || self.physics.peak_max > 0.005);
+            && ((self.is_playing() && !self.spectrum.is_silent()) || self.physics.peak_max > 0.005);
         // Only breathe continuously when the visualizer is enabled; with visualizer OFF, drop to
         // 1 Hz (for progress bar) or 0 FPS (paused/no progress) for minimal background GPU load.
         let mesh_breathing = self.config.visualizer_enabled
@@ -1105,6 +1110,22 @@ impl MusicRenderer {
             layer.cache_key = key;
             layer.scratch.resize((tw as usize) * (th as usize) * 4, 0);
             layer.scratch.fill(0);
+            #[cfg(target_os = "linux")]
+            {
+                let block = crate::music_text::InfoBlock {
+                    title: &title,
+                    artist: &artist,
+                    badge: &badge,
+                    centered,
+                };
+                match crate::music_text::rasterize_info_block(&block, tw, th, &mut layer.scratch) {
+                    Ok((x, y, r)) => {
+                        draw_status_dot(x, y, r, acc_u8, tw, th, &mut layer.scratch);
+                    }
+                    Err(error) => tracing::warn!(%error, "track text not drawn"),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             rasterize_info_block(
                 self.font_bold.as_ref().or(self.font_regular.as_ref()),
                 self.font_regular.as_ref(),
@@ -1263,6 +1284,7 @@ fn format_duration(secs: f64) -> String {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn rasterize_info_block(
     bold_font: Option<&Font>,
@@ -1386,6 +1408,7 @@ fn draw_status_dot(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn measure_tracked_text(font: &Font, text: &str, px: f32, tracking: f32) -> f32 {
     let mut w = 0.0f32;
     let mut chars = text.chars().peekable();
@@ -1398,6 +1421,7 @@ fn measure_tracked_text(font: &Font, text: &str, px: f32, tracking: f32) -> f32 
     w
 }
 
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn draw_tracked_line(
     font: &Font,
@@ -1437,6 +1461,7 @@ fn draw_tracked_line(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn draw_tracked_title(
     font: &Font,
@@ -1533,6 +1558,7 @@ fn draw_tabular_time(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn draw_wrapped_line(
     font: &Font,
