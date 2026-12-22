@@ -33,8 +33,10 @@ set /p \"ACCOUNT=Account name: \"\r\n\
 echo.\r\n\
 pause\r\n";
 /// The same for a terminal: `$1` is SteamCMD, `$2` gets the account name once it is signed in.
+/// Passed to `sh -c`, so there is no script file anyone could swap. The name goes into a new
+/// file (`set -C` creates it only if nothing, not even a link, is in the way).
 #[cfg(target_os = "linux")]
-const SIGN_IN_SCRIPT: &str = r#"#!/bin/sh
+const SIGN_IN_SCRIPT: &str = r#"
 echo "Type your Steam account name. SteamCMD then asks for the password (it stays hidden while you"
 echo "type) and for Steam Guard. frame-rust never sees either of them."
 echo
@@ -45,9 +47,13 @@ case $account in
   *)
     if "$1" +@ShutdownOnFailedCommand 1 +login "$account" +quit; then
       umask 077
-      printf '%s\n' "$account" > "$2"
+      set -C
       echo
-      echo "Signed in. Close this window and download in frame-rust."
+      if /bin/rm -f -- "$2" && printf '%s\n' "$account" > "$2"; then
+        echo "Signed in. Close this window and download in frame-rust."
+      else
+        echo "Signed in, but frame-rust could not save the account name."
+      fi
     else
       echo
       echo "Sign-in did not succeed."
@@ -92,7 +98,7 @@ static GROUP: Mutex<(Option<u32>, bool)> = Mutex::new((None, false));
 #[must_use]
 pub fn locate() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FRAME_RUST_STEAMCMD").map(PathBuf::from) {
-        return path.is_file().then_some(path);
+        return (path.is_absolute() && path.is_file()).then_some(path);
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -109,7 +115,7 @@ pub fn locate() -> Option<PathBuf> {
 #[must_use]
 pub fn locate() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FRAME_RUST_STEAMCMD").map(PathBuf::from) {
-        return is_program(&path).then_some(path);
+        return (path.is_absolute() && is_program(&path)).then_some(path);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -118,7 +124,8 @@ pub fn locate() -> Option<PathBuf> {
         .find(|p| is_program(p))
 }
 
-/// Where SteamCMD may be, best first. Relative `PATH` entries are skipped.
+/// Where SteamCMD may be, best first. Relative entries are skipped: they depend on the current
+/// folder.
 #[cfg(target_os = "linux")]
 fn candidates(path: &std::ffi::OsStr, home: Option<&Path>) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::env::split_paths(path)
@@ -127,7 +134,7 @@ fn candidates(path: &std::ffi::OsStr, home: Option<&Path>) -> Vec<PathBuf> {
         .collect();
     // Debian's package installs to a folder a desktop session may not have on `PATH`.
     found.extend(["/usr/games/steamcmd", "/usr/bin/steamcmd"].map(PathBuf::from));
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
         found.extend(
             [
                 ".local/share/Steam/steamcmd/steamcmd.sh",
@@ -185,17 +192,9 @@ pub fn open_login_window() -> Result<(), String> {
 pub fn open_login_window() -> Result<(), String> {
     let steamcmd = locate().ok_or("SteamCMD was not found")?;
     let (terminal, before) = find_terminal().ok_or(NO_TERMINAL)?;
-    let script = data_dir().join("frame-sign-in.sh");
-    fs::create_dir_all(data_dir())
-        .and_then(|()| fs::write(&script, SIGN_IN_SCRIPT))
-        .map_err(|e| format!("Could not open SteamCMD: {e}"))?;
-    let mut child = Command::new(terminal)
-        .args(before)
-        .arg("/bin/sh")
-        .arg(script)
-        .arg(steamcmd)
-        .arg(account_file())
-        .stdin(Stdio::null())
+    let dir = data_dir(frame_scene::linux_paths::data_home())?;
+    private_dir(&dir).map_err(|e| format!("Could not prepare `{}`: {e}", dir.display()))?;
+    let mut child = sign_in_command(&terminal, before, &steamcmd, &dir.join(ACCOUNT_FILE))
         .spawn()
         .map_err(|e| format!("Could not open a terminal: {e}"))?;
     // Some terminals stay until closed; reap them without waiting here.
@@ -215,16 +214,53 @@ fn find_terminal() -> Option<(PathBuf, &'static [&'static str])> {
     })
 }
 
+/// `terminal` running [`SIGN_IN_SCRIPT`]; every argument stays one argument.
 #[cfg(target_os = "linux")]
-fn data_dir() -> PathBuf {
-    let downloads = crate::sources::external_downloads_dir();
-    downloads.parent().unwrap_or(&downloads).to_path_buf()
+fn sign_in_command(
+    terminal: &Path,
+    before: &[&str],
+    steamcmd: &Path,
+    account_file: &Path,
+) -> Command {
+    let mut command = Command::new(terminal);
+    command
+        .args(before)
+        .args(["/bin/sh", "-c", SIGN_IN_SCRIPT, "sign-in"])
+        .arg(steamcmd)
+        .arg(account_file)
+        .stdin(Stdio::null());
+    command
+}
+
+/// frame-rust's own data folder. There is no stand-in under the shared temporary folder, where
+/// another user could read or replace the files.
+#[cfg(target_os = "linux")]
+fn data_dir(data_home: Option<PathBuf>) -> Result<PathBuf, String> {
+    data_home
+        .map(|home| home.join("frame-rust"))
+        .ok_or_else(|| "No data folder: set HOME or XDG_DATA_HOME".to_string())
+}
+
+/// Creates `dir`, or closes an existing one, so that only the user gets in (`0700`).
+#[cfg(target_os = "linux")]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 /// Holds the name of the account signed in from [`open_login_window`].
 #[cfg(target_os = "linux")]
-fn account_file() -> PathBuf {
-    data_dir().join("steamcmd-account")
+const ACCOUNT_FILE: &str = "steamcmd-account";
+
+#[cfg(target_os = "linux")]
+fn account_file() -> Option<PathBuf> {
+    data_dir(frame_scene::linux_paths::data_home())
+        .ok()
+        .map(|dir| dir.join(ACCOUNT_FILE))
 }
 
 /// Kills a running download and refuses new ones; the app is quitting.
@@ -292,7 +328,12 @@ fn fetch(
     // collection itself, which is scanned for wallpapers.
     let staging = staging_dir(content_dir, id)?;
     let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| format!("Could not create a download folder: {e}"))?;
+    // The last step fails on a folder that is still there, which someone else may control.
+    staging
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::create_dir(&staging))
+        .map_err(|e| format!("Could not create a download folder: {e}"))?;
     let result = run(steamcmd, account, &staging, id, size_bytes, on_stage).and_then(|()| {
         on_stage("saving");
         let staged = workshop_dir(&staging, "content").join(id);
@@ -333,7 +374,7 @@ fn run(
     // Steam gives up on slow items by itself; a new run resumes where it stopped.
     for _ in 0..3 {
         on_stage("connecting");
-        let log = File::create(&log_path).map_err(|e| format!("Could not write a log: {e}"))?;
+        let log = create_log(&log_path).map_err(|e| format!("Could not write a log: {e}"))?;
         let mut command = Command::new(steamcmd);
         command
             .args([
@@ -389,6 +430,23 @@ fn run(
         }
     }
     Err(last_error)
+}
+
+#[cfg(windows)]
+fn create_log(path: &Path) -> std::io::Result<File> {
+    File::create(path)
+}
+
+/// The log names the account, so only the user may read it.
+#[cfg(target_os = "linux")]
+fn create_log(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
 }
 
 #[cfg(windows)]
@@ -459,27 +517,36 @@ fn workshop_dir(staging: &Path, kind: &str) -> PathBuf {
 
 /// The file that changes when the user signs in again.
 #[cfg(windows)]
-fn config_path(steamcmd: &Path) -> PathBuf {
-    steamcmd.with_file_name("config").join("config.vdf")
+fn config_path(steamcmd: &Path) -> Option<PathBuf> {
+    Some(steamcmd.with_file_name("config").join("config.vdf"))
 }
 
 #[cfg(target_os = "linux")]
-fn config_path(_steamcmd: &Path) -> PathBuf {
+fn config_path(_steamcmd: &Path) -> Option<PathBuf> {
     account_file()
 }
 
 fn config_stamp(steamcmd: &Path) -> Option<SystemTime> {
-    fs::metadata(config_path(steamcmd)).ok()?.modified().ok()
+    fs::metadata(config_path(steamcmd)?).ok()?.modified().ok()
 }
 
 #[cfg(windows)]
 fn saved_account(steamcmd: &Path) -> Option<String> {
-    parse_saved_account(&fs::read_to_string(config_path(steamcmd)).ok()?)
+    parse_saved_account(&fs::read_to_string(config_path(steamcmd)?).ok()?)
 }
 
 #[cfg(target_os = "linux")]
 fn saved_account(steamcmd: &Path) -> Option<String> {
-    let name = fs::read_to_string(config_path(steamcmd)).ok()?;
+    read_account(&config_path(steamcmd)?)
+}
+
+/// The account name in `path`, which has to be a file of its own and not a link.
+#[cfg(target_os = "linux")]
+fn read_account(path: &Path) -> Option<String> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let name = fs::read_to_string(path).ok()?;
     Some(name.trim().to_string()).filter(|n| is_account_name(n))
 }
 
@@ -675,10 +742,8 @@ mod tests {
             ("\n\n", None),
         ] {
             let _ = fs::remove_file(&saved);
-            let mut child = Command::new("/bin/sh")
-                .args(["-c", SIGN_IN_SCRIPT, "sign-in"])
-                .arg(fake())
-                .arg(&saved)
+            // `env` stands in for a terminal: it runs the rest of its arguments.
+            let mut child = sign_in_command(Path::new("/usr/bin/env"), &[], &fake(), &saved)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
@@ -694,6 +759,70 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn signing_in_runs_no_script_file_and_survives_odd_paths() {
+        use std::io::Write;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("frame sign'in \"$x {}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("dir");
+        let steamcmd = root.join("steam cmd' \";.sh");
+        symlink(fake(), &steamcmd).expect("link");
+        // A link planted where the account name goes, and what it points to.
+        let victim = root.join("victim");
+        fs::write(&victim, "keep").expect("victim");
+        let saved = root.join(ACCOUNT_FILE);
+        symlink(&victim, &saved).expect("link");
+        assert_eq!(read_account(&saved), None);
+
+        let mut command = sign_in_command(Path::new("/usr/bin/env"), &[], &steamcmd, &saved);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[..2], ["/bin/sh", "-c"]);
+        assert_eq!(args[2], SIGN_IN_SCRIPT);
+        assert_eq!(args[4..], [steamcmd.as_os_str(), saved.as_os_str()]);
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sh");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"some_user\n\n").expect("type");
+        drop(stdin);
+        child.wait().expect("wait");
+
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep");
+        let meta = fs::symlink_metadata(&saved).expect("saved");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_account(&saved).as_deref(), Some("some_user"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_data_folder_is_private_and_never_under_the_temporary_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(data_dir(None).is_err());
+        assert_eq!(
+            data_dir(Some("/home/u/.local/share".into())),
+            Ok(PathBuf::from("/home/u/.local/share/frame-rust"))
+        );
+        let root = std::env::temp_dir().join(format!("frame-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("frame-rust");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        private_dir(&dir).expect("create");
+        assert_eq!(mode(&dir), 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("open up");
+        private_dir(&dir).expect("close");
+        assert_eq!(mode(&dir), 0o700);
+        drop(create_log(&dir.join("log")).expect("log"));
+        assert_eq!(mode(&dir.join("log")), 0o600);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn steamcmd_is_looked_for_on_path_then_where_packages_put_it() {
         let found = candidates("relative:/opt/bin".as_ref(), Some(Path::new("/home/u")));
         assert_eq!(found[0], Path::new("/opt/bin/steamcmd"));
@@ -703,6 +832,8 @@ mod tests {
         assert!(found.contains(&PathBuf::from(
             "/home/u/.local/share/Steam/steamcmd/steamcmd.sh"
         )));
+        let relative = candidates(".:bin:".as_ref(), Some(Path::new("home")));
+        assert!(relative.iter().all(|p| p.is_absolute()), "{relative:?}");
         assert!(!is_program(Path::new("/etc/hostname")));
         assert!(is_program(&fake()));
     }
