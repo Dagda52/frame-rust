@@ -346,8 +346,9 @@ pub struct ParticleFrameContext {
     pub view_up: [f32; 3],
     /// Camera forward axis in world space.
     pub view_forward: [f32; 3],
-    /// Cursor position in scene world space (for cursor-locked particle control points).
-    pub cursor_world: [f32; 3],
+    /// Cursor position in scene world space (for cursor-locked particle control points), or
+    /// `None` while the cursor is on another monitor.
+    pub cursor_world: Option<[f32; 3]>,
 }
 
 /// Per-corner vertex for custom translated WE particle shaders (`shaders/particle.{vert,frag}` etc.).
@@ -1045,6 +1046,8 @@ pub struct ParticleLayer {
     seq_multiplier: f32,
     random_frame: bool,
     emitters: Vec<EmitterKind>,
+    /// Control point each emitter spawns around (`0` = system origin), parallel to `emitters`.
+    emitter_cps: Vec<u32>,
     initializers: Vec<ParticleEntry>,
     operators: Vec<ParticleEntry>,
     /// Pre-parsed control points `(id, lock_to_pointer, offset)` so the per-particle inner loop
@@ -1292,6 +1295,11 @@ impl ParticleLayer {
             * ov.lifetime.max(0.05);
 
         let emitters = parse_emitters(&def.emitter);
+        let emitter_cps = def
+            .emitter
+            .iter()
+            .map(|e| e.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32)
+            .collect();
         if emitters.is_empty() {
             return None;
         }
@@ -1653,6 +1661,7 @@ impl ParticleLayer {
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("randomframe")),
             emitters,
+            emitter_cps,
             initializers: def.initializer,
             operators: def.operator,
             resolved_cps: def
@@ -1725,10 +1734,10 @@ impl ParticleLayer {
             def.starttime.unwrap_or(0.0).clamp(0.0, 60.0)
         };
         if prewarm > 0.0 {
-            layer.advance_by(prewarm, [0.0; 3]);
+            layer.advance_by(prewarm, None);
         } else {
             // Trigger instantaneous bursts at t=0 without advancing positions.
-            layer.step_once(0.0, [0.0; 3]);
+            layer.step_once(0.0, None);
         }
 
         Some((layer, uploaded_bc))
@@ -1831,6 +1840,7 @@ impl ParticleLayer {
             seq_multiplier: self.seq_multiplier,
             random_frame: self.random_frame,
             emitters: self.emitters.clone(),
+            emitter_cps: self.emitter_cps.clone(),
             initializers: self.initializers.clone(),
             operators: self.operators.clone(),
             resolved_cps: self.resolved_cps.clone(),
@@ -1885,7 +1895,7 @@ impl ParticleLayer {
                 })
                 .collect(),
         };
-        inst.step_once(0.0, [0.0; 3]);
+        inst.step_once(0.0, None);
         inst
     }
 
@@ -1953,11 +1963,14 @@ impl ParticleLayer {
         };
 
         if dt_total > 0.0 {
-            let cursor_local = [
-                (frame.cursor_world[0] - self.origin[0]) / self.scale[0].abs().max(1e-3),
-                (frame.cursor_world[1] - self.origin[1]) / self.scale[1].abs().max(1e-3),
-                (frame.cursor_world[2] - self.origin[2]) / self.scale[2].abs().max(1e-3),
-            ];
+            // Particle positions live in the layer's local space, so undo its full transform
+            // (origin, rotation, scale and any parent) rather than just origin and scale.
+            let cursor_local = frame.cursor_world.map(|c| {
+                let inv = crate::puppet::invert_mat4(&frame.model);
+                std::array::from_fn(|i| {
+                    inv[i] * c[0] + inv[4 + i] * c[1] + inv[8 + i] * c[2] + inv[12 + i]
+                })
+            });
             self.advance_by(dt_total, cursor_local);
         }
 
@@ -2294,7 +2307,7 @@ impl ParticleLayer {
         }
     }
 
-    fn advance_by(&self, mut total_dt: f32, cursor_local: [f32; 3]) {
+    fn advance_by(&self, mut total_dt: f32, cursor_local: Option<[f32; 3]>) {
         let max_step = if total_dt > 10.0 {
             1.0 / 15.0
         } else {
@@ -2307,23 +2320,39 @@ impl ParticleLayer {
         }
     }
 
-    fn resolve_control_point(&self, cp_id: u32, cursor_local: [f32; 3]) -> [f32; 3] {
+    /// Position of a control point in local space. `None` when it is locked to a pointer that is
+    /// currently not over this wallpaper.
+    fn resolve_control_point(
+        &self,
+        cp_id: u32,
+        cursor_local: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
         if let Some(&(_, lock_to_pointer, off)) =
             self.resolved_cps.iter().find(|&&(id, _, _)| id == cp_id)
         {
             if lock_to_pointer {
-                return [
-                    cursor_local[0] + off[0],
-                    cursor_local[1] + off[1],
-                    cursor_local[2] + off[2],
-                ];
+                return cursor_local.map(|c| [c[0] + off[0], c[1] + off[1], c[2] + off[2]]);
             }
-            return off;
+            return Some(off);
         }
-        [0.0; 3]
+        Some([0.0; 3])
     }
 
-    fn step_once(&self, dt: f32, cursor_local: [f32; 3]) {
+    /// Where an emitter attached to `cp_id` spawns, relative to its own `origin`. Control point 0
+    /// is the system origin (its offset is ignored) unless it is locked to the pointer, which makes
+    /// the whole system follow the cursor (WE's `examplecursorfollow` and mouse trails).
+    fn emitter_anchor(&self, cp_id: u32, cursor_local: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        let locked = self
+            .resolved_cps
+            .iter()
+            .any(|&(id, lock, _)| id == cp_id && lock);
+        if cp_id == 0 && !locked {
+            return Some([0.0; 3]);
+        }
+        self.resolve_control_point(cp_id, cursor_local)
+    }
+
+    fn step_once(&self, dt: f32, cursor_local: Option<[f32; 3]>) {
         if self.max_count == 0 {
             return;
         }
@@ -2361,6 +2390,9 @@ impl ParticleLayer {
                     (eff_rate, if do_burst { *instantaneous } else { 0 })
                 }
             };
+            let Some(anchor) = self.emitter_anchor(self.emitter_cps[idx], cursor_local) else {
+                continue;
+            };
             st.emit_accum[idx] += rate * dt;
             let to_spawn = (st.emit_accum[idx].floor() as u32).saturating_add(burst);
             st.emit_accum[idx] -= st.emit_accum[idx].floor();
@@ -2369,7 +2401,10 @@ impl ParticleLayer {
                 if st.particles.len() >= self.max_count {
                     break;
                 }
-                let p = self.spawn_particle(emitter, &mut st.rng, sim_time);
+                let mut p = self.spawn_particle(emitter, &mut st.rng, sim_time);
+                for (pos, offset) in p.pos.iter_mut().zip(anchor) {
+                    *pos += offset;
+                }
                 st.particles.push(p);
             }
         }
@@ -2483,7 +2518,9 @@ impl ParticleLayer {
                     }
                     "controlpointattract" => {
                         let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
-                        let cp_pos = self.resolve_control_point(cp_id, cursor_local);
+                        let Some(cp_pos) = self.resolve_control_point(cp_id, cursor_local) else {
+                            continue;
+                        };
                         let extra_orig = op.get_vec3("origin").unwrap_or([0.0; 3]);
                         let target = [
                             cp_pos[0] + extra_orig[0],
@@ -2555,7 +2592,9 @@ impl ParticleLayer {
                     }
                     "maintaindistance" => {
                         let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
-                        let target = self.resolve_control_point(cp_id, cursor_local);
+                        let Some(target) = self.resolve_control_point(cp_id, cursor_local) else {
+                            continue;
+                        };
                         let min_d = op.get_f32("distancemin").unwrap_or(0.0).max(0.0);
                         let max_d = op.get_f32("distancemax").unwrap_or(512.0).max(min_d);
                         let dx = p.pos[0] - target[0];

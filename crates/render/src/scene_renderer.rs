@@ -5857,7 +5857,7 @@ impl SceneRenderer {
                         view_right,
                         view_up,
                         view_forward,
-                        cursor_world,
+                        cursor_world: cursor_norm.map(|_| cursor_world),
                     };
                     let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     (inst_count > 0).then_some(SceneOutputDraw::Particle {
@@ -6046,7 +6046,7 @@ impl SceneRenderer {
                         view_right,
                         view_up,
                         view_forward,
-                        cursor_world,
+                        cursor_world: cursor_norm.map(|_| cursor_world),
                     };
                     let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     if inst_count > 0 {
