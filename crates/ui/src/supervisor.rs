@@ -1596,11 +1596,10 @@ mod tests {
                     quiet: false,
                 },
             );
-            let name = format!(
-                "Local\\frame-rust-test-{}-{key}-{:p}",
-                std::process::id(),
-                &sup
-            );
+            // Short: on Linux the name ends up in a socket path, which holds 107 bytes.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("Local\\fr-test-{}-{n}", std::process::id());
             sup.retiring.push(RetiringWorker {
                 child: idle_child(),
                 monitor_key: key.to_string(),
@@ -1647,7 +1646,7 @@ mod tests {
     #[test]
     fn ready_signal_retires_only_its_own_display() {
         let mut sup = supervisor_mid_handoff(&["D1", "D2"]);
-        let name = format!("Local\\frame-rust-test-ready-{}", std::process::id());
+        let name = format!("Local\\fr-test-ready-{}", std::process::id());
         sup.retiring[0].ready_event = OwnedNamedEvent::create(&name);
         sup.poll_retiring();
         assert_eq!(retiring_keys(&sup), ["D1", "D2"]);
@@ -1761,13 +1760,13 @@ mod tests {
             .collect();
         assert_eq!(waited, ["D2", "D1", "D3"]);
         for (i, (_, event)) in sup.retiring[0].heirs.iter_mut().enumerate() {
-            let name = format!("Local\\frame-rust-test-heir-{}-{i}", std::process::id());
+            let name = format!("Local\\fr-test-heir-{}-{i}", std::process::id());
             *event = OwnedNamedEvent::create(&name);
         }
         for i in 0..3 {
             assert_eq!(retiring_keys(&sup), ["default"]);
             frame_desktop_host::signal_named_event(&format!(
-                "Local\\frame-rust-test-heir-{}-{i}",
+                "Local\\fr-test-heir-{}-{i}",
                 std::process::id()
             ));
             sup.poll_retiring();
@@ -1799,8 +1798,7 @@ mod tests {
         sup.apply_with_monitors("D2", "/c".into(), None, &settings, &three())
             .expect("apply D2 again");
         sup.workers.get_mut("D2").expect("slot").child = Some(idle_child());
-        let name =
-            |key: &str| format!("Local\\frame-rust-test-newest-{}-{key}", std::process::id());
+        let name = |key: &str| format!("Local\\fr-test-newest-{}-{key}", std::process::id());
         for r in &mut sup.retiring {
             if r.heirs.is_empty() {
                 r.ready_event = OwnedNamedEvent::create(&name("D2"));
