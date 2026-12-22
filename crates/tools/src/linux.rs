@@ -34,31 +34,49 @@ pub(crate) const APP_UNSUPPORTED: &str = "Application wallpapers are not support
 /// The Vulkan loader variable that names driver manifests it must not load.
 const VULKAN_DRIVERS_DISABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
 
-/// Keeps scene and Live2D wallpapers in low-power mode from opening the NVIDIA GPU of a hybrid
-/// laptop: enumerating Vulkan adapters loads NVIDIA's driver, which holds `/dev/nvidia0` open
-/// (and the GPU awake) although the integrated GPU renders.
+/// The glvnd variable that lists the only EGL vendor manifests to load.
+const EGL_VENDOR_FILES: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+
+/// Where glvnd finds the vendor manifests of the distribution.
+const EGL_VENDOR_DIR: &str = "/usr/share/glvnd/egl_vendor.d";
+
+/// Keeps a wallpaper in low-power mode from loading NVIDIA's drivers on a hybrid laptop.
+/// Enumerating Vulkan adapters (scene, Live2D) loads NVIDIA's driver, which holds `/dev/nvidia0`
+/// open (and the GPU awake) although the integrated GPU renders. EGL (video, images, web) loads
+/// the libraries of every vendor, NVIDIA's first: about 6 MB of private memory for nothing.
 ///
-/// Does nothing in high performance mode, when the variable is already set, or unless an Intel or
-/// AMD GPU drives the boot display and has a Mesa Vulkan driver.
+/// Does nothing in high performance mode or unless an Intel or AMD GPU drives the boot display.
+/// A variable that is already set is left alone, as is the loader whose Mesa driver is missing.
 ///
 /// # Safety
 ///
 /// Changes the environment: call it while the process has only one thread.
 pub(crate) unsafe fn leave_nvidia_asleep(high_performance: bool) {
-    if high_performance
-        || std::env::var_os(VULKAN_DRIVERS_DISABLE).is_some()
-        || std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_some()
-        || !integrated_gpu_is_primary(Path::new("/sys/class/drm"))
-    {
+    if high_performance || !integrated_gpu_is_primary(Path::new("/sys/class/drm")) {
         return;
     }
-    let has_mesa_driver = ["intel_icd", "intel_hasvk_icd", "radeon_icd"]
+    let has_mesa_vulkan = ["intel_icd", "intel_hasvk_icd", "radeon_icd"]
         .iter()
         .any(|name| Path::new(&format!("/usr/share/vulkan/icd.d/{name}.json")).exists());
-    if has_mesa_driver {
+    if has_mesa_vulkan
+        && std::env::var_os(VULKAN_DRIVERS_DISABLE).is_none()
+        && std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_none()
+    {
         // SAFETY: the caller guarantees that no other thread reads the environment.
         unsafe { std::env::set_var(VULKAN_DRIVERS_DISABLE, "*nvidia*") };
     }
+    if std::env::var_os(EGL_VENDOR_FILES).is_none()
+        && std::env::var_os("__EGL_VENDOR_LIBRARY_DIRS").is_none()
+        && let Some(manifest) = mesa_egl_manifest(Path::new(EGL_VENDOR_DIR))
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(EGL_VENDOR_FILES, manifest) };
+    }
+}
+
+/// Mesa's EGL vendor manifest in `dir`, when it is installed.
+fn mesa_egl_manifest(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("50_mesa.json")).filter(|path| path.is_file())
 }
 
 /// Whether an Intel or AMD GPU is the boot display's GPU (`boot_vga`) under `drm`.
@@ -255,6 +273,9 @@ pub(crate) fn cmd_bench_video(args: &[String]) -> Result<(), String> {
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long after libmpv reached the end of a file a first frame may still show up.
 const END_OF_FILE_GRACE: Duration = Duration::from_secs(2);
+/// How long after the first frame the free heap is given back: by then the decoder and the GPU
+/// driver have finished setting up.
+const HEAP_TRIM_DELAY: Duration = Duration::from_secs(3);
 
 /// Holds back `--ready-event` of `run-video` until the first frame is on screen.
 pub(crate) struct FirstFrameGate {
@@ -263,6 +284,25 @@ pub(crate) struct FirstFrameGate {
     started: Instant,
     ended: Option<Instant>,
     presented: bool,
+    heap_trim: HeapTrim,
+}
+
+/// The one `malloc_trim` after a player finished loading. A still picture leaves about 8 MB of
+/// freed memory behind that glibc would otherwise keep for as long as the wallpaper is shown.
+#[derive(Default)]
+struct HeapTrim {
+    since: Option<Instant>,
+    done: bool,
+}
+
+impl HeapTrim {
+    /// Returns `true` once, [`HEAP_TRIM_DELAY`] after the first call.
+    fn due(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let due = !self.done && now.duration_since(since) >= HEAP_TRIM_DELAY;
+        self.done |= due;
+        due
+    }
 }
 
 impl FirstFrameGate {
@@ -275,6 +315,7 @@ impl FirstFrameGate {
             started: Instant::now(),
             ended: None,
             presented: false,
+            heap_trim: HeapTrim::default(),
         }
     }
 
@@ -294,6 +335,9 @@ impl FirstFrameGate {
     /// media is a local file, so no frame can be expected after that.
     pub(crate) fn poll(&mut self, players: &HashMap<String, VideoPlayer>) -> Result<(), String> {
         if self.presented {
+            if self.heap_trim.due(Instant::now()) {
+                frame_desktop_host::trim_process_working_set();
+            }
             return Ok(());
         }
         for player in players.values() {
@@ -467,9 +511,33 @@ fn log_filter(spec: Option<&str>) -> Targets {
     }
 }
 
+/// Has glibc give every buffer of 128 KiB or more a mapping of its own, returned to the kernel
+/// when freed (`mallopt(3)`; a no-op with other C libraries).
+///
+/// Left alone, glibc raises that threshold up to 32 MB as large buffers are freed, and video
+/// frames then pile up in the heap arenas: a scene with a 1080p video grew by 60 MB over three
+/// pauses and kept most of its memory while paused.
+fn release_large_buffers() {
+    #[cfg(target_env = "gnu")]
+    {
+        /// `M_MMAP_THRESHOLD` of `<malloc.h>`.
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: this is the glibc prototype `int mallopt(int, int)`, which may be called at
+        // any time.
+        unsafe extern "C" {
+            safe fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // The starting value; setting it stops glibc from moving it.
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 /// Prints worker warnings to stderr (stdout carries telemetry). `FRAME_LOG`, then `RUST_LOG`,
 /// override the default `warn` level.
+///
+/// This is the first call of every worker, so the allocator is set up here too.
 pub(crate) fn init_logging() {
+    release_large_buffers();
     let spec = std::env::var("FRAME_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok();
@@ -561,6 +629,29 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     use super::*;
+
+    #[test]
+    fn the_heap_is_trimmed_once_after_the_delay() {
+        let mut trim = super::HeapTrim::default();
+        let start = Instant::now();
+        assert!(!trim.due(start));
+        assert!(!trim.due(start + super::HEAP_TRIM_DELAY / 2));
+        assert!(trim.due(start + super::HEAP_TRIM_DELAY));
+        assert!(!trim.due(start + super::HEAP_TRIM_DELAY * 2));
+    }
+
+    #[test]
+    fn mesa_egl_is_selected_only_when_its_manifest_exists() {
+        let dir = std::env::temp_dir().join(format!("frame-egl-vendor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the vendor directory");
+        assert_eq!(super::mesa_egl_manifest(&dir), None);
+        std::fs::write(dir.join("50_mesa.json"), "{}").expect("write the manifest");
+        assert_eq!(
+            super::mesa_egl_manifest(&dir),
+            Some(dir.join("50_mesa.json"))
+        );
+        std::fs::remove_dir_all(&dir).expect("remove the vendor directory");
+    }
 
     #[test]
     fn the_nvidia_gpu_is_only_left_out_when_another_gpu_drives_the_boot_display() {
