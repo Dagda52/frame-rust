@@ -13,6 +13,7 @@ pub mod instance;
 pub mod ipc;
 pub mod protocol;
 pub mod sources;
+pub mod steamcmd;
 pub mod supervisor;
 pub mod updater;
 pub mod window;

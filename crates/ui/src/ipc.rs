@@ -289,6 +289,18 @@ pub enum UiRequest {
         /// Sort, search, tag, and page query.
         query: WorkshopQuery,
     },
+    /// Download a Steam Workshop item into the library with SteamCMD.
+    DownloadWorkshopItem {
+        /// Steam Workshop `publishedfileid`.
+        id: String,
+        /// Title for status messages.
+        title: String,
+        /// Size reported by the Workshop, `0` if unknown.
+        #[serde(default)]
+        size: u64,
+    },
+    /// Open the SteamCMD window where the user signs in to Steam.
+    OpenSteamcmdLogin,
     /// Open a Steam Workshop item page directly in the user's Steam client (`steam://`).
     OpenSteamWorkshop {
         /// Steam Workshop `publishedfileid`.
@@ -396,6 +408,8 @@ pub struct UiStateSnapshot {
     pub app_version: String,
     /// Whether a local Steam Wallpaper Engine installation/workshop folder was detected.
     pub we_installed: bool,
+    /// SteamCMD state: `"missing"`, `"login"`, or `"ready"`.
+    pub steamcmd: &'static str,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
@@ -1318,5 +1332,22 @@ mod tests {
         assert!(!is_managed_deletable_path(Path::new(
             r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"
         )));
+    }
+
+    #[test]
+    fn steamcmd_requests_match_what_the_ui_sends() {
+        let request = serde_json::from_str::<UiRequest>(
+            r#"{"cmd":"downloadWorkshopItem","id":"111","title":"Test","size":192311034}"#,
+        )
+        .expect("download request");
+        assert!(matches!(
+            request,
+            UiRequest::DownloadWorkshopItem { id, title, size: 192_311_034 }
+                if id == "111" && title == "Test"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<UiRequest>(r#"{"cmd":"openSteamcmdLogin"}"#),
+            Ok(UiRequest::OpenSteamcmdLogin)
+        ));
     }
 }
