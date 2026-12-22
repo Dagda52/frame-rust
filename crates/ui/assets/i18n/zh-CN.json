@@ -520,6 +520,7 @@
   "toast.openedSteamClient": "已在 Steam 客户端中打开——下载完成后订阅会自动导入",
   "toast.openedWorkshopBrowser": "已在浏览器中打开 Steam 创意工坊页面",
   "toast.playlistsUpdated": "播放列表已更新",
+  "toast.portableUpdateOpened": "已打开 GitHub Releases（便携版）",
   "toast.propertiesReset": "属性已重置为默认值",
   "toast.propertiesSaved": "壁纸属性已保存",
   "toast.removedFavorite": "已从收藏夹移除",

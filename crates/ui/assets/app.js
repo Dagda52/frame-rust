@@ -477,6 +477,7 @@
     appVersion: "1.0.0",
     weInstalled: false,
     steamcmd: "missing",
+    isPortableInstall: false,
     catalog: [],
     catalogSelectedId: null,
     discoverSource: "workshop",
@@ -683,6 +684,7 @@
     state.appVersion = snapshot.appVersion || state.appVersion;
     state.weInstalled = Boolean(snapshot.weInstalled);
     state.steamcmd = snapshot.steamcmd || "missing";
+    state.isPortableInstall = Boolean(snapshot.isPortableInstall);
     state.catalog = snapshot.catalog || [];
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
@@ -1487,7 +1489,7 @@
       errBox.hidden = true;
       progCard.hidden = true;
       installBtn.disabled = false;
-      installBtn.textContent = upd.msiUrl
+      installBtn.textContent = (upd.msiUrl && !state.isPortableInstall)
         ? t("update.downloadInstall", "Download & Install")
         : t("update.openDownloadPage", "Open Download Page");
       dismissBtn.textContent = t("update.later", "Later");
@@ -4397,17 +4399,22 @@
     });
     document.getElementById("btn-update-install").addEventListener("click", () => {
       if (!state.updateInfo) return;
-      // Linux only opens the release page, so there is no download progress to show.
-      if (document.documentElement.dataset.platform !== "linux") {
-        state.updateProgress = {
-          stage: "connecting",
-          percent: 0,
-          downloadedBytes: 0,
-          totalBytes: state.updateInfo.msiSizeBytes || 0,
-          message: t("update.stage.connecting", "Connecting to GitHub Releases…"),
-        };
+      if (state.isPortableInstall || !state.updateInfo.msiUrl) {
+        if (state.updateInfo.releaseUrl) {
+          post({ cmd: "openExternalUrl", url: state.updateInfo.releaseUrl });
+        }
+        state.updateModalOpen = false;
         renderUpdateBanner();
+        return;
       }
+      state.updateProgress = {
+        stage: "connecting",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: state.updateInfo.msiSizeBytes || 0,
+        message: t("update.stage.connecting", "Connecting to GitHub Releases…"),
+      };
+      renderUpdateBanner();
       post({
         cmd: "installUpdate",
         msi_url: state.updateInfo.msiUrl || null,

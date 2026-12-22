@@ -552,6 +552,8 @@ pub struct UiStateSnapshot {
     pub we_installed: bool,
     /// SteamCMD state: `"missing"`, `"login"`, or `"ready"`.
     pub steamcmd: &'static str,
+    /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
+    pub is_portable_install: bool,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
