@@ -2152,7 +2152,10 @@
       const scale = Math.min(1, shown / width);
       still.width = Math.round(width * scale);
       still.height = Math.round(height * scale);
-      still.getContext("2d").drawImage(source, 0, 0, still.width, still.height);
+      // WebKitGTK shows a GPU canvas as blank once its page was hidden and shown again.
+      const software = document.documentElement.dataset.platform === "linux";
+      still.getContext("2d", { willReadFrequently: software })
+        .drawImage(source, 0, 0, still.width, still.height);
     };
     const draw = () => paint(first, first.naturalWidth, first.naturalHeight);
     // A grid card (`host`) waits its turn; the inspector's one picture loads at once. Until it is
