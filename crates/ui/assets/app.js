@@ -1252,10 +1252,10 @@
         dot.title = t("discover.downloadedInInstalled", "Downloaded in Installed");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -1482,10 +1482,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
@@ -1970,10 +1970,10 @@
         dot.title = t("common.installedInLibrary", "Installed in library");
         footer.appendChild(dot);
       }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = item.title;
-      footer.appendChild(t);
+      const titleEl = document.createElement("div");
+      titleEl.className = "wp-card-title";
+      titleEl.textContent = item.title;
+      footer.appendChild(titleEl);
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
