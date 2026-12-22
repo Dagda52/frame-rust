@@ -16,7 +16,9 @@ pub use fft::{AudioSpectrumSnapshot, BANDS_PER_CHANNEL, FFT_SIZE, SpectrumAnalyz
 pub use linux::{OtherAudioMonitor, SmtcMediaMonitor, WasapiLoopbackCapture};
 #[cfg(not(target_os = "linux"))]
 pub use media::SmtcMediaMonitor;
-pub use media::{MediaMetadataSnapshot, MediaPlaybackState};
+pub use media::{
+    MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
+};
 pub use sound::{SceneSoundPlayer, SoundLayerSpec, SoundPlaybackMode};
 #[cfg(not(target_os = "linux"))]
 pub use wasapi::{OtherAudioMonitor, WasapiLoopbackCapture};
