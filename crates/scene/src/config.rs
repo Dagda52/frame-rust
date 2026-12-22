@@ -1208,6 +1208,9 @@ mod tests {
             items: vec!["c:/wallpapers/a".into()],
         });
         assert!(cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
+        assert!(!cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
+        // Only Windows paths ignore the case and the kind of slash.
+        #[cfg(windows)]
         assert!(!cfg.hide_wallpaper(Path::new("c:/wallpapers/extra.mp4")));
         assert!(cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
 
