@@ -2319,6 +2319,10 @@ html, body {
   .util-tab span { display: none; }
   .util-tab { padding: 0 8px; }
   .settings-subtab { flex: 1 1 calc(50% - 6px); }
+  .page-head-row, .page-head-row .header-actions, .action-buttons { flex-wrap: wrap; }
+  .action-buttons #btn-apply { flex-basis: 100%; }
+  .action-buttons #btn-stop { flex: 1; }
+  .header-update-pill #header-update-label { display: none; }
   .rule-add-row { flex-wrap: wrap; }
 }
 
