@@ -270,6 +270,22 @@ fn guarded_preload(secret: &str, shim_js: &str) -> String {
     )
 }
 
+/// Sets `filter`, the CSS form of the color controls (#11), on the page's root element.
+fn color_filter_js(filter: &str) -> String {
+    format!(
+        r#"
+(function() {{
+  const apply = function() {{
+    if (document.documentElement) document.documentElement.style.filter = {};
+  }};
+  apply();
+  document.addEventListener("DOMContentLoaded", apply, {{ once: true }});
+}})();
+"#,
+        Value::from(filter)
+    )
+}
+
 /// Spells `window.ipc` inside JSON data so that [`guarded_preload`] leaves it alone.
 fn hide_ipc_name(json: &str) -> String {
     json.replace("window.ipc", "window\\u002eipc")
@@ -437,12 +453,15 @@ impl WebWallpaperView {
             "__frameMuted": config.muted,
         }))
         .map_err(|e| WebError::Serialization(e.to_string()))?;
-        let shim_js = build_preload_shim_js_with_options(
+        let mut shim_js = build_preload_shim_js_with_options(
             &hide_ipc_name(&user_json),
             &general_json,
             f32::from(config.render_scale_percent.clamp(50, 100)) / 100.0,
             !config.high_perf_gpu,
         );
+        if let Some(filter) = &config.css_filter {
+            shim_js.push_str(&color_filter_js(filter));
+        }
 
         // Fails, before any window exists, when the sandbox cannot start.
         let assets = AssetServer::shared(&config.root_dir)?;

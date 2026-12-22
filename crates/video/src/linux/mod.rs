@@ -25,7 +25,7 @@ use crate::player::{MpvRenderBackend, VideoPlayerConfig};
 
 /// Pre-init mpv options shared with the Windows player (minimal RAM, CPU and startup latency).
 /// Each is non-fatal if an older libmpv rejects it.
-const TUNING_OPTIONS: [(&str, &str); 23] = [
+const TUNING_OPTIONS: [(&str, &str); 20] = [
     ("config", "no"),
     ("load-scripts", "no"),
     ("ytdl", "no"),
@@ -46,9 +46,6 @@ const TUNING_OPTIONS: [(&str, &str); 23] = [
     ("sub", "no"),
     ("audio-display", "no"),
     ("deband", "no"),
-    ("scale", "bilinear"),
-    ("cscale", "bilinear"),
-    ("dscale", "bilinear"),
 ];
 
 /// mpv's built-in Lua scripts (statistics overlay, console, selection menus and the like). No
@@ -67,8 +64,7 @@ const BUILTIN_SCRIPT_OPTIONS: [(&str, &str); 8] = [
 
 /// Backend options for the render API. Decoding starts off: [`attach`] picks the decoders once
 /// it knows which GPU renders (see [`hwdec`]).
-const BACKEND_OPTIONS: [(&str, &str); 3] =
-    [("vo", "libmpv"), ("dither-depth", "no"), ("hwdec", "no")];
+const BACKEND_OPTIONS: [(&str, &str); 2] = [("vo", "libmpv"), ("hwdec", "no")];
 
 /// Most frame threads of a software decoder. mpv would use one per core up to 16, and every
 /// thread holds frames: a 4K HEVC player took 612 MiB with 16 and 339 MiB with 6, which still
@@ -155,6 +151,11 @@ fn configure(handle: &MpvHandle, config: &VideoPlayerConfig) -> Result<()> {
     for (opt, val) in BACKEND_OPTIONS {
         handle.set_option_string(opt, val)?;
     }
+    for &(opt, val) in config.scaling_quality.mpv_scaling_options() {
+        if let Err(error) = handle.set_option_string(opt, val) {
+            tracing::debug!(option = opt, value = val, %error, "optional mpv scaling option skipped");
+        }
+    }
     let outputs = audio_outputs(installed("pipewire-pulse"));
     if let Err(error) = handle.set_option_string("ao", outputs) {
         tracing::debug!(%error, "keeping mpv's default audio outputs");
@@ -200,6 +201,17 @@ where
     let speed = config.speed.clamp(0.1, 4.0);
     if (speed - 1.0).abs() > f64::EPSILON {
         let _ = handle.set_property_f64("speed", speed);
+    }
+    for (property, value) in [
+        ("brightness", config.brightness),
+        ("contrast", config.contrast),
+        ("saturation", config.saturation),
+        ("hue", config.hue),
+        ("gamma", config.gamma),
+    ] {
+        if value.abs() > 0.01 {
+            let _ = handle.set_property_f64(property, value.clamp(-100.0, 100.0));
+        }
     }
 
     // Decoding is chosen on the render thread, between creating the GL context (which tells the
@@ -306,6 +318,27 @@ mod tests {
             assert_eq!(get("demuxer-lavf-o").replace(",httpproxy", ""), whitelist);
             assert_eq!(get("cache"), cache);
             assert_eq!(get("aid") == "no", stream_mode);
+        }
+    }
+
+    #[test]
+    fn scaling_quality_is_applied_to_the_linux_player() {
+        let Ok(lib) = MpvLibrary::load(None) else {
+            eprintln!("SKIPPED: libmpv is not installed");
+            return;
+        };
+        for (scaling_quality, scale) in [
+            (crate::VideoScalingQuality::Fast, "bilinear"),
+            (crate::VideoScalingQuality::High, "spline36"),
+        ] {
+            let handle = lib.create_handle().unwrap();
+            let config = VideoPlayerConfig {
+                scaling_quality,
+                ..VideoPlayerConfig::default()
+            };
+            configure(&handle, &config).unwrap();
+            handle.initialize().unwrap();
+            assert_eq!(handle.get_property_string("scale").unwrap(), scale);
         }
     }
 
