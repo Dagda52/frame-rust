@@ -91,6 +91,8 @@
     document.getElementById("app").inert = true;
     window.addEventListener("keydown", onKey, true);
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", hold);
+    window.addEventListener("focus", resume);
     close.focus();
     return view;
   }
@@ -101,6 +103,8 @@
     resetGrid();
     window.removeEventListener("keydown", onKey, true);
     document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("blur", hold);
+    window.removeEventListener("focus", resume);
     view.root.remove();
     document.getElementById("app").inert = false;
     const back = view.returnFocus;
@@ -340,7 +344,7 @@
       : ticked ? t("picker.ticked", "✓ Selected") : t("picker.tick", "Select");
   }
 
-  function showPreview(item) {
+  function showPreview(item, playing = true) {
     releasePreview();
     const stage = el("div", "picker-stage");
     if (item.thumb) {
@@ -359,7 +363,7 @@
     const tickButton = button("win-btn picker-tick-btn", "", () => toggle(view.active));
     syncTickButton(tickButton, item);
     view.preview.replaceChildren(stage, name, meta, where, note, tickButton);
-    view.previewTimer = setTimeout(() => play(item, stage, meta, note), PREVIEW_DELAY_MS);
+    if (playing) view.previewTimer = setTimeout(() => play(item, stage, meta, note), PREVIEW_DELAY_MS);
   }
 
   function describe(meta, item, width, height, seconds) {
@@ -429,10 +433,23 @@
       });
   }
 
-  function onVisibility() {
+  // A minimized window is not reported as hidden on Wayland, so losing focus also stops
+  // the moving picture; the still stays in its place.
+  function hold() {
     if (!view || view.active < 0) return;
-    if (document.hidden) releasePreview();
-    else showPreview(view.items[view.active]);
+    const facts = view.preview.querySelector(".picker-meta")?.textContent;
+    showPreview(view.items[view.active], false);
+    if (facts) view.preview.querySelector(".picker-meta").textContent = facts;
+  }
+
+  function resume() {
+    if (!view || view.active < 0 || view.media || document.hidden) return;
+    showPreview(view.items[view.active]);
+  }
+
+  function onVisibility() {
+    if (document.hidden) hold();
+    else resume();
   }
 
   // ---- keyboard ----
