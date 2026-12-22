@@ -2269,6 +2269,7 @@ impl UiApp {
                 let mut added = 0usize;
                 let mut added_folders = 0usize;
                 let mut last_name = String::new();
+                let mut failed = None;
                 for raw in paths {
                     let chosen = PathBuf::from(&raw);
                     if !chosen.exists() {
@@ -2297,10 +2298,7 @@ impl UiApp {
                                 continue;
                             }
                             Err(err) => {
-                                self.push_state_to_ui(Some(UiToast {
-                                    kind: "err".into(),
-                                    message: err,
-                                }));
+                                failed = Some(err);
                                 continue;
                             }
                         }
@@ -2333,7 +2331,7 @@ impl UiApp {
                         added += 1;
                     }
                 }
-                if added > 0 || added_folders > 0 {
+                let toast = if added > 0 || added_folders > 0 {
                     let _ = self.settings.save(&self.config_path);
                     let before_count = self.library.len();
                     self.rescan_library();
@@ -2364,19 +2362,27 @@ impl UiApp {
                             &[("count", count.as_str())],
                         )
                     };
-                    self.push_state_to_ui(Some(UiToast {
+                    UiToast {
                         kind: "ok".into(),
                         message: msg,
-                    }));
+                    }
                 } else {
-                    self.push_state_to_ui(Some(UiToast {
+                    UiToast {
                         kind: "info".into(),
                         message: self.tr_ui(
                             "toast.dropNoNew",
                             "No new supported wallpaper files found in drop",
                         ),
-                    }));
-                }
+                    }
+                };
+                // One message fits on screen, and the one about a broken archive matters most.
+                self.push_state_to_ui(Some(match failed {
+                    Some(message) => UiToast {
+                        kind: "error".into(),
+                        message,
+                    },
+                    None => toast,
+                }));
             }
             UiRequest::SaveSettings {
                 quality_preset,
@@ -2997,7 +3003,7 @@ impl UiApp {
                             }
                             Err(err) => {
                                 self.push_state_to_ui(Some(UiToast {
-                                    kind: "err".into(),
+                                    kind: "error".into(),
                                     message: err,
                                 }));
                             }
