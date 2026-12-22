@@ -70,39 +70,51 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
 
     let c = corners[vid];
-    // Transform emitter-local particle position by `u.model` (so object `scale` stretches
-    // the emission volume and velocity field). For sprite quads, apply uniform Z-axis scale
-    // (`length(u.model[2].xyz)`) so uniformly scaled particle systems (e.g. `scale = [4, 4, 4]`)
-    // scale cleanly while 2D emission-box stretches (`scale = [sx, sy, 1]`) never warp sprites
-    // into ovals. For trail quads (`inst.pos_rot.w > 0.5`), scale trail length along `u.model`'s
-    // transformed velocity direction (`dir_len`) so streaks match true world-space motion.
-    let world_center = (u.model * vec4<f32>(inst.pos_rot.xyz, 1.0)).xyz;
-    let m0 = u.model[0].xy;
-    let m1 = u.model[1].xy;
-    let raw_dir = m0 * inst.axis_size.x + m1 * inst.axis_size.y;
-    let dir_len = length(raw_dir);
-    let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
-    let z_len = length(u.model[2].xyz);
-    let quad_scale = select(1.0, z_len, z_len > 1e-5);
+    // For sprite quads (`inst.pos_rot.w <= 0.5`), compute the rotated quad corners in emitter-local
+    // space and transform by `u.model` so non-uniform object scale (e.g. `scale = [1.05, -0.08, 0.49]`
+    // flattening fog into horizontal desert wind mist) matches Wallpaper Engine's `genericparticle.vert`.
+    // For trail/rope quads (`inst.pos_rot.w > 0.5`), preserve screen-normal width and stretch length
+    // along `u.model`'s transformed velocity/segment tangent.
     let is_trail = inst.pos_rot.w > 0.5;
     let is_rope = inst.pos_rot.w >= 1.5;
-    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), is_trail);
-    // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
-    // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
-    // segments join seamlessly with zero staircase steps.
-    let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
-    let seg_width = select(
-        inst.axis_size.z,
-        inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
-        is_rope,
-    );
-    let right = vec2<f32>(dir.y, -dir.x);
-    let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
-    let world_pos = vec3<f32>(
-        world_center.x + offset_2d.x,
-        world_center.y + offset_2d.y,
-        world_center.z,
-    );
+    var world_pos: vec3<f32>;
+    if (!is_trail) {
+        let local_up = inst.axis_size.xy;
+        let local_right = vec2<f32>(local_up.y, -local_up.x);
+        let local_offset = local_right * (c.x * inst.axis_size.z) + local_up * (c.y * inst.axis_size.w);
+        let local_pos = vec3<f32>(
+            inst.pos_rot.x + local_offset.x,
+            inst.pos_rot.y + local_offset.y,
+            inst.pos_rot.z,
+        );
+        world_pos = (u.model * vec4<f32>(local_pos, 1.0)).xyz;
+    } else {
+        let world_center = (u.model * vec4<f32>(inst.pos_rot.xyz, 1.0)).xyz;
+        let m0 = u.model[0].xy;
+        let m1 = u.model[1].xy;
+        let raw_dir = m0 * inst.axis_size.x + m1 * inst.axis_size.y;
+        let dir_len = length(raw_dir);
+        let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
+        let z_len = length(u.model[2].xyz);
+        let quad_scale = select(1.0, z_len, z_len > 1e-5);
+        let len_scale = select(quad_scale, dir_len, dir_len > 1e-5);
+        // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
+        // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
+        // segments join seamlessly with zero staircase steps.
+        let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
+        let seg_width = select(
+            inst.axis_size.z,
+            inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
+            is_rope,
+        );
+        let right = vec2<f32>(dir.y, -dir.x);
+        let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
+        world_pos = vec3<f32>(
+            world_center.x + offset_2d.x,
+            world_center.y + offset_2d.y,
+            world_center.z,
+        );
+    }
 
     var out: VsOut;
     out.pos = u.vp * vec4<f32>(world_pos, 1.0);
