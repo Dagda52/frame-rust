@@ -547,6 +547,9 @@ pub struct UiApp {
     setup: Option<crate::linux::setup::SetupWatcher>,
     #[cfg(target_os = "linux")]
     assignments: crate::linux::setup::AssignmentHistory,
+    /// The reported failure that the extension's state explains, to reword or clear with it.
+    #[cfg(target_os = "linux")]
+    setup_failure: Option<String>,
     /// When to match the workers to the monitors again after they changed.
     #[cfg(target_os = "linux")]
     monitors_due: Option<Instant>,
@@ -740,6 +743,8 @@ impl UiApp {
             setup: crate::linux::setup::SetupWatcher::start(),
             #[cfg(target_os = "linux")]
             assignments: Default::default(),
+            #[cfg(target_os = "linux")]
+            setup_failure: None,
             #[cfg(target_os = "linux")]
             monitors_due: None,
             #[cfg(target_os = "linux")]
@@ -1286,6 +1291,8 @@ impl UiApp {
                             &[("error", msg.as_str())],
                         ),
                     });
+                    #[cfg(target_os = "linux")]
+                    let err_toast = self.explain_setup_failure().or(err_toast);
                     self.push_state_to_ui(err_toast);
                 }
             } else if let Some((attempt, due)) = self.pending_auto_resume
@@ -1394,6 +1401,7 @@ impl UiApp {
             return;
         };
         use crate::linux::setup::SetupState;
+        let reworded = self.reword_setup_failure(notice.state);
         // Without the extension a running wallpaper is an ordinary fullscreen window covering
         // the desktop, so stop it until the extension is back.
         let unloaded = matches!(
@@ -1413,9 +1421,57 @@ impl UiApp {
             self.try_auto_resume();
             self.sync_tray_tooltip();
             self.push_state_to_ui(None);
+        } else if reworded {
+            self.push_state_to_ui(None);
         } else if let Some(session) = &self.session {
             session.push_setup(notice);
         }
+    }
+
+    /// What to tell the user about the extension in `state`, if it is the reason for a failure.
+    #[cfg(target_os = "linux")]
+    fn setup_failure_message(&self, state: crate::linux::setup::SetupState) -> Option<String> {
+        crate::linux::setup::failure_text(state).map(|(key, text)| self.tr_ui(key, text))
+    }
+
+    /// Replaces a worker's extension error with the actual state and the next step, in the
+    /// status and in the returned toast.
+    #[cfg(target_os = "linux")]
+    fn explain_setup_failure(&mut self) -> Option<UiToast> {
+        let error = self.supervisor.last_error()?;
+        let from_extension = error
+            .contains(&frame_desktop_host::DesktopHostError::GnomeExtensionMissing.to_string())
+            || self.setup_failure.as_deref() == Some(error);
+        if !from_extension {
+            return None;
+        }
+        let message = self.setup_failure_message(self.setup.as_ref()?.notice().state)?;
+        self.supervisor.set_last_error(Some(message.clone()));
+        self.setup_failure = Some(message.clone());
+        // The page removes a "setup" toast as soon as the extension's state moves on.
+        Some(UiToast {
+            kind: "setup".into(),
+            message: self.tr_ui_fmt(
+                "toast.wallpaperFailed",
+                "Wallpaper failed: {error}",
+                &[("error", message.as_str())],
+            ),
+        })
+    }
+
+    /// Keeps an explained failure true for the new `state`, and removes it once the extension
+    /// is ready. Returns `true` if the status changed.
+    #[cfg(target_os = "linux")]
+    fn reword_setup_failure(&mut self, state: crate::linux::setup::SetupState) -> bool {
+        let Some(shown) = self.setup_failure.take() else {
+            return false;
+        };
+        if self.supervisor.last_error() != Some(shown.as_str()) {
+            return false;
+        }
+        self.setup_failure = self.setup_failure_message(state);
+        self.supervisor.set_last_error(self.setup_failure.clone());
+        true
     }
 
     /// Keeps the assignment when the extension is the problem, and otherwise restores the one
@@ -2587,6 +2643,9 @@ impl UiApp {
                 std::thread::spawn(move || {
                     let result = fetch_external_source_page(&query, &installed_ids);
                     let _ = tx.send(result);
+                    // Show the page now, not at the loop's next timed wake-up.
+                    #[cfg(target_os = "linux")]
+                    crate::window::wake_main_loop();
                 });
             }
             UiRequest::DownloadExternalWallpaper { item, apply } => {
@@ -2927,6 +2986,9 @@ impl UiApp {
                 std::thread::spawn(move || {
                     let result = fetch_workshop_page(&query, &installed_ids);
                     let _ = tx.send(result);
+                    // Show the page now, not at the loop's next timed wake-up.
+                    #[cfg(target_os = "linux")]
+                    crate::window::wake_main_loop();
                 });
             }
             UiRequest::OpenSteamWorkshop { id } => match open_in_steam_client(&id) {
@@ -3279,6 +3341,10 @@ fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
 /// when they could not be enumerated); detached ones keep their saved assignment.
 fn rotation_targets(settings: &AppSettings, connected: Option<&BTreeSet<String>>) -> Vec<String> {
     let default_mon = settings.resolved_default_monitor();
+    // The user put one wallpaper on all displays; rotating only the default one would split it.
+    if settings.monitors.keys().eq(["default"]) {
+        return vec!["default".to_string()];
+    }
     if default_mon != "default" || !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
         return vec![default_mon.to_string()];
     }
@@ -3398,6 +3464,19 @@ mod tests {
             let s = settings(mode, default_monitor, &assigned);
             assert_eq!(rotation_targets(&s, None), [expected]);
         }
+    }
+
+    #[test]
+    fn rotation_keeps_an_all_displays_wallpaper_on_all_displays() {
+        for mode in ["per_monitor", "clone"] {
+            let s = settings(mode, D1, &["default"]);
+            assert_eq!(rotation_targets(&s, None), ["default"]);
+        }
+        // No choice made yet: the default display decides.
+        assert_eq!(
+            rotation_targets(&settings("per_monitor", D1, &[]), None),
+            [D1]
+        );
     }
 
     #[test]

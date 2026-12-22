@@ -74,6 +74,7 @@ fn main() {
     install_panic_logging();
     if args.iter().any(|a| a == "--probe-workshop") {
         let q = frame_ui::workshop::WorkshopQuery {
+            request: 0,
             sort: "trend".to_string(),
             search: String::new(),
             wallpaper_type: String::new(),
@@ -106,6 +107,7 @@ fn main() {
         let mut failed = false;
         for src in ["wallhaven", "nasa", "wikimedia", "motionbgs", "wallsflow"] {
             let q = frame_ui::sources::ExternalSourceQuery {
+                request: 0,
                 source: src.to_string(),
                 search: String::new(),
                 sort: if src == "wallhaven" {
@@ -150,12 +152,17 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        let devtools = if cfg!(windows) {
+            "Enable WebView2 DevTools (F12)"
+        } else {
+            "Enable web developer tools"
+        };
         println!(
             "frame-ui — Live Wallpaper Engine Desktop Manager\n\
              Usage: frame-ui [--minimized] [--devtools] [--no-resume] [--seconds N] [--config <path>]\n\n\
              Flags:\n\
                --minimized      Start directly in the system tray (0 MB UI RAM)\n\
-               --devtools       Enable WebView2 DevTools (F12)\n\
+               --devtools       {devtools}\n\
                --no-resume      Do not auto-launch the saved default wallpaper on startup\n\
                --seconds N      Auto-exit after N seconds (for smoke testing)\n\
                --config <path>  Override settings.json path"

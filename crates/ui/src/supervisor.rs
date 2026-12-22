@@ -55,6 +55,8 @@ pub struct SupervisorStatus {
     pub state: String,
     /// Primary active wallpaper path (or first running monitor's wallpaper).
     pub active_path: Option<String>,
+    /// Wallpapers that have a live worker now; an assigned one whose worker failed is not here.
+    pub playing_paths: Vec<String>,
     /// Human-readable title of the active wallpaper(s).
     pub active_title: Option<String>,
     /// Number of active independent wallpaper workers.
@@ -588,6 +590,19 @@ impl WallpaperSupervisor {
         self.paused
     }
 
+    /// The failure the status currently reports.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Rewords or clears the reported failure.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_last_error(&mut self, message: Option<String>) {
+        self.last_error = message;
+    }
+
     /// Returns `true` while an active worker has reported live streaming telemetry.
     #[must_use]
     pub fn has_stream_telemetry(&self) -> bool {
@@ -880,6 +895,12 @@ impl WallpaperSupervisor {
         SupervisorStatus {
             state: state.to_string(),
             active_path: first.map(|s| s.wallpaper_path.to_string_lossy().into_owned()),
+            playing_paths: self
+                .workers
+                .values()
+                .filter(|s| s.child.is_some())
+                .map(|s| s.wallpaper_path.to_string_lossy().into_owned())
+                .collect(),
             active_title,
             worker_count: running_count,
             pid: first.and_then(|s| s.child.as_ref().map(Child::id)),
@@ -940,9 +961,8 @@ impl WallpaperSupervisor {
             .arg(settings.target_fps.to_string())
             .arg("--volume")
             .arg(effective_volume.to_string());
-        if monitor_key != "default" {
-            cmd.arg("--monitor").arg(monitor_key);
-        } else if settings.display_mode.eq_ignore_ascii_case("span") {
+        cmd.args(display_args(monitor_key));
+        if monitor_key == "default" && settings.display_mode.eq_ignore_ascii_case("span") {
             #[cfg(windows)]
             cmd.arg("--span");
             #[cfg(target_os = "linux")]
@@ -1064,6 +1084,16 @@ fn open_worker_stderr_log() -> Option<std::fs::File> {
         .ok()
 }
 
+/// The `run-wallpaper` arguments that say which displays a worker covers. `"default"` means all of
+/// them; without saying so the worker would narrow it to the default display.
+fn display_args(monitor_key: &str) -> Vec<&str> {
+    if monitor_key == "default" {
+        vec!["--all-displays"]
+    } else {
+        vec!["--monitor", monitor_key]
+    }
+}
+
 fn read_last_worker_error_line() -> Option<String> {
     let text = std::fs::read_to_string(worker_stderr_log_path()).ok()?;
     text.lines()
@@ -1163,6 +1193,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_worker_for_all_displays_says_so() {
+        assert_eq!(display_args("default"), ["--all-displays"]);
+        assert_eq!(display_args("DP-2"), ["--monitor", "DP-2"]);
+    }
+
+    #[test]
     fn long_error_lines_are_cut_at_a_character_boundary() {
         assert_eq!(shorten_error_line("short"), "short");
         let ascii = "a".repeat(200);
@@ -1233,6 +1269,30 @@ mod tests {
             });
         }
         sup
+    }
+
+    #[test]
+    fn only_wallpapers_with_a_live_worker_count_as_playing() {
+        let mut sup = WallpaperSupervisor::new();
+        for (key, child) in [("one", Some(idle_child())), ("two", None)] {
+            sup.workers.insert(
+                key.to_string(),
+                WorkerSlot {
+                    monitor_key: key.to_string(),
+                    wallpaper_path: PathBuf::from(key),
+                    title: String::new(),
+                    child,
+                    telemetry: Arc::new(Mutex::new(None)),
+                    quiet: false,
+                },
+            );
+        }
+        sup.last_error = Some("two failed".to_string());
+
+        let status = sup.status(&AppSettings::default());
+
+        assert_eq!(status.playing_paths, ["one"]);
+        sup.stop();
     }
 
     fn retiring_keys(sup: &WallpaperSupervisor) -> Vec<&str> {

@@ -509,6 +509,7 @@ html, body {
 
 .pager { display: inline-flex; align-items: center; gap: 8px; }
 .pager-label { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); }
+.ws-more { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 16px 0 4px; font-size: 12.5px; color: var(--text-secondary); }
 
 /* Authentic Windows 11 ToggleSwitch */
 .win-toggle { position: relative; display: inline-flex; align-items: center; width: 40px; height: 20px; flex-shrink: 0; cursor: pointer; }
@@ -798,12 +799,7 @@ html, body {
   text-overflow: ellipsis;
 }
 
-.ws-loading {
-  padding: 40px 20px;
-  text-align: center;
-  color: var(--text-secondary);
-  font-size: 14px;
-}
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .empty-state { padding: 64px 20px; text-align: center; color: var(--text-secondary); }
 .empty-title { font-size: 15px; font-weight: 600; color: var(--text-primary); margin-bottom: 4px; }
@@ -884,7 +880,8 @@ html, body {
 
 .monitor-row { display: flex; align-items: center; gap: 10px; }
 .monitor-row label { font-size: 12.5px; color: var(--text-secondary); }
-.monitor-row .win-select { flex: 1; }
+/* A select is as wide as its longest entry unless it may shrink; long display names are cut. */
+.monitor-row .win-select { flex: 1; min-width: 0; text-overflow: ellipsis; }
 .action-buttons { display: flex; gap: 6px; }
 .action-buttons .win-btn-accent { flex: 1; }
 
@@ -2515,6 +2512,13 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .filter-reset-btn { background: var(--control-fill); color: var(--text-primary); box-shadow: none; }
 .filter-reset-btn:hover:not(:disabled) { background: var(--control-hover); }
 .ws-dl-progress { background: rgba(0, 0, 0, 0.24); }
+
+/* Discover pictures: a still placeholder (nothing to repaint) until the picture is there. */
+.wp-card.is-loading { background: linear-gradient(150deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02)); }
+.wp-card:is(.is-loading, .is-broken) .wp-card-img { visibility: hidden; }
+.wp-card.is-skeleton { pointer-events: none; }
+.wp-card-broken { display: none; position: absolute; inset: 0; align-items: center; justify-content: center; padding-bottom: 18px; color: var(--text-secondary); font-size: 12px; }
+.wp-card.is-broken .wp-card-broken { display: flex; }
 
 /* A window in the background does not need its endless indicators to move. */
 .is-inactive :is(.ws-dl-spinner, .is-indeterminate) { animation-play-state: paused !important; }
