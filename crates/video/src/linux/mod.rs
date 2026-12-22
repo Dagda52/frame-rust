@@ -75,6 +75,11 @@ const BACKEND_OPTIONS: [(&str, &str); 3] =
 /// decodes it at about 180 frames a second on an i7-12650H.
 const MAX_DECODER_THREADS: usize = 6;
 
+/// Frame threads of a VA-API decoder. mpv's default is 4, and FFmpeg keeps side data for one
+/// more picture per thread (6 MB each for 4K HEVC). The GPU decodes, so the threads add no
+/// speed: a 4K60 clip played at full rate with one.
+const VAAPI_DECODER_THREADS: &str = "1";
+
 /// The `vd-lavc-threads` value on a machine with `cores` logical processors.
 fn decoder_threads(cores: usize) -> String {
     cores.clamp(1, MAX_DECODER_THREADS).to_string()
@@ -214,6 +219,9 @@ where
         tracing::debug!(?gpu, hwdec = decoders.window, "video decoders");
         if let Some(node) = &decoders.vaapi_device {
             let _ = core.set_property_string("vaapi-device", &node.to_string_lossy());
+            if let Err(error) = core.set_property_string("hwdec-threads", VAAPI_DECODER_THREADS) {
+                tracing::debug!(%error, "keeping mpv's hardware decoder thread count");
+            }
         }
         for (name, value) in [
             ("gpu-hwdec-interop", decoders.interop),
