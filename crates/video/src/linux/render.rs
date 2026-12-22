@@ -277,6 +277,8 @@ pub(crate) struct RenderThread {
     pub(crate) audio_watch: Option<super::ao_watch::Watch>,
     /// Reports a video that ends up decoded on the CPU; joined like `audio_watch`.
     pub(crate) decoder_watch: Option<super::ao_watch::Watch>,
+    /// Stops a damaged file from restarting without end; joined like `audio_watch`.
+    pub(crate) loop_guard: Option<super::ao_watch::Watch>,
     shared: Arc<RenderShared>,
     worker: Option<JoinHandle<()>>,
 }
@@ -323,6 +325,7 @@ impl RenderThread {
         let this = Self {
             audio_watch: None,
             decoder_watch: None,
+            loop_guard: None,
             shared,
             worker: Some(worker),
         };
@@ -378,6 +381,7 @@ impl Drop for RenderThread {
         // While frames are still being consumed, so that the core can answer it.
         self.audio_watch = None;
         self.decoder_watch = None;
+        self.loop_guard = None;
         self.stop_and_join();
     }
 }

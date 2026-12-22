@@ -7,6 +7,7 @@
 mod ao_watch;
 mod egl;
 mod hwdec;
+mod loop_guard;
 mod render;
 mod software;
 
@@ -265,6 +266,10 @@ where
     if let Ok(vendor) = chosen_rx.try_recv() {
         // SAFETY: the watch is owned by `render`, which is dropped before `handle` (see above).
         render.decoder_watch = hwdec::watch_decoder(unsafe { handle.borrow() }, vendor);
+    }
+    if config.loop_file && !config.stream_mode {
+        // SAFETY: the watch is owned by `render`, which is dropped before `handle` (see above).
+        render.loop_guard = loop_guard::spawn(unsafe { handle.borrow() });
     }
     // A stream asked for without sound has its audio track off on purpose.
     if !config.stream_mode || config.stream_include_audio {
