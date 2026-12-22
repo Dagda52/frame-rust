@@ -48,8 +48,6 @@
 .picker-grid.wallpaper-grid { grid-template-columns: repeat(auto-fill, minmax(188px, 1fr)); }
 .picker-message { padding: 48px 16px; text-align: center; color: var(--text-secondary); }
 
-/* Off-screen cards are not painted, which keeps thousands of them cheap. */
-.picker-card { content-visibility: auto; contain-intrinsic-size: 190px 107px; }
 .picker-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .picker-card.is-ticked { border-color: var(--accent); }
 .picker-card.is-in-library { cursor: default; }
