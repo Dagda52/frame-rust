@@ -3980,17 +3980,23 @@ fn rotation_targets(settings: &AppSettings, connected: Option<&BTreeSet<String>>
     {
         return vec!["default".to_string()];
     }
-    if default_mon != "default" || !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
+    if !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
         return vec![default_mon.to_string()];
     }
-    let mut keys: BTreeSet<&String> = settings
-        .monitors
-        .keys()
-        .filter(|k| *k != "default")
-        .collect();
-    // Monitors without an entry of their own that still show the former all-displays wallpaper.
-    if settings.other_monitors.is_some() && !settings.monitors.contains_key("default") {
-        keys.extend(connected.into_iter().flatten());
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    if default_mon == "default" {
+        keys.extend(settings.monitors.keys().filter(|k| *k != "default"));
+        // Monitors without an entry of their own that still show the former all-displays
+        // wallpaper.
+        if settings.other_monitors.is_some() && !settings.monitors.contains_key("default") {
+            keys.extend(connected.into_iter().flatten());
+        }
+    } else if has_per_display_playlists {
+        // The default display is only where a wallpaper goes that names no display; the other
+        // displays still follow the playlists they were given.
+        keys.insert(&settings.default_monitor);
+    } else {
+        return vec![default_mon.to_string()];
     }
     for k in settings
         .monitor_playlists
@@ -4320,6 +4326,24 @@ mod tests {
             },
         );
         // Configuring D1 splits rotation across connected displays instead of collapsing to "default".
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
+        // Cloned displays always show one wallpaper.
+        s.display_mode = "clone".into();
+        assert_eq!(rotation_targets(&s, Some(&both)), ["default"]);
+    }
+
+    #[test]
+    fn a_display_with_its_own_playlist_rotates_beside_the_default_display() {
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        let mut s = settings("per_monitor", D1, &[D1, D2]);
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1]);
+        s.set_monitor_playlist(
+            D2,
+            MonitorPlaylistConfig {
+                playlist_id: Some(MONITOR_PLAYLIST_ALL.into()),
+                interval_minutes: Some(5),
+            },
+        );
         assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
     }
 }
