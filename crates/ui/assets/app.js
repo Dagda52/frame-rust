@@ -2337,6 +2337,16 @@
     }
   }
 
+  // Apply property edits as soon as a control is committed, like Wallpaper Engine does. Waiting for
+  // "Apply Changes" lost them: any state push in between resets the draft.
+  function commitProps(wp) {
+    const overrides = { ...state.draftProps };
+    clearTimeout(state.propsCommitTimer);
+    state.propsCommitTimer = setTimeout(() => {
+      post({ cmd: "saveWallpaperProperties", path: wp.path, overrides, apply_now: true });
+    }, 120);
+  }
+
   function renderPropertiesEditor(wp) {
     const list = document.getElementById("props-list");
     const countEl = document.getElementById("props-count");
@@ -2387,7 +2397,10 @@
         const inp = document.createElement("input");
         inp.type = "checkbox";
         inp.checked = Boolean(currentVal);
-        inp.addEventListener("change", () => { state.draftProps[prop.key] = inp.checked; });
+        inp.addEventListener("change", () => {
+          state.draftProps[prop.key] = inp.checked;
+          commitProps(wp);
+        });
         const sl = document.createElement("span");
         sl.className = "win-toggle-track";
         sw.appendChild(inp);
@@ -2417,6 +2430,7 @@
           readout.textContent = formatNum(v);
           updateSliderFill(inp);
         });
+        inp.addEventListener("change", () => commitProps(wp));
         wrap.appendChild(inp);
         wrap.appendChild(readout);
         row.appendChild(wrap);
@@ -2434,6 +2448,7 @@
           code.textContent = inp.value.toUpperCase();
           state.draftProps[prop.key] = hexToWeColor(inp.value);
         });
+        inp.addEventListener("change", () => commitProps(wp));
         wrap.appendChild(inp);
         wrap.appendChild(code);
         row.appendChild(wrap);
@@ -2451,6 +2466,7 @@
         sel.addEventListener("change", () => {
           try { state.draftProps[prop.key] = JSON.parse(sel.value); }
           catch { state.draftProps[prop.key] = sel.value; }
+          commitProps(wp);
         });
         row.appendChild(sel);
       } else {
@@ -2460,6 +2476,7 @@
         inp.className = "win-input";
         inp.value = currentVal != null ? String(currentVal) : "";
         inp.addEventListener("input", () => { state.draftProps[prop.key] = inp.value; });
+        inp.addEventListener("change", () => commitProps(wp));
         row.appendChild(inp);
       }
 

@@ -1536,7 +1536,9 @@ impl UiApp {
                     && self
                         .supervisor
                         .has_active_path(&normalize_wallpaper_key(&wp_path))
-                    && let Err(e) = self.supervisor.reload(&self.settings)
+                    && let Err(e) = self
+                        .supervisor
+                        .reload_wallpaper(&normalize_wallpaper_key(&wp_path), &self.settings)
                 {
                     reload_err = Some(e);
                 }
@@ -1570,7 +1572,9 @@ impl UiApp {
                         .supervisor
                         .has_active_path(&normalize_wallpaper_key(&wp_path))
                 {
-                    let _ = self.supervisor.reload(&self.settings);
+                    let _ = self
+                        .supervisor
+                        .reload_wallpaper(&normalize_wallpaper_key(&wp_path), &self.settings);
                 }
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
