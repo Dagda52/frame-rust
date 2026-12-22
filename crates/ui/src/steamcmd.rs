@@ -6,6 +6,8 @@
 //!
 //! On Linux the window is a terminal emulator, and frame-rust remembers the account name typed
 //! there instead of reading SteamCMD's `config.vdf`, whose place differs between packages.
+//! Downloads are staged in frame-rust's private data folder there, never beside the library, where
+//! another user may be able to swap folders.
 
 use std::fs::{self, File};
 #[cfg(windows)]
@@ -344,15 +346,17 @@ fn fetch(
     if fs::symlink_metadata(&target).is_ok() {
         return Err(format!("{} already exists", target.display()));
     }
-    // Next to the collection, so the finished folder is moved in one step. Kept out of the
-    // collection itself, which is scanned for wallpapers.
-    let staging = staging_dir(content_dir, id)?;
-    prepare_staging(&staging).map_err(|e| format!("Could not create a download folder: {e}"))?;
+    // Outside the collection, which is scanned for wallpapers.
+    let staging = staging_dir(content_dir, private, id)?;
+    prepare_staging(&staging).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::StorageFull {
+            disk_full(&staging)
+        } else {
+            format!("Could not create a download folder: {e}")
+        }
+    })?;
     #[cfg(windows)]
-    let log_path = {
-        let _ = private;
-        staging.join(LOG_FILE)
-    };
+    let log_path = staging.join(LOG_FILE);
     #[cfg(target_os = "linux")]
     let log_path = private.join(LOG_FILE);
     let result = run(
@@ -368,8 +372,13 @@ fn fetch(
         if !staged.join("project.json").is_file() {
             return Err("Steam sent something that is not a wallpaper".to_string());
         }
-        fs::rename(&staged, &target)
-            .map_err(|e| format!("Could not move it into your library: {e}"))
+        move_item(&staged, &target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                disk_full(content_dir)
+            } else {
+                format!("Could not move it into your library: {e}")
+            }
+        })
     });
     // The log names the account. Removing a tree or a file never follows a link.
     let _ = fs::remove_file(&log_path);
@@ -381,11 +390,13 @@ fn fetch(
 #[cfg(windows)]
 fn prepare_staging(staging: &Path) -> std::io::Result<()> {
     let _ = fs::remove_dir_all(staging);
-    fs::create_dir_all(staging)
+    // The last step fails on leftovers that could not be removed.
+    staging.parent().map_or(Ok(()), fs::create_dir_all)?;
+    fs::create_dir(staging)
 }
 
-/// Empties and creates `staging`, which is `frame-staging/<id>`, both readable by the user only.
-/// A `frame-staging` that is a link, another user's or writable by others is refused: whoever
+/// Empties and creates `staging`, which is `steamcmd-staging/<id>`, both readable by the user only.
+/// A `steamcmd-staging` that is a link, another user's or writable by others is refused: whoever
 /// controls it chooses where SteamCMD writes.
 #[cfg(target_os = "linux")]
 fn prepare_staging(staging: &Path) -> std::io::Result<()> {
@@ -448,16 +459,80 @@ fn is_plain_folder_tree(staging: &Path, item: &Path) -> bool {
     true
 }
 
-fn staging_dir(content_dir: &Path, id: &str) -> Result<PathBuf, String> {
-    // A collection that is a link to another disk is moved into where it really is. Windows
-    // keeps the path as written: SteamCMD does not take `\\?\` paths.
-    #[cfg(target_os = "linux")]
-    let content_dir = &fs::canonicalize(content_dir)
-        .map_err(|e| format!("The wallpaper library folder was not found: {e}"))?;
+/// Next to the collection, so the finished folder is moved in one step.
+#[cfg(windows)]
+fn staging_dir(content_dir: &Path, _private: &Path, id: &str) -> Result<PathBuf, String> {
     let parent = content_dir
         .parent()
         .ok_or("The wallpaper library folder was not found")?;
     Ok(parent.join("frame-staging").join(id))
+}
+
+/// In frame-rust's own `0700` folder, which nobody else can change under SteamCMD's feet.
+#[cfg(target_os = "linux")]
+fn staging_dir(_content_dir: &Path, private: &Path, id: &str) -> Result<PathBuf, String> {
+    Ok(private.join("steamcmd-staging").join(id))
+}
+
+#[cfg(windows)]
+fn move_item(staged: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(staged, target)
+}
+
+/// Moves `staged` to `target`, copying when the library is on another filesystem.
+#[cfg(target_os = "linux")]
+fn move_item(staged: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(staged, target) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copy_item(staged, target),
+        moved => moved,
+    }
+}
+
+/// Copies the wallpaper folder `from` into the new folder `target`. Fails if anything, a link
+/// included, is already there, and leaves nothing behind when the copy fails.
+#[cfg(target_os = "linux")]
+fn copy_item(from: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir(target)?;
+    copy_tree(from, target).inspect_err(|_| {
+        // Only what was created here; removing a tree never follows a link.
+        let _ = fs::remove_dir_all(target);
+    })
+}
+
+/// Fills the empty folder `to`. `project.json` comes last: without it a half-copied folder is
+/// not listed as a wallpaper.
+#[cfg(target_os = "linux")]
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let project = Path::new("project.json");
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(from.join(&folder))? {
+            let entry = entry?;
+            let relative = folder.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                fs::create_dir(to.join(&relative))?;
+                folders.push(relative);
+            } else if !kind.is_file() {
+                return Err(std::io::Error::other("not a plain file or folder"));
+            } else if relative != project {
+                copy_file(&entry.path(), &to.join(&relative))?;
+            }
+        }
+    }
+    copy_file(&from.join(project), &to.join(project))
+}
+
+/// Copies into a file that must not exist yet, so no link is written through.
+#[cfg(target_os = "linux")]
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut copy = File::create_new(to)?;
+    std::io::copy(&mut source, &mut copy).map(drop)
+}
+
+fn disk_full(folder: &Path) -> String {
+    format!("Not enough free space in `{}`", folder.display())
 }
 
 fn run(
@@ -522,6 +597,7 @@ fn run(
             Outcome::Done => return Ok(()),
             Outcome::Retry(reason) => last_error = reason,
             Outcome::Failed(reason) => return Err(reason),
+            Outcome::DiskFull => return Err(disk_full(staging)),
             Outcome::SessionRefused => {
                 *REFUSED_SESSION
                     .lock()
@@ -580,6 +656,7 @@ enum Outcome {
     Retry(String),
     Failed(String),
     SessionRefused,
+    DiskFull,
 }
 
 /// Reads SteamCMD's console text. Only the reason is kept: the text also names the account.
@@ -593,6 +670,16 @@ fn read_outcome(output: &str, id: &str) -> Outcome {
             .any(|r| output.contains(&format!("FAILED ({r})")))
     {
         return Outcome::SessionRefused;
+    }
+    if [
+        "No space left",
+        "Disk write failure",
+        "Not enough disk space",
+    ]
+    .iter()
+    .any(|r| output.contains(r))
+    {
+        return Outcome::DiskFull;
     }
     if output.contains("Timeout downloading item") {
         return Outcome::Retry("Steam timed out while downloading".to_string());
@@ -789,7 +876,7 @@ mod tests {
         let mut stages = Vec::new();
         let result = fetch_in(&root, id, &mut stages);
         assert!(
-            !root.join("content/frame-staging").join(id).exists(),
+            !root.join("private/steamcmd-staging").join(id).exists(),
             "{id}"
         );
         assert!(!root.join("private").join(LOG_FILE).exists(), "{id}");
@@ -811,7 +898,7 @@ mod tests {
                 "keep"
             );
         };
-        let staging = root.join("content/frame-staging");
+        let staging = root.join("private/steamcmd-staging");
 
         symlink(&victim, &staging).expect("link");
         let refused = fetch_in(&root, "1", &mut Vec::new()).unwrap_err();
@@ -830,12 +917,116 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A wallpaper folder with nested folders, as SteamCMD leaves it.
+    #[cfg(target_os = "linux")]
+    fn staged_item(dir: &Path) {
+        fs::create_dir_all(dir.join("materials/deep")).expect("dirs");
+        fs::write(dir.join("project.json"), "{}").expect("project");
+        fs::write(dir.join("scene.pkg"), "pkg").expect("pkg");
+        fs::write(dir.join("materials/deep/a.tex"), "tex").expect("tex");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_copied(dir: &Path) {
+        for (file, text) in [
+            ("project.json", "{}"),
+            ("scene.pkg", "pkg"),
+            ("materials/deep/a.tex", "tex"),
+        ] {
+            assert_eq!(fs::read_to_string(dir.join(file)).expect(file), text);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_takes_nested_folders_and_refuses_what_is_already_there() {
+        use std::os::unix::fs::symlink;
+        let (root, library) = fake_root("copy");
+        let staged = root.join("staged");
+        staged_item(&staged);
+        copy_item(&staged, &library.join("1")).expect("copy");
+        assert_copied(&library.join("1"));
+
+        fs::create_dir(library.join("2")).expect("existing");
+        assert!(copy_item(&staged, &library.join("2")).is_err());
+        assert_eq!(fs::read_dir(library.join("2")).expect("kept").count(), 0);
+
+        let victim = root.join("victim");
+        fs::create_dir(&victim).expect("victim");
+        symlink(&victim, library.join("3")).expect("link");
+        assert!(copy_item(&staged, &library.join("3")).is_err());
+        assert_eq!(fs::read_dir(&victim).expect("victim").count(), 0);
+        assert!(
+            fs::symlink_metadata(library.join("3"))
+                .expect("link")
+                .is_symlink()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_copy_leaves_no_folder_and_never_writes_project_json_early() {
+        use std::os::unix::fs::symlink;
+        let (root, library) = fake_root("broken");
+        let staged = root.join("staged");
+        staged_item(&staged);
+        symlink("/etc/hostname", staged.join("materials/deep/link")).expect("link");
+        assert!(copy_item(&staged, &library.join("1")).is_err());
+        assert!(fs::symlink_metadata(library.join("1")).is_err());
+
+        // Without the clean-up: the failure comes before `project.json` is there.
+        let partial = library.join("2");
+        fs::create_dir(&partial).expect("partial");
+        assert!(copy_tree(&staged, &partial).is_err());
+        assert!(!partial.join("project.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_item_moves_to_another_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let name = format!("frame-cross-{}", std::process::id());
+        let (near, far) = (
+            std::env::temp_dir().join(&name),
+            Path::new("/dev/shm").join(&name),
+        );
+        let device = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+        let shm = device(Path::new("/dev/shm"));
+        if shm.is_none() || shm == device(&std::env::temp_dir()) {
+            return;
+        }
+        let _ = fs::remove_dir_all(&far);
+        staged_item(&near);
+        fs::create_dir_all(&far).expect("far");
+        let renamed = fs::rename(&near, far.join("1")).expect_err("another filesystem");
+        assert_eq!(renamed.kind(), std::io::ErrorKind::CrossesDevices);
+        move_item(&near, &far.join("1")).expect("moved");
+        assert_copied(&far.join("1"));
+        let _ = fs::remove_dir_all(&near);
+        let _ = fs::remove_dir_all(&far);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_names_the_folder() {
+        assert_eq!(
+            read_outcome("ERROR! Download item 9 failed (Disk write failure).", "9"),
+            Outcome::DiskFull
+        );
+        assert_eq!(
+            disk_full(Path::new("/data/steamcmd-staging/9")),
+            "Not enough free space in `/data/steamcmd-staging/9`"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_new_staging_folder_is_closed_to_others() {
         use std::os::unix::fs::PermissionsExt;
         let (root, _) = fake_root("closed");
-        let staging = root.join("content/frame-staging/5");
+        let staging = root.join("private/steamcmd-staging/5");
         prepare_staging(&staging).expect("staging");
         for dir in [staging.as_path(), staging.parent().expect("parent")] {
             let mode = fs::metadata(dir).expect("meta").permissions().mode();
@@ -902,7 +1093,7 @@ mod tests {
         let (root, _, result) = fake_fetch("4");
         assert_eq!(result.unwrap_err(), "Steam took too long to answer");
         assert!(started.elapsed() < Duration::from_secs(20));
-        let pid = fs::read_to_string(root.join("content/frame-staging/4.pid")).expect("pid");
+        let pid = fs::read_to_string(root.join("private/steamcmd-staging/4.pid")).expect("pid");
         // Gone, or a zombie until its new parent reaps it.
         std::thread::sleep(Duration::from_millis(200));
         let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
