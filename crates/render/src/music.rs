@@ -419,7 +419,10 @@ pub struct MusicRenderer {
     info_layers: HashMap<(u32, u32, bool), OverlayLayer>,
     time_layers: HashMap<(u32, u32), OverlayLayer>,
     font_regular: Option<Font>,
-    #[cfg_attr(target_os = "linux", expect(dead_code, reason = "Pango draws the track"))]
+    #[cfg_attr(
+        target_os = "linux",
+        expect(dead_code, reason = "Pango draws the track")
+    )]
     font_bold: Option<Font>,
     media: MediaMetadataSnapshot,
     media_synced_at: Instant,

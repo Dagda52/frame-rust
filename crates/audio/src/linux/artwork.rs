@@ -165,9 +165,16 @@ impl Resolver for PublicResolver {
 /// A proxy would resolve the name itself, out of reach of [`PublicResolver`], and connecting
 /// directly would bypass it.
 fn proxy_configured() -> bool {
-    ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
@@ -214,7 +221,13 @@ mod tests {
             Some(PathBuf::from("/tmp/a b\u{e9}.png"))
         );
         assert_eq!(file_path("file://localhost/x"), Some(PathBuf::from("/x")));
-        for refused in ["file://host/x", "file:/x", "/x", "file:///a%00", "file:///a%2"] {
+        for refused in [
+            "file://host/x",
+            "file:/x",
+            "/x",
+            "file:///a%00",
+            "file:///a%2",
+        ] {
             assert_eq!(file_path(refused), None, "{refused}");
         }
     }
@@ -249,9 +262,24 @@ mod tests {
     #[test]
     fn only_public_addresses_are_accepted() {
         for local in [
-            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0",
-            "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1",
-            "fd12::1", "::ffff:127.0.0.1", "2002:7f00:1::1", "64:ff9b::7f00:1", "ff02::1",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12::1",
+            "::ffff:127.0.0.1",
+            "2002:7f00:1::1",
+            "64:ff9b::7f00:1",
+            "ff02::1",
         ] {
             assert!(!is_public(local.parse().unwrap()), "{local}");
         }

@@ -75,8 +75,8 @@ pub(crate) fn rasterize_info_block(
     out: &mut [u8],
 ) -> Result<(f32, f32, f32), String> {
     let error = |e: &dyn std::fmt::Display| e.to_string();
-    let mut surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32)
-        .map_err(|e| error(&e))?;
+    let mut surface =
+        ImageSurface::create(Format::ARgb32, width as i32, height as i32).map_err(|e| error(&e))?;
     let h = height as f32;
     let badge_px = (h * 0.12).clamp(11.5, 16.5);
     let title_px = (h * 0.34).clamp(24.0, 62.0);
@@ -141,7 +141,12 @@ pub(crate) fn rasterize_info_block(
     let row_bytes = width as usize * 4;
     for (line, target) in data.chunks(stride).zip(out.chunks_mut(row_bytes)) {
         // Cairo's ARGB32 is premultiplied BGRA on little-endian machines.
-        for (src, dst) in line.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0) {
+        for (src, dst) in line
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<4>().0)
+        {
             *dst = [src[2], src[1], src[0], src[3]];
         }
     }
@@ -174,7 +179,8 @@ mod tests {
 
     #[test]
     fn any_script_and_very_long_titles_are_drawn() {
-        for title in ["বাংলা গান", "اغنية عربية", "夜に駆ける", "Привет 🎵"] {
+        for title in ["বাংলা গান", "اغنية عربية", "夜に駆ける", "Привет 🎵"]
+        {
             assert!(ink(title, "") > 100, "{title}");
         }
         assert!(ink(&"long ".repeat(200), &"x".repeat(512)) > 100);

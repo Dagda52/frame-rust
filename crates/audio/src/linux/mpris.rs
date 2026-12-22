@@ -960,7 +960,11 @@ fn watch(
             read_player(signal, conn, &mut player, activity);
             players.push(player);
             // A hung player further down the list must not hold this one back.
-            publish(shared, snapshot_of(shared, choose(shared, &players, None)), published);
+            publish(
+                shared,
+                snapshot_of(shared, choose(shared, &players, None)),
+                published,
+            );
         }
     }
 
@@ -1030,7 +1034,10 @@ fn watch(
         }
         for cmd in mail.commands {
             let chosen = choose(shared, &players, selected.as_deref()).map(|p| p.name.clone());
-            if let Some(player) = players.iter_mut().find(|p| Some(&p.name) == chosen.as_ref()) {
+            if let Some(player) = players
+                .iter_mut()
+                .find(|p| Some(&p.name) == chosen.as_ref())
+            {
                 send_command(conn, player, cmd);
             }
         }

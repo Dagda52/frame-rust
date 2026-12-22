@@ -294,8 +294,7 @@ fn follows_mock_players_on_a_private_bus() {
 
 #[test]
 fn missing_bus_reports_nothing_and_stops_promptly() {
-    let mut monitor =
-        SmtcMediaMonitor::start_on(
+    let mut monitor = SmtcMediaMonitor::start_on(
         Some("unix:path=/nonexistent/frame-rust-bus".into()),
         Options::default(),
     );
@@ -458,7 +457,9 @@ fn artwork_follows_the_track_and_commands_reach_the_player() {
         },
     );
     let bytes = |monitor: &SmtcMediaMonitor| monitor.latest().thumbnail_bytes;
-    until("first cover", || bytes(&monitor).as_deref() == Some(&png("a")));
+    until("first cover", || {
+        bytes(&monitor).as_deref() == Some(&png("a"))
+    });
     assert_eq!(monitor.latest().source_app_id, "covers");
     let first_rev = monitor.latest().thumbnail_rev;
 
@@ -466,7 +467,9 @@ fn artwork_follows_the_track_and_commands_reach_the_player() {
     std::fs::write(&cover, png("b")).unwrap();
     state.lock().unwrap().title = "Song B".into();
     notify(&conn, "metadata");
-    until("second cover", || bytes(&monitor).as_deref() == Some(&png("b")));
+    until("second cover", || {
+        bytes(&monitor).as_deref() == Some(&png("b"))
+    });
     assert!(monitor.latest().thumbnail_rev > first_rev);
 
     // Art that cannot be used clears the picture.
