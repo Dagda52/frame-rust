@@ -95,6 +95,27 @@ pub fn plan_start(current: Option<(&str, &str)>, next: (&str, &str)) -> Start {
     }
 }
 
+/// Whether `snapshot` already shows `path` everywhere `target` means, so there is nothing
+/// to try.
+#[must_use]
+pub fn shows(snapshot: &Snapshot, path: &Path, target: &str, connected: &BTreeSet<String>) -> bool {
+    let on = |key: &str| {
+        snapshot
+            .slots
+            .iter()
+            .any(|s| (s.key == key || s.key == "default") && s.path == path)
+    };
+    if snapshot.paused {
+        false
+    } else if target != "default" {
+        on(target)
+    } else {
+        !snapshot.slots.is_empty()
+            && snapshot.slots.iter().all(|s| s.path == path)
+            && (on("default") || connected.iter().all(|m| on(m)))
+    }
+}
+
 /// Whole seconds until `deadline`, rounded up.
 #[must_use]
 pub fn seconds_left(deadline: Instant, now: Instant) -> u64 {
@@ -295,7 +316,11 @@ mod tests {
         assert_eq!(plan.keep, ["A"]);
         assert_eq!(plan.start, [slot("B", "b")]);
         assert_eq!(plan.retire, ["B"]);
-        let plan = plan_restore(&running(&[("default", "tried")]), &wanted, &set(&["A", "B"]));
+        let plan = plan_restore(
+            &running(&[("default", "tried")]),
+            &wanted,
+            &set(&["A", "B"]),
+        );
         assert_eq!(plan.start, wanted);
         assert_eq!(plan.retire, ["default"]);
     }
@@ -326,11 +351,33 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_that_is_already_playing_is_recognised() {
+        let at = |slots: &[(&str, &str)], paused| Snapshot {
+            slots: slots.iter().map(|&(k, p)| slot(k, p)).collect(),
+            paused,
+            halted: false,
+        };
+        let two = set(&["A", "B"]);
+        let on = |s: &Snapshot, target| shows(s, Path::new("a"), target, &two);
+        let all = at(&[("default", "a")], false);
+        assert!(on(&all, "default") && on(&all, "B"));
+        let split = at(&[("A", "a"), ("B", "b")], false);
+        assert!(on(&split, "A") && !on(&split, "B") && !on(&split, "default"));
+        assert!(!on(&at(&[("A", "a")], false), "default"));
+        assert!(on(&at(&[("A", "a"), ("B", "a")], false), "default"));
+        assert!(!on(&at(&[("default", "a")], true), "default"));
+        assert!(!on(&at(&[], false), "default"));
+    }
+
+    #[test]
     fn the_countdown_runs_out() {
         let now = Instant::now();
         let deadline = now + TRY_TIME;
         assert_eq!(seconds_left(deadline, now), 60);
-        assert_eq!(seconds_left(deadline, now + Duration::from_millis(59_100)), 1);
+        assert_eq!(
+            seconds_left(deadline, now + Duration::from_millis(59_100)),
+            1
+        );
         assert_eq!(seconds_left(deadline, deadline), 0);
         assert_eq!(seconds_left(deadline, deadline + TRY_TIME), 0);
     }

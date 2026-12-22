@@ -22,13 +22,13 @@ use std::time::{Duration, Instant};
 use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
 
-use crate::trial::{Slot, Snapshot, plan_restore};
 use crate::i18n::{tr_fmt, tr_or};
 #[cfg(target_os = "linux")]
 use crate::linux::worker::{
     OwnedJobObject, OwnedNamedEvent, die_with_parent, terminate_child, tree_memory_mb,
     wait_for_stopping_workers,
 };
+use crate::trial::{Slot, Snapshot, plan_restore};
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 #[cfg(windows)]

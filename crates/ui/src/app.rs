@@ -34,8 +34,8 @@ use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::i18n::{tr_fmt, tr_or};
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
-    UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
-    build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
+    UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiTrial, UiWallpaperItem,
+    build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
 #[cfg(target_os = "linux")]
 use crate::protocol::is_trusted_ui_url;
@@ -73,6 +73,8 @@ use crate::youtube::{
 
 #[path = "app_browse.rs"]
 mod picker;
+#[path = "app_trial.rs"]
+mod trying;
 
 /// Startup configuration for [`UiApp`].
 #[derive(Debug, Clone)]
@@ -369,6 +371,14 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    fn push_trial(&self, trial: Option<&UiTrial>) {
+        let Ok(json) = serde_json::to_string(&trial) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveTrial && window.__frameReceiveTrial({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
     fn push_status_only(&self, status: &crate::supervisor::SupervisorStatus) {
         let Ok(json) = serde_json::to_string(status) else {
             return;
@@ -510,6 +520,7 @@ pub struct UiApp {
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     picker: picker::PickerState,
+    trial: trying::TrialState,
     workshop_tx: Sender<WorkshopPageResult>,
     workshop_rx: Receiver<WorkshopPageResult>,
     external_tx: Sender<ExternalSourcePageResult>,
@@ -706,6 +717,7 @@ impl UiApp {
             session: None,
             ipc_inbox,
             picker: Default::default(),
+            trial: Default::default(),
             workshop_tx,
             workshop_rx,
             external_tx,
@@ -776,6 +788,10 @@ impl UiApp {
             });
         }
 
+        // Smoke runs skip the single-instance guard and could delete a running app's trial.
+        if app.config.max_seconds.is_none() {
+            app.trial.clear_leftovers();
+        }
         app.rescan_library();
         trim_process_working_set();
         #[cfg(target_os = "linux")]
@@ -942,6 +958,7 @@ impl UiApp {
                     session.push_external_download_progress(prog);
                 }
             }
+            self.tick_trial();
             while let Ok(outcome) = self.external_dl_rx.try_recv() {
                 self.active_external_downloads = self.active_external_downloads.saturating_sub(1);
                 let (ok, toast) = match outcome.result {
@@ -950,6 +967,7 @@ impl UiApp {
                         let toast = if outcome.apply {
                             self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
+                            self.yield_trial(&target_mon);
                             self.assign_wallpaper(&target_mon, dir.clone());
                             let _ = self.settings.save(&self.config_path);
                             match self.supervisor.apply_on_monitor(
@@ -1047,6 +1065,7 @@ impl UiApp {
                         if outcome.apply {
                             self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
+                            self.yield_trial(&target_mon);
                             self.assign_wallpaper(&target_mon, dir.clone());
                             let _ = self.settings.save(&self.config_path);
                             match self.supervisor.apply_on_monitor(
@@ -1233,6 +1252,7 @@ impl UiApp {
 
             // 6. Automatic Playlist rotation when enabled in Settings.
             if !self.supervisor.is_paused()
+                && !self.trying()
                 && rotation_due(
                     self.settings.playlist_interval_minutes,
                     self.rotation_since.elapsed(),
@@ -1248,7 +1268,9 @@ impl UiApp {
             self.follow_monitors();
 
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
-            if self.supervisor.poll() {
+            // While trying, `tick_trial` polls: a failure there goes back instead of
+            // rolling back the saved assignments.
+            if !self.trial_playing() && self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 let status = self.supervisor.status(&self.settings);
                 // A failed change or a missing extension is reported at once, not retried.
@@ -1259,6 +1281,7 @@ impl UiApp {
                 // If an auto-resumed worker fails right after Windows logon (e.g. Explorer
                 // `Progman` not ready yet or transient WebView2 lock), schedule a quiet retry.
                 if retry
+                    && !self.trying()
                     && status.last_error.is_some()
                     && self.config.auto_resume
                     && !self.settings.monitors.is_empty()
@@ -1296,6 +1319,7 @@ impl UiApp {
                     self.push_state_to_ui(err_toast);
                 }
             } else if let Some((attempt, due)) = self.pending_auto_resume
+                && !self.trying()
                 && Instant::now() >= due
             {
                 if self.supervisor.status(&self.settings).worker_count > 0 {
@@ -1344,6 +1368,7 @@ impl UiApp {
                 25
             } else if self.active_external_downloads > 0
                 || self.yt_task_active
+                || self.trial_downloading()
                 || self.picker.is_scanning()
             {
                 50
@@ -1371,7 +1396,9 @@ impl UiApp {
         self.session = None;
         self.hotkeys = None;
         self.tray = None;
+        self.drop_trial();
         self.supervisor.stop();
+        self.delete_doomed();
         self.single_instance = None;
 
         // If shutting down for an auto-update, spawn the detached MSI upgrade helper AFTER all
@@ -1411,6 +1438,10 @@ impl UiApp {
                 | SetupState::Unsupported
                 | SetupState::Error
         );
+        if unloaded {
+            // Going back first, so that the assignment to resume later is the saved one.
+            self.end_trial();
+        }
         if unloaded && self.supervisor.status(&self.settings).worker_count > 0 {
             self.supervisor.stop();
             self.assignments.waiting = true;
@@ -1686,6 +1717,7 @@ impl UiApp {
             toast,
         };
         session.push_state(&snapshot);
+        self.push_trial();
         #[cfg(target_os = "linux")]
         if let Some(setup) = &self.setup {
             session.push_setup(setup.notice());
@@ -1801,6 +1833,7 @@ impl UiApp {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
+                self.yield_trial(&target_mon);
                 let mut save_res = Ok(());
                 if save_default.unwrap_or(true) {
                     self.assign_wallpaper(&target_mon, wp_path.clone());
@@ -1842,6 +1875,7 @@ impl UiApp {
                 }
             }
             UiRequest::StopWallpaper => {
+                self.drop_trial();
                 self.supervisor.stop();
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
@@ -1997,6 +2031,7 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             UiRequest::SetDisplayMode { mode } => {
+                self.end_trial();
                 self.settings.display_mode = mode;
                 self.settings.sanitize();
                 let mut reload_err = None;
@@ -2035,6 +2070,7 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             UiRequest::SetDefaultMonitor { monitor_key } => {
+                self.end_trial();
                 let prev_default = self.settings.resolved_default_monitor().to_string();
                 self.settings.default_monitor = monitor_key;
                 self.settings.sanitize();
@@ -2160,6 +2196,7 @@ impl UiApp {
                     }));
                 } else {
                     let norm = normalize_wallpaper_key(&wp_path);
+                    self.end_trial_using(&norm);
                     if self.supervisor.has_active_path(&norm) {
                         self.supervisor.stop();
                         self.sync_tray_tooltip();
@@ -2352,6 +2389,16 @@ impl UiApp {
             } => {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
+                // Either change saves what runs now as an assignment.
+                if display_mode
+                    .as_ref()
+                    .is_some_and(|m| *m != self.settings.display_mode)
+                    || default_monitor
+                        .as_ref()
+                        .is_some_and(|m| m.trim() != self.settings.resolved_default_monitor())
+                {
+                    self.end_trial();
+                }
 
                 if let Some(preset) = quality_preset {
                     self.settings.quality_preset = preset;
@@ -2759,6 +2806,15 @@ impl UiApp {
                 self.yt_probe_cancel.store(true, Ordering::Release);
                 self.yt_dl_cancel.store(true, Ordering::Release);
             }
+            UiRequest::TryWallpaper {
+                path,
+                title,
+                monitor_key,
+            } => self.try_wallpaper(&path, title, monitor_key),
+            UiRequest::TryExternalWallpaper { item } => self.try_external(item),
+            UiRequest::TryCatalogItem { id } => self.try_catalog(&id),
+            UiRequest::TryKeep { id } => self.keep_trial(id),
+            UiRequest::TryGoBack { id } => self.go_back(id),
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);
                 let now_fav = self.settings.toggle_favorite(&wp_path);
@@ -3029,6 +3085,7 @@ impl UiApp {
                 Ok((dir, title)) => {
                     self.rescan_library();
                     let toast = if apply {
+                        self.yield_trial("default");
                         self.assign_wallpaper("default", dir.clone());
                         let _ = self.settings.save(&self.config_path);
                         match self
@@ -3224,6 +3281,8 @@ impl UiApp {
 
     /// Moves every rotating display on to its next wallpaper (see [`rotation_targets`]).
     fn advance_playlist(&mut self) {
+        // "Next wallpaper" moves on from what was there before the trial.
+        self.end_trial();
         let pool: Vec<(String, PathBuf, String)> = {
             let playlist = self
                 .settings
