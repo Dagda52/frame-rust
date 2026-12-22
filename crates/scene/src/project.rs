@@ -149,10 +149,13 @@ impl WallpaperProject {
     /// Loads and parses `<dir>/project.json` (with JSONC comment/trailing-comma tolerance).
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join("project.json");
-        let content = fs::read_to_string(&path).map_err(|source| ProjectError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let content =
+            crate::read_text_file(&path, crate::MAX_MANIFEST_BYTES).map_err(|source| {
+                ProjectError::Io {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
         let clean = crate::jsonc::sanitize_jsonc(&content);
         serde_json::from_str(&clean).map_err(|source| ProjectError::Parse {
             path: Some(path),

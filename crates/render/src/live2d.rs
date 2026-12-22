@@ -11,15 +11,16 @@
 //!   smooth fade-in/fade-out idle motion scheduling, and tap hit-area reactions
 //! - Subtle radial studio backdrop or optional user-selected background image.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use frame_scene::{MAX_ASSET_BYTES, read_file};
 use mocari::ModelRuntime;
 use mocari::animation::{Breath, BreathParameter, EyeBlink, LookAt, ModelAnimator};
 use mocari::assets::{RuntimeModel, load_model_runtime_from_source};
 use mocari::json::{Motion3, Pose3};
 use mocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
-use mocari::motion::{MotionPlayer, MotionPriority, load_motion};
+use mocari::motion::{MotionPlayer, MotionPriority};
 use mocari::render::common::{
     DrawableInfo, DrawableVertex, draw_order_indices, encode_indices, encode_vertices_from_drawable,
 };
@@ -458,7 +459,9 @@ impl Live2DRenderer {
         clear_color: [f32; 3],
         bg_image_path: Option<&Path>,
     ) -> Result<Self> {
-        let model = load_model_runtime_from_source(model3_path, &read_model_file).map_err(|e| {
+        let model_dir = model3_path.parent().unwrap_or(Path::new(""));
+        let read = |path: &Path| read_model_file(model_dir, path);
+        let model = load_model_runtime_from_source(model3_path, &read).map_err(|e| {
             RenderError::ShaderCompile(format!(
                 "Failed to load Live2D model `{}`: {e}",
                 model3_path.display()
@@ -571,7 +574,7 @@ impl Live2DRenderer {
             ],
         });
         let (bg_tex_w, bg_tex_h, bg_pixels, bg_image_size) = match bg_image_path
-            .and_then(|p| image::open(p).ok())
+            .and_then(open_image)
             .map(|img| {
                 // The GPU API ends the process when a larger texture is created.
                 let limit = device.limits().max_texture_dimension_2d;
@@ -1733,10 +1736,7 @@ fn collect_pose_part_indices(model: &RuntimeModel) -> Vec<usize> {
     else {
         return indices;
     };
-    let Some(src) = read_model_file(&model_dir.join(pose_file))
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-    else {
+    let Some(src) = read_model_text(model_dir, pose_file) else {
         return indices;
     };
     let Ok(pose) = Pose3::from_json_str(&src) else {
@@ -1761,20 +1761,30 @@ fn collect_pose_part_indices(model: &RuntimeModel) -> Vec<usize> {
     indices
 }
 
-/// Largest file of a model that is read.
-const MAX_MODEL_FILE_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Whether `path` is a regular file of a sane size. Reading a pipe would wait forever, and a
-/// device such as `/dev/zero` would fill the memory.
-fn is_model_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_MODEL_FILE_BYTES)
+fn open_image(path: &Path) -> Option<image::DynamicImage> {
+    let bytes = read_file(path, MAX_ASSET_BYTES).ok()?;
+    // TGA is only known by its extension.
+    image::load_from_memory(&bytes).ok().or_else(|| {
+        let format = image::ImageFormat::from_path(path).ok()?;
+        image::load_from_memory_with_format(&bytes, format).ok()
+    })
 }
 
-fn read_model_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    if std::fs::metadata(path)?.is_dir() || is_model_file(path) {
-        return std::fs::read(path);
+/// Reads a file of the model in `model_dir`. Real models only refer to files in their own folder,
+/// so absolute paths and `..` are refused.
+fn read_model_file(model_dir: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    let is_inside = path.strip_prefix(model_dir).is_ok_and(|rel| {
+        rel.components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    });
+    if !is_inside {
+        return Err(std::io::Error::other("outside the model folder"));
     }
-    Err(std::io::Error::other("not a regular file, or too large"))
+    read_file(path, MAX_ASSET_BYTES)
+}
+
+fn read_model_text(model_dir: &Path, name: &str) -> Option<String> {
+    String::from_utf8(read_model_file(model_dir, &model_dir.join(name)).ok()?).ok()
 }
 
 /// Preloads `"Idle"` and interactive tap motions declared in `.model3.json`.
@@ -1788,11 +1798,9 @@ fn preload_model_motions(model: &RuntimeModel) -> (Vec<PreloadedMotion>, Vec<Pre
     for (group, refs) in model.runtime().model().motions() {
         let is_idle = group.eq_ignore_ascii_case("idle");
         for mref in refs {
-            let path = model_dir.join(mref.file());
-            if !is_model_file(&path) {
-                continue;
-            }
-            let Ok(motion) = load_motion(&path) else {
+            let Some(motion) = read_model_text(model_dir, mref.file())
+                .and_then(|src| Motion3::from_json_str(&src).ok())
+            else {
                 continue;
             };
             let entry = PreloadedMotion {
@@ -2318,20 +2326,20 @@ fn pack_f32_32(floats: &[f32; 32]) -> [u8; 128] {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn devices_are_not_read_as_model_files() {
+    fn a_model_only_reads_files_of_its_own_folder() {
         let dir = std::env::temp_dir().join(format!("frame-live2d-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.moc3");
-        std::fs::write(&file, b"MOC3").unwrap();
-        assert_eq!(read_model_file(&file).unwrap(), b"MOC3");
-        assert!(is_model_file(&file));
-        let link = dir.join("b.moc3");
-        // Empty, so that a failing test does not fill the memory.
-        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
-        assert!(read_model_file(&link).is_err());
-        assert!(!is_model_file(&link));
+        let model = dir.join("model");
+        std::fs::create_dir_all(model.join("motions")).unwrap();
+        std::fs::write(model.join("motions/a.json"), "in").unwrap();
+        std::fs::write(dir.join("secret.json"), "out").unwrap();
+        let read = |name: &str| read_model_text(&model, name);
+        assert_eq!(read("motions/a.json").as_deref(), Some("in"));
+        assert_eq!(read("./motions/a.json").as_deref(), Some("in"));
+        assert_eq!(read("../secret.json"), None);
+        assert_eq!(read("motions/../../secret.json"), None);
+        assert_eq!(read(&dir.join("secret.json").to_string_lossy()), None);
+        assert_eq!(read("motions"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use frame_pkg::PkgArchive;
-use frame_scene::resolve_we_assets_dir;
+use frame_scene::{
+    MAX_ASSET_BYTES, MAX_PACKAGE_BYTES, read_file, read_text_file, resolve_we_assets_dir,
+};
 
 use crate::error::{RenderError, Result};
 
@@ -19,6 +21,11 @@ pub struct SceneAssetSource {
     scene_dir: Option<PathBuf>,
     we_assets_dir: Option<PathBuf>,
     property_overrides: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn open_package(path: &Path) -> std::result::Result<PkgArchive, String> {
+    let bytes = read_file(path, MAX_PACKAGE_BYTES).map_err(|e| e.to_string())?;
+    PkgArchive::from_bytes(bytes).map_err(|e| e.to_string())
 }
 
 impl SceneAssetSource {
@@ -31,7 +38,7 @@ impl SceneAssetSource {
         let mut pkg = None;
         let scene_dir = if scene_path.is_dir() {
             if let Some(pkg_path) = find_scene_pkg_in_dir(scene_path) {
-                pkg = Some(PkgArchive::open(&pkg_path).map_err(|e| {
+                pkg = Some(open_package(&pkg_path).map_err(|e| {
                     RenderError::SceneAsset(format!("open {}: {e}", pkg_path.display()))
                 })?);
             }
@@ -41,7 +48,7 @@ impl SceneAssetSource {
             .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
         {
             pkg = Some(
-                PkgArchive::open(scene_path)
+                open_package(scene_path)
                     .map_err(|e| RenderError::SceneAsset(format!("open pkg: {e}")))?,
             );
             scene_path.parent().map(Path::to_path_buf)
@@ -134,7 +141,7 @@ impl SceneAssetSource {
         // 2. Loose scene directory.
         if let Some(dir) = &self.scene_dir
             && let Some(full) = find_asset_file(dir, &norm)
-            && let Ok(bytes) = fs::read(&full)
+            && let Ok(bytes) = read_file(&full, MAX_ASSET_BYTES)
         {
             return Some(bytes);
         }
@@ -142,7 +149,7 @@ impl SceneAssetSource {
         // 3. User's local Steam WE assets/ directory.
         if let Some(we_dir) = &self.we_assets_dir
             && let Some(full) = find_asset_file(we_dir, &norm)
-            && let Ok(bytes) = fs::read(&full)
+            && let Ok(bytes) = read_file(&full, MAX_ASSET_BYTES)
         {
             return Some(bytes);
         }
@@ -209,7 +216,7 @@ impl SceneAssetSource {
                 for entry in entries.flatten() {
                     let cand = entry.path().join("shaders").join(&clean);
                     if cand.is_file()
-                        && let Ok(text) = fs::read_to_string(&cand)
+                        && let Ok(text) = read_text_file(&cand, MAX_ASSET_BYTES)
                     {
                         return Some(text.trim_start_matches('\u{feff}').to_string());
                     }
@@ -300,7 +307,10 @@ impl SceneAssetSource {
                     let f = eff_shaders.join(format!("{base}.frag"));
                     if v.is_file()
                         && f.is_file()
-                        && let (Ok(vs), Ok(fs)) = (fs::read_to_string(v), fs::read_to_string(f))
+                        && let (Ok(vs), Ok(fs)) = (
+                            read_text_file(&v, MAX_ASSET_BYTES),
+                            read_text_file(&f, MAX_ASSET_BYTES),
+                        )
                     {
                         return Some((
                             vs.trim_start_matches('\u{feff}').to_string(),
