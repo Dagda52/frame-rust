@@ -431,6 +431,8 @@
       pauseBat: true,
       closeTray: true,
       startWindows: false,
+      syncWindowsWallpaper: true,
+      syncWindowsLockscreen: false,
     },
 
     // Keyless external free Discover sources
@@ -2937,6 +2939,8 @@
     ob.pauseBat = s ? Boolean(s.pauseOnBatterySaver) : true;
     ob.closeTray = s ? Boolean(s.closeToTray) : true;
     ob.startWindows = s ? Boolean(s.startWithWindows) : false;
+    ob.syncWindowsWallpaper = s ? Boolean(s.syncWindowsWallpaper) : true;
+    ob.syncWindowsLockscreen = s ? Boolean(s.syncWindowsLockscreen) : false;
     renderOnboarding();
   }
 
@@ -2976,6 +2980,10 @@
     document.getElementById("ob-pause-bat").checked = ob.pauseBat;
     document.getElementById("ob-close-tray").checked = ob.closeTray;
     document.getElementById("ob-start-windows").checked = ob.startWindows;
+    const obSyncWinWp = document.getElementById("ob-sync-win-wallpaper");
+    if (obSyncWinWp) obSyncWinWp.checked = ob.syncWindowsWallpaper;
+    const obSyncWinLock = document.getElementById("ob-sync-win-lockscreen");
+    if (obSyncWinLock) obSyncWinLock.checked = ob.syncWindowsLockscreen;
 
     const p = QUALITY_PRESETS[ob.preset] || QUALITY_PRESETS.high;
     const rawPresetLabel = ob.preset.charAt(0).toUpperCase() + ob.preset.slice(1);
@@ -3023,6 +3031,8 @@
       pause_on_battery_saver: ob.pauseBat,
       close_to_tray: ob.closeTray,
       start_with_windows: ob.startWindows,
+      sync_windows_wallpaper: ob.syncWindowsWallpaper,
+      sync_windows_lockscreen: ob.syncWindowsLockscreen,
     });
 
     if (openDiscoverAfter) {
@@ -3746,6 +3756,14 @@
     document.getElementById("ob-pause-bat").addEventListener("change", (e) => { state.onboarding.pauseBat = e.target.checked; });
     document.getElementById("ob-close-tray").addEventListener("change", (e) => { state.onboarding.closeTray = e.target.checked; });
     document.getElementById("ob-start-windows").addEventListener("change", (e) => { state.onboarding.startWindows = e.target.checked; });
+    const obSyncWinWpInp = document.getElementById("ob-sync-win-wallpaper");
+    if (obSyncWinWpInp) {
+      obSyncWinWpInp.addEventListener("change", (e) => { state.onboarding.syncWindowsWallpaper = e.target.checked; });
+    }
+    const obSyncWinLockInp = document.getElementById("ob-sync-win-lockscreen");
+    if (obSyncWinLockInp) {
+      obSyncWinLockInp.addEventListener("change", (e) => { state.onboarding.syncWindowsLockscreen = e.target.checked; });
+    }
 
     document.getElementById("ob-btn-back").addEventListener("click", () => {
       if (state.onboarding.step > 1) {

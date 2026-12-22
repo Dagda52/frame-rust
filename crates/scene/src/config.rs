@@ -328,7 +328,7 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             close_to_tray: true,
             start_with_windows: false,
-            sync_windows_wallpaper: false,
+            sync_windows_wallpaper: true,
             sync_windows_lockscreen: false,
             check_for_updates: true,
             onboarding_completed: false,

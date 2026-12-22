@@ -268,6 +268,8 @@
   "ob.skip": "Atla",
   "ob.sourcesNote": "<strong>Steam Atölye</strong>'ye göz atabilir (Steam'de Wallpaper Engine sahibiyseniz), <strong>Keşfet</strong> bölümünde doğrudan <strong>Wallhaven</strong>, <strong>NASA Live</strong>, <strong>Wikimedia</strong> ve <strong>Ücretsiz Katalog</strong> kaynaklarından indirebilir veya yerel dosyaları (MP4, Web, Live2D, Scene) pencereye sürükleyebilirsiniz.",
   "ob.startWindows": "Windows ile başlat",
+  "ob.syncWindowsLockscreen": "Windows kilit ekranını eşleştir",
+  "ob.syncWindowsWallpaper": "Windows masaüstü duvar kağıdını eşleştir",
   "ob.steamWe": "Steam Wallpaper Engine",
   "ob.step.library": "Kitaplık",
   "ob.step.power": "Güç",

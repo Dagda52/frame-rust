@@ -250,6 +250,12 @@ pub enum UiRequest {
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         #[serde(default)]
         start_with_windows: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
     },
     /// Immediately toggle Windows startup (`HKCU\...\Run`) and persist `start_with_windows`.
     SetAutostart {
