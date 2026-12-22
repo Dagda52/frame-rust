@@ -269,32 +269,58 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
 
 /// Returns `true` when the currently running `frame-rust.exe` appears to be running from a
 /// portable `.zip` extraction rather than the standard per-user MSI install directory
-/// (`%LOCALAPPDATA%\frame-rust\`). Portable builds open the release page instead of running
-/// `msiexec` so updating never creates a duplicate installation.
+/// (`%LOCALAPPDATA%\Programs\frame-rust\`, or legacy `%LOCALAPPDATA%\frame-rust\`). Portable
+/// builds open the release page instead of running `msiexec` so updating never creates a duplicate
+/// installation.
 #[must_use]
 pub fn is_portable_install() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    is_portable_exe_path(&exe, std::env::var_os("LOCALAPPDATA").as_deref())
+    is_portable_exe_path(
+        &exe,
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+    )
 }
 
-fn is_portable_exe_path(exe: &Path, local_appdata: Option<&std::ffi::OsStr>) -> bool {
-    let Some(local_appdata) = local_appdata else {
+fn is_portable_exe_path(
+    exe: &Path,
+    local_appdata: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(exe_parent) = exe.parent() else {
         return false;
     };
-    let msi_dir = PathBuf::from(local_appdata).join("frame-rust");
-    let exe_norm = exe
-        .parent()
-        .map(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
-        .unwrap_or_default();
-    let msi_norm = msi_dir
+    let exe_norm = exe_parent
         .to_string_lossy()
         .replace('/', "\\")
         .to_ascii_lowercase();
     let exe_trimmed = exe_norm.trim_end_matches('\\');
-    let msi_trimmed = msi_norm.trim_end_matches('\\');
-    exe_trimmed != msi_trimmed && !exe_trimmed.starts_with(&format!("{msi_trimmed}\\"))
+
+    let mut msi_roots: Vec<PathBuf> = Vec::new();
+    if let Some(la) = local_appdata {
+        let base = PathBuf::from(la);
+        // Current WiX v5 per-user installer directory (`installer/frame-rust.wxs`).
+        msi_roots.push(base.join("Programs").join("frame-rust"));
+        // Legacy per-user path.
+        msi_roots.push(base.join("frame-rust"));
+    }
+    if let Some(pf) = program_files {
+        msi_roots.push(PathBuf::from(pf).join("frame-rust"));
+    }
+    if msi_roots.is_empty() {
+        return false;
+    }
+
+    !msi_roots.iter().any(|root| {
+        let root_norm = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let root_trimmed = root_norm.trim_end_matches('\\');
+        exe_trimmed == root_trimmed || exe_trimmed.starts_with(&format!("{root_trimmed}\\"))
+    })
 }
 
 /// Downloads a SHA-256-verified `.msi` installer from GitHub Releases into
@@ -687,8 +713,8 @@ fn parse_github_sha256_digest(digest: &str) -> Option<String> {
 }
 
 fn parse_sha256sums_entry(text: &str, filename: &str) -> Option<String> {
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let mut parts = line.trim_start_matches('\u{feff}').split_whitespace();
         let Some(hash) = parts.next() else {
             continue;
         };
@@ -946,12 +972,12 @@ where
             fallback_total
         };
 
-        let mut out = if total_bytes > 0 && total_bytes <= 64 * 1024 * 1024 {
+        const MAX_BYTES: usize = 128 * 1024 * 1024;
+        let mut out = if total_bytes > 0 && total_bytes <= MAX_BYTES as u64 {
             Vec::with_capacity(total_bytes as usize)
         } else {
             Vec::new()
         };
-        const MAX_BYTES: usize = 64 * 1024 * 1024;
         const CHUNK_CAP: usize = 32 * 1024;
         let mut chunk = vec![0u8; CHUNK_CAP];
         loop {
@@ -966,7 +992,7 @@ where
             }
             let to_read = (avail as usize).min(CHUNK_CAP);
             if out.len().saturating_add(to_read) > MAX_BYTES {
-                return Err("downloaded update exceeded 64 MiB safety limit".to_string());
+                return Err("downloaded update exceeded 128 MiB safety limit".to_string());
             }
             let mut read: u32 = 0;
             // SAFETY: Valid buffer slice for `to_read` bytes.
@@ -1020,7 +1046,9 @@ fn query_winhttp_header_string(request: *mut c_void, query_flag: u32) -> Option<
         .ok()?;
     }
     let u16_len = (byte_len as usize / 2).min(wide.len());
-    Some(String::from_utf16_lossy(&wide[..u16_len]))
+    let raw = String::from_utf16_lossy(&wide[..u16_len]);
+    let trimmed = raw.trim_end_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -1120,14 +1148,73 @@ mod tests {
     #[test]
     fn detects_portable_zip_install_outside_msi_directory() {
         let local = std::ffi::OsStr::new(r"C:\Users\Alice\AppData\Local");
+        let pf = std::ffi::OsStr::new(r"C:\Program Files");
+        // WiX v5 per-user MSI install directory (`%LOCALAPPDATA%\Programs\frame-rust\`)
+        assert!(!is_portable_exe_path(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\frame-rust\frame-rust.exe"),
+            Some(local),
+            Some(pf),
+        ));
+        // Legacy per-user and per-machine directories
         assert!(!is_portable_exe_path(
             Path::new(r"C:\Users\Alice\AppData\Local\frame-rust\frame-rust.exe"),
-            Some(local)
+            Some(local),
+            Some(pf),
         ));
+        assert!(!is_portable_exe_path(
+            Path::new(r"C:\Program Files\frame-rust\frame-rust.exe"),
+            Some(local),
+            Some(pf),
+        ));
+        // Portable ZIP extraction outside managed install paths
         assert!(is_portable_exe_path(
             Path::new(r"D:\Downloads\frame-rust-portable\frame-rust.exe"),
-            Some(local)
+            Some(local),
+            Some(pf),
         ));
+    }
+
+    #[test]
+    fn sha256sums_parser_handles_utf8_bom() {
+        let sums = "\u{feff}3578cf33ae068b255fb0f2cf144d11b53ab5a0e05f441423cadb13bf64403ddd  frame-rust-v2.5.1-win64-setup.msi\r\n";
+        assert_eq!(
+            parse_sha256sums_entry(sums, "frame-rust-v2.5.1-win64-setup.msi").as_deref(),
+            Some("3578cf33ae068b255fb0f2cf144d11b53ab5a0e05f441423cadb13bf64403ddd")
+        );
+    }
+
+    #[test]
+    #[ignore = "live network test hitting GitHub Releases"]
+    fn live_updater_downloads_and_verifies_latest_release_msi() {
+        let info = check_for_updates();
+        assert!(
+            info.error.is_none(),
+            "check_for_updates failed: {:?}",
+            info.error
+        );
+        let msi_url = info
+            .msi_url
+            .as_deref()
+            .expect("latest release must have .msi asset");
+        let mut stages: Vec<String> = Vec::new();
+        let path = download_msi_with_progress(
+            msi_url,
+            info.msi_name.as_deref(),
+            info.msi_size_bytes,
+            info.msi_sha256.as_deref(),
+            info.sha256sums_url.as_deref(),
+            |p| {
+                if stages.last().map(String::as_str) != Some(p.stage.as_str()) {
+                    stages.push(p.stage);
+                }
+            },
+        )
+        .expect("live MSI download & SHA-256 verification must succeed");
+        assert!(path.is_file(), "downloaded MSI must exist on disk");
+        assert!(stages.iter().any(|s| s == "downloading"));
+        assert!(stages.iter().any(|s| s == "verifying"));
+        assert!(stages.iter().any(|s| s == "launching"));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

@@ -1379,6 +1379,7 @@ impl UiApp {
             config_path: self.config_path.to_string_lossy().into_owned(),
             app_version: CURRENT_VERSION.to_string(),
             we_installed: self.we_installed,
+            is_portable_install: is_portable_install(),
             catalog: list_free_catalog(&installed_ids),
             update_info: self.latest_update.clone(),
             toast,
@@ -3007,6 +3008,13 @@ impl UiApp {
                     if let Some(url) = release_url {
                         let _ = open_external_uri(&url);
                     }
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: self.tr_ui(
+                            "toast.portableUpdateOpened",
+                            "Opened GitHub Releases (portable build)",
+                        ),
+                    }));
                     return;
                 }
                 if let Some(url) = msi_url {

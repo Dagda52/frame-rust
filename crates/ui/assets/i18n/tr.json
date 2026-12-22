@@ -485,6 +485,7 @@
   "toast.openedSteamClient": "Steam istemcisinde açıldı — indirme tamamlandığında abonelikler otomatik olarak içe aktarılır",
   "toast.openedWorkshopBrowser": "Steam Atölye sayfası tarayıcıda açıldı",
   "toast.playlistsUpdated": "Çalma listeleri güncellendi",
+  "toast.portableUpdateOpened": "GitHub Releases açıldı (taşınabilir sürüm)",
   "toast.propertiesReset": "Özellikler varsayılana sıfırlandı",
   "toast.propertiesSaved": "Duvar kağıdı özellikleri kaydedildi",
   "toast.removedFavorite": "Favorilerden kaldırıldı",

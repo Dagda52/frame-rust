@@ -471,6 +471,8 @@ pub struct UiStateSnapshot {
     pub app_version: String,
     /// Whether a local Steam Wallpaper Engine installation/workshop folder was detected.
     pub we_installed: bool,
+    /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
+    pub is_portable_install: bool,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.

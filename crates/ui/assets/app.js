@@ -403,6 +403,7 @@
     toastTimer: null,
     appVersion: "1.0.0",
     weInstalled: false,
+    isPortableInstall: false,
     catalog: [],
     catalogSelectedId: null,
     discoverSource: "workshop",
@@ -561,6 +562,7 @@
     state.configPath = snapshot.configPath || state.configPath;
     state.appVersion = snapshot.appVersion || state.appVersion;
     state.weInstalled = Boolean(snapshot.weInstalled);
+    state.isPortableInstall = Boolean(snapshot.isPortableInstall);
     state.catalog = snapshot.catalog || [];
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
@@ -1085,7 +1087,7 @@
       errBox.hidden = true;
       progCard.hidden = true;
       installBtn.disabled = false;
-      installBtn.textContent = upd.msiUrl
+      installBtn.textContent = (upd.msiUrl && !state.isPortableInstall)
         ? t("update.downloadInstall", "Download & Install")
         : t("update.openDownloadPage", "Open Download Page");
       dismissBtn.textContent = t("update.later", "Later");
@@ -3645,6 +3647,14 @@
     });
     document.getElementById("btn-update-install").addEventListener("click", () => {
       if (!state.updateInfo) return;
+      if (state.isPortableInstall || !state.updateInfo.msiUrl) {
+        if (state.updateInfo.releaseUrl) {
+          post({ cmd: "openExternalUrl", url: state.updateInfo.releaseUrl });
+        }
+        state.updateModalOpen = false;
+        renderUpdateBanner();
+        return;
+      }
       state.updateProgress = {
         stage: "connecting",
         percent: 0,
