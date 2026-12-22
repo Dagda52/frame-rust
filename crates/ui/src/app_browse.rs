@@ -115,7 +115,14 @@ impl UiApp {
 
     fn start_scan(&mut self, inputs: Vec<PathBuf>, folder: String) {
         self.close_picker();
-        let library: Vec<String> = self.library.iter().map(|w| w.path.clone()).collect();
+        // Imported paths too: a file that came back since the last rescan is not new.
+        let imported = self.settings.imported_wallpapers.iter();
+        let library: Vec<String> = self
+            .library
+            .iter()
+            .map(|w| w.path.clone())
+            .chain(imported.map(|p| p.to_string_lossy().into_owned()))
+            .collect();
         let (sender, messages) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
