@@ -4598,7 +4598,11 @@
           if (state.view !== "installed" && state.view !== "favorites") switchView("installed");
           searchInp.focus();
         }
-      } else if (e.key === " " && !typing && state.status.activePath) {
+      } else if ((e.key === "Enter" || e.key === " ") && e.target.matches(".wp-card")) {
+        // A focused card answers the keyboard like the button it looks like.
+        e.preventDefault();
+        e.target.click();
+      } else if (e.key === " " && !typing && !e.defaultPrevented && !e.target.closest("button, a, summary") && state.status.activePath) {
         e.preventDefault();
         post({ cmd: "togglePause" });
       }
