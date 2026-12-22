@@ -4357,26 +4357,31 @@ impl SceneRenderer {
     /// Whether something on screen samples this video. Scenes with several versions stack them and
     /// leave all but one fully transparent; decoding those is wasted work.
     fn is_video_shown(&self, video: &Arc<GpuTexture>) -> bool {
-        let mut layers = self
-            .nodes
-            .iter()
-            .filter_map(|node| match node {
-                SceneNode::Image(layer) => Some(layer),
-                _ => None,
-            })
-            .filter(|layer| {
-                layer
-                    .passes
-                    .iter()
-                    .any(|pass| pass.textures.iter().any(|t| Arc::ptr_eq(t, video)))
-            })
-            .peekable();
-        // Sampled by something other than an image layer: assume it is visible.
-        layers.peek().is_none()
-            || layers.any(|layer| {
-                layer.visible.get()
-                    && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
-            })
+        // `video` itself, and one for each image layer slot that samples it.
+        let mut known_holders = 1;
+        for node in &self.nodes {
+            let SceneNode::Image(layer) = node else {
+                continue;
+            };
+            let slots = layer
+                .passes
+                .iter()
+                .flat_map(|pass| &pass.textures)
+                .filter(|t| Arc::ptr_eq(t, video))
+                .count();
+            if slots == 0 {
+                continue;
+            }
+            if layer.visible.get()
+                && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
+            {
+                return true;
+            }
+            known_holders += slots;
+        }
+        // Also held by a particle system, a model or a layer that scripts create: assume that is
+        // visible.
+        known_holders == 1 || Arc::strong_count(video) > known_holders
     }
 
     /// Conservatively returns `true` only when the scene has no scripts, video textures,
@@ -11514,6 +11519,59 @@ mod tests {
         assert!((rgba[center_idx] as i32 - 100).abs() <= 3);
         assert!((rgba[center_idx + 1] as i32 - 100).abs() <= 3);
         assert!(rgba[center_idx + 2] < 5);
+    }
+
+    #[test]
+    fn a_video_of_a_hidden_layer_still_plays_for_a_particle_system() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let tex = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0, 200, 0, 255].repeat(16));
+        let shown = |objects: &str| {
+            let scene = format!(
+                r#"{{"general":{{"orthogonalprojection":{{"width":64,"height":64}}}},
+                    "objects":[{objects}]}}"#
+            );
+            let pkg_bytes = build_synthetic_pkg(
+                "PKGV0002",
+                &[
+                    ("scene.json", scene.as_bytes()),
+                    ("models/clip.json", br#"{"material":"materials/clip.json"}"#),
+                    (
+                        "materials/clip.json",
+                        br#"{"passes":[{"shader":"fallback_test","textures":["clip"]}]}"#,
+                    ),
+                    (
+                        "particles/clip.json",
+                        br#"{"material":"materials/clip.json","maxcount":8,
+                             "emitter":[{"name":"sphererandom","rate":4}],
+                             "renderer":[{"name":"sprite"}]}"#,
+                    ),
+                    ("materials/clip.tex", &tex),
+                ],
+            );
+            let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+            let renderer = SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("load scene");
+            let SceneNode::Image(layer) = &renderer.nodes[0] else {
+                panic!("the first node is not an image layer");
+            };
+            let video = Arc::clone(&layer.passes[0].textures[0]);
+            renderer.is_video_shown(&video)
+        };
+        let layer = |id: u32, more: &str| {
+            format!(
+                r#"{{"id":{id},"name":"L{id}","image":"models/clip.json","size":"64 64"{more}}}"#
+            )
+        };
+        let clear = layer(1, r#","alpha":0.0"#);
+        let particles = r#"{"id":9,"name":"P","particle":"particles/clip.json"}"#;
+        assert!(shown(&layer(1, "")));
+        assert!(!shown(&clear));
+        assert!(!shown(&format!("{clear},{}", layer(2, r#","alpha":0.0"#))));
+        assert!(shown(&format!("{clear},{}", layer(2, ""))));
+        assert!(shown(&format!("{clear},{particles}")));
     }
 
     #[test]
