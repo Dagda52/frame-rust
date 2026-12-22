@@ -300,6 +300,9 @@ impl VideoPlayer {
             ("keep-open", "yes"),
             ("image-display-duration", "inf"),
             ("idle", "yes"),
+            // mpv inhibits screen savers and display sleep by default; disable that so looping
+            // video wallpapers never block Windows display sleep (credit: @Nullzedz / PR #73).
+            ("stop-screensaver", "no"),
             ("interpolation", "no"),
             // Small demuxer cache keeps local looping wallpaper RAM footprint tiny; stream mode
             // overrides these immediately below with bounded network buffering.
