@@ -191,7 +191,7 @@ pub(crate) fn cmd_bench_video(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "missing <video-or-project-dir> argument for `bench-video`".to_string())?;
     let flag_args = &args[1..];
     let (media_path, _) = resolve_video_input(input)?;
-    if !media_path.exists() {
+    if !media_path.is_file() {
         return Err(format!(
             "video media file not found: `{}`",
             media_path.display()

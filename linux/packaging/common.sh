@@ -108,21 +108,21 @@ install_tree() {
 
     local doc="$usr/share/doc/frame-rust"
     mkdir -p "$doc"
-    {
-        cat <<COPYRIGHT
+    cat >"$doc/copyright" <<COPYRIGHT
 Upstream-Name: frame-rust
 Source: https://github.com/aliumutidiz/frame-rust
-License: MIT OR Apache-2.0
+Copyright: 2026 frame-rust contributors
+License: GPL-3.0-only
 
-The Apache License, Version 2.0 is in /usr/share/common-licenses/Apache-2.0.
-THIRD_PARTY_NOTICES.txt.gz describes third-party components; on Linux libmpv is not
-bundled, it comes from the distribution's own package.
+frame-rust is free software: you can redistribute it and/or modify it under the terms of
+version 3 of the GNU General Public License as published by the Free Software Foundation. It
+comes without any warranty. The full text is in /usr/share/common-licenses/GPL-3 on Debian
+and Ubuntu and in LICENSE.gz next to this file in the AppImage.
 
-The MIT license follows.
-
+THIRD_PARTY_NOTICES.txt.gz holds the notices of earlier releases (MIT OR Apache-2.0) and
+describes third-party components; on Linux libmpv is not bundled, it comes from the
+distribution's own package.
 COPYRIGHT
-        cat "$REPO_DIR/LICENSE-MIT"
-    } >"$doc/copyright"
     gzip -9n <"$REPO_DIR/THIRD_PARTY_NOTICES.txt" >"$doc/THIRD_PARTY_NOTICES.txt.gz"
     find "$usr" -type d -exec chmod 755 {} +
     find "$doc" "$usr/share/metainfo" -type f -exec chmod 644 {} +

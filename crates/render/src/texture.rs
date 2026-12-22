@@ -272,11 +272,30 @@ impl GpuTexture {
             .ok_or_else(|| RenderError::TextureUpload(format!("`{label}` has no mipmaps")))?;
 
         let raw_gpu = tex.free_image_format < 0;
+        let no_pixels = || RenderError::TextureUpload(format!("`{label}` has no pixels"));
+        if raw_gpu && (mip.width == 0 || mip.height == 0) {
+            return Err(no_pixels());
+        }
         let bc_ok = gpu.supports_bc_compression();
         let mip_w = mip.width.max(1);
         let mip_h = mip.height.max(1);
         let img_w = tex.header.image_width.clamp(1, mip_w);
         let img_h = tex.header.image_height.clamp(1, mip_h);
+        // The GPU API ends the process when a larger texture is created.
+        let limit = gpu.device().limits().max_texture_dimension_2d;
+        let check_size = |w: u32, h: u32| {
+            if w.max(h) > limit {
+                return Err(RenderError::TextureUpload(format!(
+                    "`{label}` is {w}x{h}, larger than the GPU limit of {limit}"
+                )));
+            }
+            Ok(())
+        };
+        if raw_gpu {
+            check_size(mip_w, mip_h)?;
+        }
+        // Levels down to 1x1; more than that also ends the process.
+        let max_levels = (32 - mip_w.max(mip_h).leading_zeros()) as usize;
 
         // Attempt zero-copy direct BC1/BC2/BC3 upload first for maximum VRAM efficiency.
         if raw_gpu
@@ -302,7 +321,7 @@ impl GpuTexture {
                     _ => 0,
                 };
                 let mut levels: Vec<(u32, u32, &[u8], u32, u32)> = Vec::new();
-                for (lvl, m) in img.mipmaps.iter().enumerate() {
+                for (lvl, m) in img.mipmaps.iter().take(max_levels).enumerate() {
                     let exp_w = (mip_w >> lvl).max(1);
                     let exp_h = (mip_h >> lvl).max(1);
                     let mw = m.width.max(1);
@@ -354,7 +373,7 @@ impl GpuTexture {
             let expected = (bytes_per_row as usize) * (mip_h as usize);
             if mip.data.len() >= expected {
                 let mut levels: Vec<(u32, u32, &[u8], u32, u32)> = Vec::new();
-                for (lvl, m) in img.mipmaps.iter().enumerate() {
+                for (lvl, m) in img.mipmaps.iter().take(max_levels).enumerate() {
                     let exp_w = (mip_w >> lvl).max(1);
                     let exp_h = (mip_h >> lvl).max(1);
                     let mw = m.width.max(1);
@@ -394,19 +413,30 @@ impl GpuTexture {
         let decoded = tex
             .decode_image_to_rgba(actual_idx)
             .map_err(|e| RenderError::TextureUpload(format!("decode `{label}`: {e}")))?;
-        let orig_w = decoded.width.max(1);
-        let orig_h = decoded.height.max(1);
+        let (orig_w, orig_h) = (decoded.width, decoded.height);
+        let expected = (orig_w as usize)
+            .saturating_mul(orig_h as usize)
+            .saturating_mul(4);
+        if expected == 0 || decoded.pixels.len() < expected {
+            return Err(no_pixels());
+        }
         if let Some(max_dim) = max_uncompressed_dim
             && tex.spritesheet.is_none()
             && orig_w.max(orig_h) > max_dim
-            && let Some(img) = image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels.clone())
         {
+            let img =
+                image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels).ok_or_else(no_pixels)?;
             let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
             let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
             let new_h = ((orig_h as f32 * scale).round() as u32).max(1);
-            let resized =
-                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
-            return Ok(upload_raw_2d(
+            check_size(new_w, new_h)?;
+            let resized = image::imageops::resize(
+                &img,
+                new_w,
+                new_h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            let mut gpu_tex = upload_raw_2d(
                 gpu,
                 label,
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -418,8 +448,11 @@ impl GpuTexture {
                 tex.header.flags_raw,
                 false,
                 0,
-            ));
+            );
+            gpu_tex.natural_size = (orig_w, orig_h);
+            return Ok(gpu_tex);
         }
+        check_size(orig_w, orig_h)?;
         Ok(upload_raw_2d(
             gpu,
             label,
@@ -704,5 +737,94 @@ mod tests {
         assert_eq!(reduced_size(2160, 3840, Some(1920)), (1080, 1920));
         assert_eq!(reduced_size(1280, 720, Some(1920)), (1280, 720));
         assert_eq!(reduced_size(1280, 720, None), (1280, 720));
+    }
+
+    #[test]
+    fn a_texture_larger_than_the_gpu_limit_is_an_error() {
+        let cfg = crate::GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let limit = gpu.device().limits().max_texture_dimension_2d;
+        for (w, h) in [(limit + 1, 1), (1, limit + 1)] {
+            let pixels = vec![200u8; (limit + 1) as usize];
+            let bytes = frame_pkg::build_synthetic_tex_v3(9, 0, w, h, w, h, -1, false, &pixels);
+            let tex = TexFile::from_bytes(&bytes).unwrap();
+            let result = GpuTexture::from_tex_file_capped(&gpu, &tex, "huge", Some(1920));
+            assert!(matches!(result, Err(RenderError::TextureUpload(_))));
+        }
+        // A width that wraps to a short row in 32 bits.
+        let bytes = frame_pkg::build_synthetic_tex_v3(0, 0, 1 << 30, 1, 1, 1, -1, false, &[0; 16]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        assert!(GpuTexture::from_tex_file(&gpu, &tex, "wrap").is_err());
+    }
+
+    /// A one-image `.tex` of `format_id` with these mipmaps: width, height, bytes.
+    fn tex_with_mips(
+        format_id: u32,
+        free_image_format: i32,
+        mips: &[(u32, u32, &[u8])],
+    ) -> TexFile {
+        let (w, h, data) = mips[0];
+        let mut bytes = frame_pkg::build_synthetic_tex_v3(
+            format_id,
+            0,
+            w,
+            h,
+            w,
+            h,
+            free_image_format,
+            false,
+            data,
+        );
+        let count_at = 9 + 9 + 28 + 9 + 8;
+        bytes[count_at..count_at + 4].copy_from_slice(&(mips.len() as u32).to_le_bytes());
+        for (w, h, data) in &mips[1..] {
+            for n in [*w, *h, 0, 0, data.len() as u32] {
+                bytes.extend_from_slice(&n.to_le_bytes());
+            }
+            bytes.extend_from_slice(data);
+        }
+        TexFile::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn mipmaps_beyond_the_smallest_level_are_ignored() {
+        let cfg = crate::GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let pixels = [200u8; 16];
+        // The format allows 32 mipmaps; from the third on they are all 1x1.
+        let mut mips = vec![(2, 2, &pixels[..])];
+        mips.resize(32, (1, 1, &pixels[..4]));
+        let texture =
+            GpuTexture::from_tex_file(&gpu, &tex_with_mips(0, -1, &mips), "deep").unwrap();
+        assert_eq!(texture.texture.mip_level_count(), 2);
+        // A 4x4 block cannot shrink further.
+        mips = vec![(4, 4, &pixels[..8]); 32];
+        let texture = GpuTexture::from_tex_file(&gpu, &tex_with_mips(7, -1, &mips), "bc1").unwrap();
+        assert_eq!(texture.texture.mip_level_count(), 1);
+    }
+
+    #[test]
+    fn a_texture_without_pixels_is_an_error() {
+        let cfg = crate::GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        for (format, w, h, data) in [
+            (0, 0, 0, &[][..]),
+            (0, 0, 4, &[]),
+            (9, 4, 0, &[]),
+            (7, 0, 0, &[]),
+            (0, 0, 1, &[1, 2, 3, 4]),
+        ] {
+            let tex = tex_with_mips(format, -1, &[(w, h, data)]);
+            for max in [None, Some(64)] {
+                let result = GpuTexture::from_tex_file_capped(&gpu, &tex, "empty", max);
+                assert!(
+                    matches!(result, Err(RenderError::TextureUpload(_))),
+                    "{w}x{h}"
+                );
+            }
+        }
     }
 }

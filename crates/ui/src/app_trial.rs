@@ -341,12 +341,13 @@ impl UiApp {
         {
             tracing::warn!("could not resume the wallpapers: {e}");
         }
-        let result = self.supervisor.apply_on_monitor(
-            &target,
-            path.clone(),
-            Some(title.clone()),
-            &self.settings,
-        );
+        // The static Windows desktop and lock screen pictures wait for Keep (#57).
+        let mut settings = self.settings.clone();
+        settings.sync_windows_wallpaper = false;
+        settings.sync_windows_lockscreen = false;
+        let result =
+            self.supervisor
+                .apply_on_monitor(&target, path.clone(), Some(title.clone()), &settings);
         self.trial.current = Some(Trial {
             id,
             what,
@@ -419,8 +420,10 @@ impl UiApp {
             } => {
                 if go_back {
                     // Time spent trying does not count towards the next playlist change.
-                    self.rotation_since =
-                        (self.rotation_since + started.elapsed()).min(Instant::now());
+                    let now = Instant::now();
+                    for last in self.playlist_last_cycles.values_mut() {
+                        *last = (*last + started.elapsed()).min(now);
+                    }
                     if let Err(err) = self.supervisor.restore(&snapshot, &self.settings) {
                         self.error_toast(
                             "toast.tryRestoreFailed",
@@ -487,7 +490,7 @@ impl UiApp {
         {
             self.trial.doomed.extend(download.map(|d| d.dir));
         }
-        self.rotation_since = Instant::now();
+        self.restart_rotation(&target);
         self.assign_wallpaper(&target, path.clone());
         let saved = self.settings.save(&self.config_path);
         let applied = if downloaded {
@@ -496,6 +499,11 @@ impl UiApp {
             self.supervisor
                 .apply_on_monitor(&target, path, Some(title.clone()), &self.settings)
         } else {
+            self.supervisor.sync_active_static_wallpapers(
+                &self.settings,
+                self.settings.sync_windows_wallpaper,
+                self.settings.sync_windows_lockscreen,
+            );
             self.supervisor.set_paused(false, &self.settings)
         };
         self.sync_tray_tooltip();

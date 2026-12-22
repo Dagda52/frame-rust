@@ -57,6 +57,8 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Drag and drop from the Files app | One file imports; a folder or several files open the picker |
 | Each Discover source: search, page, download (Wallsflow: browse only) | Works or shows a clear error |
 | Wallpaper properties, alignment, speed, volume | Change the running wallpaper |
+| **Color & Tone** on a scene, video and web wallpaper | Change the running wallpaper; **Reset** restores it |
+| Hide a wallpaper that plays on one display, then **Restore All** in Settings | Only that display stops; the item comes back |
 
 ## Displays (use real monitors when you can)
 
@@ -83,6 +85,7 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | NVIDIA-only system, or high performance mode | `hwdec` is `nvdec` or `nvdec-copy` |
 | Sound; same wallpaper on two displays; mute when another app plays | One sound source; no self-mute |
 | Rotation with and without a playlist | Changes at the chosen interval |
+| A playlist and interval of its own on each display, **Next** on one, **Off (Manual)** | Each display follows its own; **Off** never changes |
 | Ctrl+Alt+P, M, N (GNOME 48+) | Confirmation from GNOME, then they work |
 | Tray menu; close window; quit | Wallpaper keeps running after close; quit stops it |
 | Start at login, reboot | App starts in the tray with the saved wallpaper |

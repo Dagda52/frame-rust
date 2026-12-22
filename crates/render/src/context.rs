@@ -23,6 +23,10 @@ pub enum Dx12PresentationMode {
     DirectCompositionVisual,
     /// Traditional DXGI swapchain bound directly to the HWND (`CreateSwapChainForHwnd`).
     HwndSwapchain,
+    /// Legacy D3D11 Blt-model swapchain (`DXGI_SWAP_EFFECT_DISCARD`) sharing frames zero-copy
+    /// from D3D12 (`--presentation blt`). Always copies through DWM's redirection surface and can
+    /// never promote to DirectFlip / Independent Flip (issue #30 workaround for Windows 10 NVIDIA).
+    BltSwapchain,
 }
 
 /// GPU adapter power preference.
@@ -106,7 +110,9 @@ impl GpuContext {
             Dx12PresentationMode::DirectCompositionVisual => {
                 wgpu::Dx12SwapchainKind::DxgiFromVisual
             }
-            Dx12PresentationMode::HwndSwapchain => wgpu::Dx12SwapchainKind::DxgiFromHwnd,
+            Dx12PresentationMode::HwndSwapchain | Dx12PresentationMode::BltSwapchain => {
+                wgpu::Dx12SwapchainKind::DxgiFromHwnd
+            }
         };
 
         let mut backend_options = wgpu::BackendOptions::default();
@@ -217,7 +223,12 @@ impl GpuContext {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("frame-rust-device"),
             required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits {
+                // Effects passing a neighbourhood of UVs (outlines, oscilloscopes) need more
+                // varyings than the downlevel default allows.
+                max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+            },
             default_queue: wgpu::QueueDescriptor {
                 label: Some("frame-rust-queue"),
             },

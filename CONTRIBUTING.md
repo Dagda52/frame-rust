@@ -26,7 +26,8 @@ On Linux, `cargo xtask ci` runs Clippy and tests for the supported packages usin
 
 ## Important Rules
 
-- **Clean-room implementations only:** Do not copy or port code from GPL-licensed projects (such as `linux-wallpaperengine`) or disassemble/patch third-party binaries. `frame-rust` is dual-licensed under `MIT OR Apache-2.0`.
+- **License (`GPL-3.0-only`):** `frame-rust` is licensed under the GNU General Public License v3.0 (`GPL-3.0-only`). By submitting a pull request, you agree that your contributions will be licensed under `GPL-3.0-only`.
+- **Clean-room implementations only:** Write implementations independently from format notes and documentation rather than copying third-party code verbatim or disassembling/patching proprietary binaries.
 - **No copyrighted assets:** Never commit Wallpaper Engine assets, default shaders, Workshop wallpapers, or proprietary SDK binaries to git. Keep local test fixtures inside gitignored directories.
 - **Unsafe & Win32 hygiene:** Every `unsafe` block must include a `// SAFETY:` comment explaining its invariants (enforced by Clippy). Wrap Win32/COM handles in RAII types with `Drop`.
 - **Keep PRs focused:** One fix or feature per PR makes review much faster. For visual or UI changes, include a before/after screenshot if possible.

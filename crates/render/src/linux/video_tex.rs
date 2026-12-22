@@ -130,6 +130,9 @@ impl VideoTexturePlayer {
         if mp4_bytes.len() < 16 {
             return Err("MP4 buffer too small".to_string());
         }
+        // A video larger than the GPU limit is reduced to it.
+        let limit = gpu.device().limits().max_texture_dimension_2d;
+        let max_dim = Some(max_dim.map_or(limit, |max| max.min(limit)));
         let lib = library()?;
         let source = SoftwareVideo::buffer(mp4_bytes).map_err(|e| e.to_string())?;
         let settings = Settings {

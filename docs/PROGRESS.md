@@ -1,7 +1,9 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.3.1` Released** — Fixed scaled `composelayer` black screen (#4) and alpha-weighted hardware blend modes (`screen`/`multiply`/`lighten`/`darken`, #5), local video preview thumbnails (#2), persistent global Default Display (#3), deep CPU/GPU/RAM optimization pass, native Live2D Cubism 3/4/5 support, UI/tray polish, and pinned/attested release pipeline (`main`).
+- **`v2.5.2` Hotfix** — Fixed in-app auto-updater misdetecting `%LOCALAPPDATA%\Programs\frame-rust` MSI installs as portable builds (which caused "Download & Install" to open GitHub instead of downloading), stripped UTF-8 BOM from `SHA256SUMS.txt` parsing, trimmed WinHTTP redirect header NULs, raised download limit to 128 MiB, and exposed `isPortableInstall` so portable builds cleanly show "Open Download Page".
+- **`v2.5.1` Release** — Restored low-power `bilinear` + `dither-depth=no` default video scaling (~3× lower iGPU 3D load, reserving `spline36`/`mitchell` for the `Ultra` preset or `--hq-scaling`, `#82`), DX12 crash fix on Unicode/CJK layer names (`#81`), Inspector & context-menu Delete/Remove/Hide wallpaper button with restore in Settings (`#77`), independent per-display playlists & rotation timers (`#78`), and `GPL-3.0-only` relicensing (`ADR-025`, Discussion `#47`).
+- **`v2.5.0` Release** — Static Windows desktop wallpaper & lock screen still sync with backup/restore (`#57`), per-wallpaper color & tone controls (saturation, hue, brightness, contrast, gamma — `#11`), native low-power `wgpu` Now Playing / Music wallpaper (`#58`), zero-copy D3D11→D3D12 embedded `.tex` video decode on the drawing GPU (`#70`), zero-copy D3D11 Blt-model presentation (`--presentation blt`, `#30`), full-resolution static texture preservation (`#20`), non-uniform particle sprite scaling & missing-texture attenuation (`#50`), MotionBGs & Wallsflow Discover sources (`#52`), Turkish (`tr`) localization (`#48`), updated Simplified Chinese (`zh-CN`) localization (`#69`), Workshop shader/effect/particle/audio parity fixes (`#49`, `#53`–`#56`, `#59`–`#67`, `#71`), and `mpv` `stop-screensaver=no` display-sleep fix.
 
 ## Completed
   - **Native Live2D Cubism 3/4/5 Support (`crates/render/src/live2d.rs`, `crates/scene/src/{project,library}.rs`, `crates/tools/src/{live2d,main,phase5}.rs`, `crates/ui/src/{ipc,window,app}.rs`, `crates/ui/assets/{app.js,index.html}`)**:
@@ -219,6 +221,8 @@
 - **Linux port: memory use**:
   - Workers: only Mesa's EGL driver on hybrid laptops in low-power mode, mpv's built-in scripts off, one VA-API frame thread, large buffers returned to the kernel. The manager window returns thumbnail decode buffers.
   - Private memory on the laptop above (headless GNOME, before to after): 4K HEVC 154 to 83 MB, 1080p H.264 79 to 46 MB, still image 89 to 69 MB, first opening of the manager 290 to 172 MB; frame rate unchanged. Not measured: AMD, NVDEC, real monitors, load time.
+- **Linux port: upstream v2.5.1**:
+  - Per-display playlists, the color controls, the scaling quality and hiding wallpapers work on Linux. A display with its own playlist also rotates while another display is the default. The switches for the static Windows desktop and lock screen picture are hidden on Linux.
 
 ## Next Up
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.

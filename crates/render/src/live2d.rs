@@ -11,15 +11,16 @@
 //!   smooth fade-in/fade-out idle motion scheduling, and tap hit-area reactions
 //! - Subtle radial studio backdrop or optional user-selected background image.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use frame_scene::{MAX_ASSET_BYTES, read_file};
 use mocari::ModelRuntime;
 use mocari::animation::{Breath, BreathParameter, EyeBlink, LookAt, ModelAnimator};
-use mocari::assets::{RuntimeModel, load_model_runtime};
+use mocari::assets::{RuntimeModel, load_model_runtime_from_source};
 use mocari::json::{Motion3, Pose3};
 use mocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
-use mocari::motion::{MotionPlayer, MotionPriority, load_motion};
+use mocari::motion::{MotionPlayer, MotionPriority};
 use mocari::render::common::{
     DrawableInfo, DrawableVertex, draw_order_indices, encode_indices, encode_vertices_from_drawable,
 };
@@ -458,7 +459,9 @@ impl Live2DRenderer {
         clear_color: [f32; 3],
         bg_image_path: Option<&Path>,
     ) -> Result<Self> {
-        let model = load_model_runtime(model3_path).map_err(|e| {
+        let model_dir = model3_path.parent().unwrap_or(Path::new(""));
+        let read = |path: &Path| read_model_file(model_dir, path);
+        let model = load_model_runtime_from_source(model3_path, &read).map_err(|e| {
             RenderError::ShaderCompile(format!(
                 "Failed to load Live2D model `{}`: {e}",
                 model3_path.display()
@@ -571,8 +574,17 @@ impl Live2DRenderer {
             ],
         });
         let (bg_tex_w, bg_tex_h, bg_pixels, bg_image_size) = match bg_image_path
-            .and_then(|p| image::open(p).ok())
-            .map(|img| img.to_rgba8())
+            .and_then(open_image)
+            .map(|img| {
+                // The GPU API ends the process when a larger texture is created.
+                let limit = device.limits().max_texture_dimension_2d;
+                if img.width().max(img.height()) > limit {
+                    img.resize(limit, limit, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                }
+            })
+            .map(image::DynamicImage::into_rgba8)
         {
             Some(rgba) => {
                 let (w, h) = (rgba.width().max(1), rgba.height().max(1));
@@ -754,7 +766,14 @@ impl Live2DRenderer {
 
         // Upload model textures
         let mut textures = Vec::with_capacity(model.textures().len());
+        let limit = device.limits().max_texture_dimension_2d;
         for (idx, decoded) in model.textures().iter().enumerate() {
+            let (width, height) = (decoded.width(), decoded.height());
+            if width == 0 || height == 0 || width.max(height) > limit {
+                return Err(RenderError::TextureUpload(format!(
+                    "Live2D texture {idx} is {width}x{height}; the GPU takes 1 to {limit}"
+                )));
+            }
             let size = wgpu::Extent3d {
                 width: decoded.width().max(1),
                 height: decoded.height().max(1),
@@ -1717,7 +1736,7 @@ fn collect_pose_part_indices(model: &RuntimeModel) -> Vec<usize> {
     else {
         return indices;
     };
-    let Ok(src) = std::fs::read_to_string(model_dir.join(pose_file)) else {
+    let Some(src) = read_model_text(model_dir, pose_file) else {
         return indices;
     };
     let Ok(pose) = Pose3::from_json_str(&src) else {
@@ -1742,6 +1761,32 @@ fn collect_pose_part_indices(model: &RuntimeModel) -> Vec<usize> {
     indices
 }
 
+fn open_image(path: &Path) -> Option<image::DynamicImage> {
+    let bytes = read_file(path, MAX_ASSET_BYTES).ok()?;
+    // TGA is only known by its extension.
+    image::load_from_memory(&bytes).ok().or_else(|| {
+        let format = image::ImageFormat::from_path(path).ok()?;
+        image::load_from_memory_with_format(&bytes, format).ok()
+    })
+}
+
+/// Reads a file of the model in `model_dir`. Real models only refer to files in their own folder,
+/// so absolute paths and `..` are refused.
+fn read_model_file(model_dir: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    let is_inside = path.strip_prefix(model_dir).is_ok_and(|rel| {
+        rel.components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    });
+    if !is_inside {
+        return Err(std::io::Error::other("outside the model folder"));
+    }
+    read_file(path, MAX_ASSET_BYTES)
+}
+
+fn read_model_text(model_dir: &Path, name: &str) -> Option<String> {
+    String::from_utf8(read_model_file(model_dir, &model_dir.join(name)).ok()?).ok()
+}
+
 /// Preloads `"Idle"` and interactive tap motions declared in `.model3.json`.
 fn preload_model_motions(model: &RuntimeModel) -> (Vec<PreloadedMotion>, Vec<PreloadedMotion>) {
     let mut idle = Vec::new();
@@ -1753,8 +1798,9 @@ fn preload_model_motions(model: &RuntimeModel) -> (Vec<PreloadedMotion>, Vec<Pre
     for (group, refs) in model.runtime().model().motions() {
         let is_idle = group.eq_ignore_ascii_case("idle");
         for mref in refs {
-            let path = model_dir.join(mref.file());
-            let Ok(motion) = load_motion(&path) else {
+            let Some(motion) = read_model_text(model_dir, mref.file())
+                .and_then(|src| Motion3::from_json_str(&src).ok())
+            else {
                 continue;
             };
             let entry = PreloadedMotion {
@@ -2279,6 +2325,23 @@ fn pack_f32_32(floats: &[f32; 32]) -> [u8; 128] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_only_reads_files_of_its_own_folder() {
+        let dir = std::env::temp_dir().join(format!("frame-live2d-{}", std::process::id()));
+        let model = dir.join("model");
+        std::fs::create_dir_all(model.join("motions")).unwrap();
+        std::fs::write(model.join("motions/a.json"), "in").unwrap();
+        std::fs::write(dir.join("secret.json"), "out").unwrap();
+        let read = |name: &str| read_model_text(&model, name);
+        assert_eq!(read("motions/a.json").as_deref(), Some("in"));
+        assert_eq!(read("./motions/a.json").as_deref(), Some("in"));
+        assert_eq!(read("../secret.json"), None);
+        assert_eq!(read("motions/../../secret.json"), None);
+        assert_eq!(read(&dir.join("secret.json").to_string_lossy()), None);
+        assert_eq!(read("motions"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn parse_bg_color_handles_valid_and_invalid_strings() {

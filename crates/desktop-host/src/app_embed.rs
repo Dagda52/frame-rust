@@ -18,12 +18,12 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_CLOSE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetPropW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, RemovePropW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetParent,
+    SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -101,6 +101,27 @@ impl Drop for JobObjectGuard {
     }
 }
 
+// Cooperative pause protocol: the child owns the capability property and polls the host state.
+// Values are scalar markers, never dereferenced or closed as handles.
+const COOPERATIVE_PAUSE: PCWSTR = windows::core::w!("FrameRust.CooperativePause.v1");
+const PAUSE_STATE: PCWSTR = windows::core::w!("FrameRust.PauseState.v1");
+
+fn try_cooperative_pause(hwnd: HWND, paused: bool) -> bool {
+    // SAFETY: hwnd is a discovered window; OS validates it. The property value is a marker.
+    unsafe {
+        if GetPropW(hwnd, COOPERATIVE_PAUSE).0 as usize != 1 {
+            return false;
+        }
+        let state = if paused { 2_usize } else { 1_usize };
+        SetPropW(
+            hwnd,
+            PAUSE_STATE,
+            Some(HANDLE(std::ptr::without_provenance_mut(state))),
+        )
+        .is_ok()
+    }
+}
+
 /// Manages one external Application wallpaper process embedded inside a [`WallpaperWindow`].
 pub struct EmbeddedAppWallpaper {
     _job: JobObjectGuard,
@@ -109,6 +130,7 @@ pub struct EmbeddedAppWallpaper {
     width: u32,
     height: u32,
     paused: bool,
+    cooperative_pause: bool,
 }
 
 impl EmbeddedAppWallpaper {
@@ -150,6 +172,7 @@ impl EmbeddedAppWallpaper {
         let width = bounds.width().max(1);
         let height = bounds.height().max(1);
         reparent_window_into_host(child_hwnd, host_window.hwnd(), width, height)?;
+        let cooperative_pause = try_cooperative_pause(child_hwnd, false);
 
         Ok(Self {
             _job: job,
@@ -158,6 +181,7 @@ impl EmbeddedAppWallpaper {
             width,
             height,
             paused: false,
+            cooperative_pause,
         })
     }
 
@@ -205,7 +229,8 @@ impl EmbeddedAppWallpaper {
         }
     }
 
-    /// Updates pause visibility state (`ShowWindow(SW_HIDE / SW_SHOWNOACTIVATE)`).
+    /// Cooperatively pause supported children without hiding their last presented frame.
+    /// Legacy children retain the visibility-based fallback.
     ///
     /// Note: Intentionally avoids `NtSuspendProcess` because suspending arbitrary Win32 GUI
     /// message loops can stall desktop-wide `SendMessage` broadcasts (`WM_SETTINGCHANGE`, etc.).
@@ -214,6 +239,17 @@ impl EmbeddedAppWallpaper {
             return;
         }
         self.paused = paused;
+        if self.cooperative_pause {
+            if try_cooperative_pause(self.child_hwnd, paused) {
+                return;
+            }
+            // If negotiation fails (e.g. stale HWND), fall back to the existing behavior.
+            self.cooperative_pause = false;
+            // SAFETY: this removes only the host-owned scalar state property.
+            unsafe {
+                let _ = RemovePropW(self.child_hwnd, PAUSE_STATE);
+            }
+        }
         // SAFETY: `ShowWindow` safely toggles visibility without stealing focus.
         unsafe {
             let _ = ShowWindow(
@@ -368,6 +404,47 @@ fn wait_for_process_main_window(pid: u32, child: &mut Child, timeout: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooperative_pause_negotiates_and_updates_state() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE,
+        };
+        // SAFETY: create a message-only HWND using the built-in STATIC class; no visible UI.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_CHILD,
+                0,
+                0,
+                1,
+                1,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .expect("create test HWND");
+            assert!(!try_cooperative_pause(hwnd, true));
+            SetPropW(
+                hwnd,
+                COOPERATIVE_PAUSE,
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
+            )
+            .expect("register capability");
+            assert!(try_cooperative_pause(hwnd, false));
+            assert_eq!(GetPropW(hwnd, PAUSE_STATE).0 as usize, 1);
+            assert!(try_cooperative_pause(hwnd, true));
+            assert_eq!(GetPropW(hwnd, PAUSE_STATE).0 as usize, 2);
+            assert!(try_cooperative_pause(hwnd, false));
+            assert_eq!(GetPropW(hwnd, PAUSE_STATE).0 as usize, 1);
+            let _ = RemovePropW(hwnd, COOPERATIVE_PAUSE);
+            let _ = RemovePropW(hwnd, PAUSE_STATE);
+            DestroyWindow(hwnd).expect("destroy test HWND");
+        }
+    }
 
     #[test]
     fn job_object_kill_on_close_creates_and_drops_cleanly() {

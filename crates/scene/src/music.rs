@@ -77,11 +77,10 @@ pub fn is_music_wallpaper_dir(path: &Path) -> bool {
         return false;
     };
     // A regular file of a few bytes; anything else is not ours.
-    fs::metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() < 4096)
-        && fs::read(&manifest)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| v["kind"] == "now_playing")
+    crate::read_file(&manifest, 4096)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v["kind"] == "now_playing")
 }
 
 #[cfg(test)]

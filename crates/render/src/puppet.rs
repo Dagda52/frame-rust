@@ -826,7 +826,7 @@ fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 }
 
 /// Column-major 4×4 matrix inverse via Gauss-Jordan elimination with partial pivoting.
-fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
     let mut aug = [[0.0f64; 8]; 4];
     for r in 0..4 {
         for c in 0..4 {

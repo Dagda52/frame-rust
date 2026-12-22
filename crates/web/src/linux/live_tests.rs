@@ -75,6 +75,7 @@ fn view(root: &Path, allow_web_redirects: bool) -> WebWallpaperView {
         render_scale_percent: 100,
         high_perf_gpu: false,
         dpi_scale: 1.0,
+        css_filter: None,
     };
     WebWallpaperView::build_for_monitor(&target, config).expect("view")
 }

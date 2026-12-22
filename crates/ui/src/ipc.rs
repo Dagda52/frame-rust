@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
-    AppRule, AppSettings, ComboOption, LibraryScanResult, MusicWallpaperConfig, NamedPlaylist,
-    ProjectProperty, WallpaperLibraryEntry, WallpaperType, is_inside_relative,
-    normalize_wallpaper_key,
+    AppRule, AppSettings, ComboOption, LibraryScanResult, MonitorPlaylistConfig,
+    MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperType,
+    is_inside_relative, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,7 +89,8 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
-    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`) and playback speed (`0.25..=2.0`).
+    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`), playback speed
+    /// (`0.25..=2.0`), and optional color/tone adjustments (#11).
     SaveWallpaperDisplay {
         /// Wallpaper directory or file path.
         path: String,
@@ -97,6 +98,21 @@ pub enum UiRequest {
         alignment: String,
         /// Playback / animation speed multiplier (`0.25..=2.0`).
         playback_speed: f32,
+        /// Color saturation multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        saturation: Option<f32>,
+        /// Hue rotation in degrees (`-180.0..=180.0`, default `0.0`).
+        #[serde(default)]
+        hue: Option<f32>,
+        /// Brightness multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        brightness: Option<f32>,
+        /// Contrast multiplier (`0.0..=2.0`, default `1.0`).
+        #[serde(default)]
+        contrast: Option<f32>,
+        /// Gamma exponent (`0.25..=2.5`, default `1.0`).
+        #[serde(default)]
+        gamma: Option<f32>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -125,11 +141,36 @@ pub enum UiRequest {
     },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
+    /// Advance only a single display to the next wallpaper from its assigned playlist (#78).
+    NextWallpaperForMonitor {
+        /// Display device name (e.g. `\\.\DISPLAY1`) or `"default"`.
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+    },
+    /// Assign or clear a per-display playlist and/or rotation interval override (#78).
+    SetMonitorPlaylist {
+        /// Display device name (e.g. `\\.\DISPLAY1`).
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+        /// Named playlist ID, `"__all__"`, `"__off__"`, or `None` to inherit global.
+        #[serde(default, rename = "playlistId", alias = "playlist_id")]
+        playlist_id: Option<String>,
+        /// Optional auto-cycle interval in minutes (`None` = inherit global, `Some(0)` = off).
+        #[serde(default, rename = "intervalMinutes", alias = "interval_minutes")]
+        interval_minutes: Option<u32>,
+    },
     /// Safely delete a downloaded external or catalog wallpaper from `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\`.
     DeleteDownloadedWallpaper {
         /// Managed wallpaper directory path on disk.
         path: String,
     },
+    /// Hide a scanned/Workshop wallpaper from the Installed library without deleting files on disk (#77).
+    HideWallpaper {
+        /// Wallpaper directory or file path.
+        path: String,
+    },
+    /// Restore all user-hidden library wallpapers (#77).
+    RestoreHiddenWallpapers,
     /// Import one or more files or folders dropped onto the `frame-ui` window via Drag & Drop.
     ImportDroppedPaths {
         /// Absolute Windows paths dropped by the user.
@@ -197,6 +238,12 @@ pub enum UiRequest {
         /// Let web wallpapers redirect to `https://` websites (Linux only; absent elsewhere).
         #[serde(default)]
         allow_web_redirects: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
         /// Automatically check GitHub Releases for updates on startup.
         #[serde(default)]
         check_for_updates: Option<bool>,
@@ -258,6 +305,12 @@ pub enum UiRequest {
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         #[serde(default)]
         start_with_windows: Option<bool>,
+        /// Match static Windows desktop wallpaper to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_wallpaper: Option<bool>,
+        /// Match Windows lock screen image to a still of the active live wallpaper.
+        #[serde(default)]
+        sync_windows_lockscreen: Option<bool>,
     },
     /// Immediately toggle Windows startup (`HKCU\...\Run`) and persist `start_with_windows`.
     SetAutostart {
@@ -499,6 +552,8 @@ pub struct UiStateSnapshot {
     pub we_installed: bool,
     /// SteamCMD state: `"missing"`, `"login"`, or `"ready"`.
     pub steamcmd: &'static str,
+    /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
+    pub is_portable_install: bool,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
@@ -598,6 +653,16 @@ pub struct UiWallpaperItem {
     pub alignment: String,
     /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
     pub playback_speed: f32,
+    /// Per-wallpaper color saturation multiplier (`0.0..=2.0`, default `1.0`).
+    pub saturation: f32,
+    /// Per-wallpaper hue shift in degrees (`-180.0..=180.0`, default `0.0`).
+    pub hue: f32,
+    /// Per-wallpaper brightness multiplier (`0.0..=2.0`, default `1.0`).
+    pub brightness: f32,
+    /// Per-wallpaper contrast multiplier (`0.0..=2.0`, default `1.0`).
+    pub contrast: f32,
+    /// Per-wallpaper gamma exponent (`0.25..=2.5`, default `1.0`).
+    pub gamma: f32,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -752,6 +817,10 @@ pub struct UiSettingsDto {
     pub playlists: Vec<NamedPlaylist>,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
+    /// Optional per-display playlist and interval overrides (#78).
+    pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
+    /// Number of wallpapers currently hidden from the Installed library (#77).
+    pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
     /// Web wallpapers may redirect to `https://` websites (read by the Linux web host only).
@@ -760,6 +829,10 @@ pub struct UiSettingsDto {
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
+    /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
+    pub sync_windows_wallpaper: bool,
+    /// Match Windows lock screen image to a still of the active live wallpaper (#57).
+    pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer versions on startup.
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -807,10 +880,14 @@ impl From<&AppSettings> for UiSettingsDto {
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
+            monitor_playlists: s.monitor_playlists.clone(),
+            hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
             allow_web_redirects: s.allow_web_redirects,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
+            sync_windows_wallpaper: s.sync_windows_wallpaper,
+            sync_windows_lockscreen: s.sync_windows_lockscreen,
             check_for_updates: s.check_for_updates,
             onboarding_completed: s.onboarding_completed,
             workshop_notice_dismissed: s.workshop_notice_dismissed,
@@ -843,6 +920,9 @@ pub fn build_library_items(
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in &scan.entries {
+        if settings.is_hidden(&entry.dir) {
+            continue;
+        }
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
         let fallback_video = (entry.preview_path.is_none()
@@ -874,7 +954,7 @@ pub fn build_library_items(
     }
 
     for imp in &settings.imported_wallpapers {
-        if !imp.exists() {
+        if !imp.exists() || settings.is_hidden(imp) {
             continue;
         }
         let norm_key = normalize_wallpaper_key(imp);
@@ -1065,6 +1145,11 @@ fn imported_path_to_ui(
             audio_volume: settings.audio_override_for_path(path).volume,
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
+            saturation: disp.saturation,
+            hue: disp.hue,
+            brightness: disp.brightness,
+            contrast: disp.contrast,
+            gamma: disp.gamma,
         });
     }
 
@@ -1144,6 +1229,11 @@ fn imported_path_to_ui(
         audio_volume: settings.audio_override_for_path(path).volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        saturation: disp.saturation,
+        hue: disp.hue,
+        brightness: disp.brightness,
+        contrast: disp.contrast,
+        gamma: disp.gamma,
     })
 }
 
@@ -1207,6 +1297,11 @@ fn wallpaper_entry_to_ui(
         audio_volume: audio_ov.volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        saturation: disp.saturation,
+        hue: disp.hue,
+        brightness: disp.brightness,
+        contrast: disp.contrast,
+        gamma: disp.gamma,
     }
 }
 

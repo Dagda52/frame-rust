@@ -26,6 +26,9 @@ mod linux;
 pub mod protocol;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "linux/static_wallpaper.rs")]
+pub mod static_wallpaper;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod steamcmd;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod supervisor;

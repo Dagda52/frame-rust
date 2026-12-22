@@ -58,8 +58,7 @@ if ($needsFetch) {
 Copy-Item "$TargetDir\release\frame-ui.exe" "$stage\frame-rust.exe"
 Copy-Item "$TargetDir\release\frame-tools.exe" "$stage\bin\frame-tools.exe"
 Copy-Item $mpvDll "$stage\bin\libmpv-2.dll"
-Copy-Item "LICENSE-MIT" "$stage\LICENSE-MIT"
-Copy-Item "LICENSE-APACHE" "$stage\LICENSE-APACHE"
+Copy-Item "LICENSE" "$stage\LICENSE"
 Copy-Item "THIRD_PARTY_NOTICES.txt" "$stage\THIRD_PARTY_NOTICES.txt"
 
 $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"

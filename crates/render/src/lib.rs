@@ -5,7 +5,10 @@ pub mod animated_color;
 pub mod assets;
 pub mod compare;
 pub mod context;
+#[cfg(windows)]
+mod d3d11_blt;
 pub mod error;
+mod hlsl_implicit;
 pub mod live2d;
 pub mod music;
 pub mod music_palette;
@@ -42,7 +45,8 @@ pub use music::{
 };
 pub use particles::ParticleLayer;
 pub use scene_renderer::{
-    SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+    ColorAdjustments, SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig,
+    SceneRenderer,
 };
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;
