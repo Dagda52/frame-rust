@@ -217,7 +217,12 @@ impl GpuContext {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("frame-rust-device"),
             required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits {
+                // Effects passing a neighbourhood of UVs (outlines, oscilloscopes) need more
+                // varyings than the downlevel default allows.
+                max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+            },
             default_queue: wgpu::QueueDescriptor {
                 label: Some("frame-rust-queue"),
             },

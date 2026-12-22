@@ -6,6 +6,7 @@ pub mod assets;
 pub mod compare;
 pub mod context;
 pub mod error;
+mod hlsl_implicit;
 pub mod live2d;
 pub mod particles;
 pub mod puppet;
