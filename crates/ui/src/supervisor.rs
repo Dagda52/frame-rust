@@ -1002,8 +1002,11 @@ impl WallpaperSupervisor {
             let r = &mut self.retiring[idx];
             let gone = |key: &str| self.workers.get(key).is_none_or(|s| s.child.is_none());
             let replacement_gone = r.heirs.is_empty() && gone(&r.monitor_key);
+            let split = !r.heirs.is_empty();
+            // An heir given another wallpaper before it painted never signals; the one after it did.
+            r.heirs.retain(|(key, _)| !ready_keys.contains(key));
             // Every heir has to be done: painted, or no longer running.
-            let heirs_ready = !r.heirs.is_empty()
+            let heirs_ready = split
                 && r.heirs.iter().all(|(key, event)| {
                     gone(key) || event.as_ref().is_some_and(OwnedNamedEvent::is_signaled)
                 });
@@ -1684,6 +1687,39 @@ mod tests {
         sup.apply_with_monitors("D3", "/c".into(), None, &settings, &three())
             .expect("apply D3");
         assert!(retiring_keys(&sup).contains(&"default"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_split_waits_for_the_newest_wallpaper_of_each_display() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.workers.get_mut("default").expect("slot").child = Some(idle_child());
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        for key in ["D1", "D2", "D3"] {
+            sup.workers.get_mut(key).expect("slot").child = Some(idle_child());
+        }
+        sup.apply_with_monitors("D2", "/c".into(), None, &settings, &three())
+            .expect("apply D2 again");
+        sup.workers.get_mut("D2").expect("slot").child = Some(idle_child());
+        let name =
+            |key: &str| format!("Local\\frame-rust-test-newest-{}-{key}", std::process::id());
+        for r in &mut sup.retiring {
+            if r.heirs.is_empty() {
+                r.ready_event = OwnedNamedEvent::create(&name("D2"));
+            }
+            for (key, event) in &mut r.heirs {
+                // The first worker of D2 was displaced before it painted.
+                let owner = if key == "D2" { "gone" } else { key.as_str() };
+                *event = OwnedNamedEvent::create(&name(owner));
+            }
+        }
+        for key in ["D2", "D1", "D3"] {
+            assert!(retiring_keys(&sup).contains(&"default"));
+            frame_desktop_host::signal_named_event(&name(key));
+            sup.poll_retiring();
+        }
+        assert!(sup.retiring.is_empty());
     }
 
     #[cfg(target_os = "linux")]
