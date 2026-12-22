@@ -37,8 +37,8 @@ use crate::texture::GpuTexture;
 use crate::timeline::{TimelineMode, TimelineTrack};
 use crate::video_tex::VideoTexturePlayer;
 use crate::we_shader::{
-    ReflectedUniform, TranslatedShader, extract_sampler_annotations, shader_module_label,
-    translate_we_shader_pair,
+    ReflectedUniform, SamplerAnnotation, TranslatedShader, extract_sampler_annotations,
+    shader_module_label, translate_we_shader_pair,
 };
 
 /// Internal off-screen render target format for ping-pong and FBO passes.
@@ -1334,6 +1334,40 @@ struct LayerScripts {
     text: Option<ScriptedString>,
     /// `(rig_layer_index, scripted_blend)` overrides for puppet `animationlayers[].blend`.
     puppet_blends: Vec<(usize, ScriptedF32)>,
+    /// Scripted `animationlayers[].rate`.
+    puppet_rates: Vec<ScriptedRate>,
+}
+
+/// Playback speed of a puppet animation layer, driven by a script (dances that follow the music).
+struct ScriptedRate {
+    rig_layer: usize,
+    script: ScriptedF32,
+    /// `(scene time, playback position)` at the last step.
+    position: Cell<Option<(f32, f32)>>,
+}
+
+impl LayerScripts {
+    /// Runs the speed scripts and advances their animations.
+    fn step_puppet_rates(
+        &self,
+        rig: Option<&PuppetRig>,
+        se: &mut SceneScriptEngine,
+        time_sec: f32,
+    ) {
+        let Some(rig) = rig else {
+            return;
+        };
+        for rate in &self.puppet_rates {
+            let speed = se.update_f32(rate.script.handle, rate.script.current.get());
+            rate.script.current.set(speed);
+            let position = match rate.position.get() {
+                Some((last, position)) => position + (time_sec - last).max(0.0) * speed,
+                None => time_sec * speed,
+            };
+            rate.position.set(Some((time_sec, position)));
+            rig.set_layer_time(rate.rig_layer, position);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2347,7 +2381,9 @@ impl SceneRenderer {
             let initial_visible = composite_source.is_some()
                 || (visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props));
             let can_become_visible = obj_can_become_visible(obj);
-            if !initial_visible {
+            // Groups and "code" layers draw nothing, but their scripts feed the other layers.
+            let is_code_only = obj.kind() == SceneObjectKind::Other && obj_has_any_script(obj);
+            if !initial_visible || is_code_only {
                 let keep_drawable = (has_dynamic_layer_scripts || can_become_visible)
                     && matches!(
                         obj.kind(),
@@ -3933,6 +3969,12 @@ impl SceneRenderer {
 
                 let mut puppet_mat = mat_pass.clone();
                 puppet_mat.cullmode = Some("nocull".to_string());
+                if puppet_effect_output_rt.is_some() {
+                    // The base pass already lit the image before its effects.
+                    for combo in ["LIGHTING", "REFLECTION"] {
+                        puppet_mat.combos.insert(combo.to_string(), Value::from(0));
+                    }
+                }
                 if let Some(ref r) = rig {
                     puppet_mat
                         .combos
@@ -5256,6 +5298,8 @@ impl SceneRenderer {
                         let v = se.update_f32(s.handle, s.current.get());
                         s.current.set(v);
                     }
+                    m3d.scripts
+                        .step_puppet_rates(m3d.puppet_rig.as_ref(), se, time_sec);
                 }
                 SceneNode::Image(layer) => {
                     if let Some(s) = &layer.scripts.visible {
@@ -5296,6 +5340,9 @@ impl SceneRenderer {
                         let v = se.update_f32(s.handle, s.current.get());
                         s.current.set(v);
                     }
+                    layer
+                        .scripts
+                        .step_puppet_rates(layer.puppet_rig.as_ref(), se, time_sec);
                     if let Some(s) = &layer.scripts.text
                         && let Some((_, rt)) = &layer.text_source
                     {
@@ -8540,42 +8587,47 @@ fn compile_layer_scripts(
             let Some(anim_obj) = obj.animationlayers.get(src_idx).and_then(Value::as_object) else {
                 continue;
             };
-            let Some(blend_obj) = anim_obj.get("blend").and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(src) = blend_obj.get("script").and_then(Value::as_str) else {
-                continue;
-            };
-            let sp = blend_obj.get("scriptproperties");
-            let base = blend_obj
-                .get("value")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0) as f32;
             let anim_name = anim_obj
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("anim");
-            if let Some(se) = ensure_script_engine(engine, canvas_size, user_props, all_objects) {
+            for key in ["blend", "rate"] {
+                let Some(bound) = anim_obj.get(key).and_then(Value::as_object) else {
+                    continue;
+                };
+                let Some(src) = bound.get("script").and_then(Value::as_str) else {
+                    continue;
+                };
+                let base = bound.get("value").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let Some(se) = ensure_script_engine(engine, canvas_size, user_props, all_objects)
+                else {
+                    continue;
+                };
                 match se.compile_property(
-                    &format!("{}.{anim_name}.blend", obj.name),
+                    &format!("{}.{anim_name}.{key}", obj.name),
                     src,
-                    sp,
+                    bound.get("scriptproperties"),
                     user_props,
                     &ScriptValue::Float(base),
                     &layer_info,
                 ) {
                     Ok((handle, init_val)) => {
-                        let init_f = match init_val {
-                            ScriptValue::Float(v) => v,
-                            _ => base,
+                        let script = ScriptedF32 {
+                            handle,
+                            current: Cell::new(match init_val {
+                                ScriptValue::Float(v) => v,
+                                _ => base,
+                            }),
                         };
-                        out.puppet_blends.push((
-                            rig_idx,
-                            ScriptedF32 {
-                                handle,
-                                current: Cell::new(init_f),
-                            },
-                        ));
+                        if key == "blend" {
+                            out.puppet_blends.push((rig_idx, script));
+                        } else {
+                            out.puppet_rates.push(ScriptedRate {
+                                rig_layer: rig_idx,
+                                script,
+                                position: Cell::new(None),
+                            });
+                        }
                         stats.scripts_loaded += 1;
                     }
                     Err(err) => tracing::warn!("{err}"),
@@ -9543,8 +9595,9 @@ fn compile_material_pass(
     fallback_white: &Arc<GpuTexture>,
     stats: &mut LoadStats,
 ) -> Result<CompiledPass> {
+    let is_offscreen = matches!(pass_target, PassTarget::Offscreen(_));
     let (vs_meta, fs_meta, used_we_shader, uses_mvp) =
-        compile_pass_shader_pair(mat_pass, assets, user_props)?;
+        compile_pass_shader_pair(mat_pass, assets, user_props, &layer_textures, is_offscreen)?;
     if used_we_shader {
         stats.we_shaders_compiled += 1;
     } else {
@@ -9826,6 +9879,7 @@ fn create_shadow_map_pass(
         texture_size: (atlas_dim, atlas_dim),
         image_size: (atlas_dim, atlas_dim),
         natural_size: (atlas_dim, atlas_dim),
+        flags: 0,
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -9997,6 +10051,7 @@ fn create_ssao_pass(
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba16Float,
@@ -11527,16 +11582,49 @@ fn create_stage_bind_group_with_layout(
     })
 }
 
+/// First of the four `.tex` flags that mark the painted channels of a packed mask.
+const TEX_FLAG_FIRST_COMPONENT: u32 = 1 << 20;
+
+/// Turns on the shader macros of the texture slots a material fills. Packed masks (metallic,
+/// roughness, reflection, emissive) only enable the channels marked as painted in the `.tex`.
+fn enable_texture_combos(
+    combos: &mut BTreeMap<String, i64>,
+    annotations: &[SamplerAnnotation],
+    slots: &[Option<String>],
+    texture_flags: &[u32],
+) {
+    for annotation in annotations {
+        let is_bound = slots
+            .get(annotation.slot)
+            .is_some_and(|t| t.as_deref().is_some_and(|name| !name.is_empty()));
+        if !is_bound || !annotation.is_enabled(combos) {
+            continue;
+        }
+        if let Some(name) = &annotation.combo_name {
+            combos.entry(name.to_ascii_uppercase()).or_insert(1);
+        }
+        let flags = texture_flags.get(annotation.slot).copied().unwrap_or(0);
+        for (channel, name) in annotation.component_combos.iter().take(4).enumerate() {
+            if let Some(name) = name
+                && flags & (TEX_FLAG_FIRST_COMPONENT << channel) != 0
+            {
+                combos.entry(name.to_ascii_uppercase()).or_insert(1);
+            }
+        }
+    }
+}
+
 fn compile_pass_shader_pair(
     pass: &MaterialPass,
     assets: &SceneAssetSource,
     user_props: &BTreeMap<String, Value>,
+    textures: &[Arc<GpuTexture>],
+    is_offscreen: bool,
 ) -> Result<(TranslatedShader, TranslatedShader, bool, bool)> {
     let mut combos: BTreeMap<String, i64> = BTreeMap::new();
     for (k, v) in &pass.combos {
         combos.insert(k.to_ascii_uppercase(), json_to_combo_i64(v, user_props));
     }
-    // Base layer pass keeps unlit defaults until Stage S6 lighting.
     combos.entry("LIGHTING".to_string()).or_insert(0);
     combos.entry("REFLECTION".to_string()).or_insert(0);
     combos.insert("BLENDMODE".to_string(), 0);
@@ -11544,6 +11632,19 @@ fn compile_pass_shader_pair(
     if let Some(shader_name) = pass.shader.as_deref()
         && let Some((vert_src, frag_src)) = assets.read_shader_pair(shader_name)
     {
+        let texture_flags: Vec<u32> = textures.iter().map(|t| t.flags).collect();
+        enable_texture_combos(
+            &mut combos,
+            &extract_sampler_annotations(&vert_src, &frag_src),
+            &pass.textures,
+            &texture_flags,
+        );
+        // Screen-space reflections need a copy of the scene behind the layer.
+        combos.insert("REFLECTION".to_string(), 0);
+        if is_offscreen && combos["LIGHTING"] != 0 {
+            // Light the image where the layer is in the scene, but draw it over its own target.
+            combos.insert("PRELIGHTING".to_string(), 1);
+        }
         match translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
             assets.read_shader_include(inc)
         }) {
@@ -12920,6 +13021,38 @@ void main() {
             constants.get("tint2").and_then(Value::as_str),
             Some("0.1 0.05 0.0")
         );
+    }
+
+    #[test]
+    fn material_masks_enable_only_the_painted_channels() {
+        let frag = r#"
+uniform sampler2D g_Texture1; // {"combo":"NORMALMAP","requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+uniform sampler2D g_Texture2; // {"combo":"PBRMASKS","components":[{"combo":"METALLIC_MAP"},{"combo":"ROUGHNESS_MAP"},{"combo":"REFLECTION_MAP"},{"combo":"EMISSIVE_MAP"}],"requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}
+"#;
+        let annotations = extract_sampler_annotations("", frag);
+        let slots = [
+            Some("a".to_string()),
+            Some("n".to_string()),
+            Some("m".to_string()),
+        ];
+        let run = |lighting: i64, mask_flags: u32| {
+            let mut combos = BTreeMap::from([("LIGHTING".to_string(), lighting)]);
+            enable_texture_combos(&mut combos, &annotations, &slots, &[2, 2, mask_flags]);
+            combos
+                .into_iter()
+                .filter(|(_, v)| *v != 0)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(1, 0x80_0002),
+            ["EMISSIVE_MAP", "LIGHTING", "NORMALMAP", "PBRMASKS"]
+        );
+        assert_eq!(
+            run(1, 0x10_0002),
+            ["LIGHTING", "METALLIC_MAP", "NORMALMAP", "PBRMASKS"]
+        );
+        assert!(run(0, 0x80_0002).is_empty(), "unlit materials ignore them");
     }
 
     #[test]

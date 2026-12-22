@@ -264,7 +264,14 @@ impl MdlFile {
                 let vertex_flags = r.read_u32("MDLV vertex_flags")?;
                 (aabb_min, aabb_max, vertex_flags)
             } else {
-                // Legacy MDLV0004 / MDLV0014 omits per-submesh AABB and vertex_flags.
+                // MDLV0016 repeats the vertex flags here; MDLV0004 to MDLV0014 go straight to the
+                // byte length, which is far smaller than any flags value.
+                let repeats_flags = r
+                    .peek_slice(4)
+                    .is_some_and(|next| next == model_flags.to_le_bytes());
+                if repeats_flags {
+                    let _vertex_flags = r.read_u32("MDLV0016 vertex_flags")?;
+                }
                 ([0.0; 3], [0.0; 3], model_flags)
             };
             let unknown_bits = vertex_flags & !KNOWN_VERTEX_FLAGS;
@@ -796,9 +803,17 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
             if section_end >= r.position() + 4 {
                 let _tail = r.read_u32("MDLA0006 clip tail")?;
             }
-        } else if mdla_version == 5 && section_end >= r.position() + 30 {
-            // `MDLA0005` stores a 30-byte trailer at the end of every animation clip.
-            let _clip_trailer = r.read_exact(30, "MDLA0005 clip trailer")?;
+        } else {
+            // Older versions end every animation clip with a trailer of fixed size.
+            let trailer = match mdla_version {
+                3 => 5,
+                4 => 6,
+                5 => 30,
+                _ => 0,
+            };
+            if section_end >= r.position() + trailer {
+                let _clip_trailer = r.read_exact(trailer, "MDLA clip trailer")?;
+            }
         }
 
         animations.push(MdlAnimation {
@@ -1413,5 +1428,78 @@ mod tests {
         assert_eq!(parsed.attachments[1].name, "head");
         assert!((parsed.attachments[1].local_matrix[12] - (-32.5)).abs() < 1e-5);
         assert!((parsed.attachments[1].local_matrix[13] - 116.4).abs() < 1e-5);
+    }
+
+    /// Rewrites the synthetic MDLV0019 puppet as an older version.
+    fn as_older_version(bytes: &[u8], repeats_flags: bool, mdla: u8, trailer: usize) -> Vec<u8> {
+        let mesh = bytes.iter().skip(21).position(|b| *b == 0).expect("path") + 21 + 1 + 4;
+        let mut out = bytes[..mesh].to_vec();
+        out[4..8].copy_from_slice(if repeats_flags { b"0016" } else { b"0014" });
+        // The bounding box and, before MDLV0016, the vertex flags are missing.
+        out.extend_from_slice(&bytes[if repeats_flags { mesh + 24 } else { mesh + 28 }..]);
+        let shift = bytes.len() - out.len();
+        for tag in [b"MDLS", b"MDLA"] {
+            let at = out.windows(4).position(|w| w == tag).expect("section");
+            let end = u32::from_le_bytes(out[at + 9..at + 13].try_into().expect("end"));
+            out[at + 9..at + 13].copy_from_slice(&(end - shift as u32).to_le_bytes());
+        }
+        let at = out
+            .windows(4)
+            .position(|w| w == b"MDLA")
+            .expect("animations");
+        out[at + 7] = b'0' + mdla;
+        // Only used with two equal clips: replace each 30-byte trailer.
+        let end = u32::from_le_bytes(out[at + 9..at + 13].try_into().expect("end")) as usize;
+        let clip = (end - at - 17) / 2;
+        for start in [at + 17 + clip, at + 17] {
+            out.drain(start + clip - 30 + trailer..start + clip);
+        }
+        let new_end = (end - 2 * (30 - trailer)) as u32;
+        out[at + 9..at + 13].copy_from_slice(&new_end.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_older_puppets_with_all_their_animations() {
+        let vertex = MdlVertex {
+            position: [1.0, 2.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [0.25, 0.75],
+            tex_coord_extra: [0.0, 0.0],
+            blend_indices: [0; 4],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let identity = translation_mat4(0.0, 0.0, 0.0);
+        let clip = |id| SyntheticMdlAnimation {
+            id,
+            name: "a",
+            mode: "loop",
+            fps: 30.0,
+            frame_count: 1,
+            bone_tracks: vec![vec![
+                MdlBoneKeyframe {
+                    position: [id as f32, 0.0, 0.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                };
+                2
+            ]],
+        };
+        let bytes = build_synthetic_puppet_mdl(
+            "materials/a.json",
+            &[vertex; 3],
+            &[0, 1, 2],
+            &[(-1, identity, identity)],
+            &[clip(7), clip(9)],
+        );
+        for (repeats_flags, mdla, trailer) in [(true, 3, 5), (true, 4, 6), (false, 2, 0)] {
+            let old = as_older_version(&bytes, repeats_flags, mdla, trailer);
+            let mdl = MdlFile::from_bytes(&old).expect("older puppet");
+            assert_eq!(mdl.submeshes[0].vertices.len(), 3);
+            assert_eq!(mdl.submeshes[0].vertices[0].tex_coord, [0.25, 0.75]);
+            let ids: Vec<u32> = mdl.animations.iter().map(|a| a.id).collect();
+            assert_eq!(ids, [7, 9], "MDLA000{mdla}");
+        }
     }
 }

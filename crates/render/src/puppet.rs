@@ -115,6 +115,9 @@ pub struct PuppetRig {
     animations: HashMap<u32, MdlAnimation>,
     layers: Vec<PuppetAnimLayer>,
     scratch: RefCell<PuppetScratch>,
+    /// Playback position in seconds of the layers whose speed a script controls. Kept apart from
+    /// `scratch`, which stays borrowed while a mesh is drawn with its bones.
+    layer_times: RefCell<Vec<Option<f32>>>,
 }
 
 impl PuppetRig {
@@ -207,7 +210,42 @@ impl PuppetRig {
                 out_bytes: vec![0u8; bone_count * 64],
                 cached_pose_time_bits: None,
             }),
+            layer_times: RefCell::default(),
         })
+    }
+
+    /// Plays an animation layer at `seconds` instead of at the scene time multiplied by its rate.
+    pub fn set_layer_time(&self, layer_idx: usize, seconds: f32) {
+        let mut times = self.layer_times.borrow_mut();
+        if times.len() < self.layers.len() {
+            times.resize(self.layers.len(), None);
+        }
+        if let Some(slot) = times.get_mut(layer_idx) {
+            *slot = Some(seconds);
+            self.scratch.borrow_mut().cached_pose_time_bits = None;
+        }
+    }
+
+    fn layer_time(&self, layer_idx: usize) -> Option<f32> {
+        self.layer_times.borrow().get(layer_idx).copied().flatten()
+    }
+
+    /// Frame of `layer`'s clip at `time_sec`.
+    fn clip_frame(
+        layer: &PuppetAnimLayer,
+        clip: &MdlAnimation,
+        own_time: Option<f32>,
+        time_sec: f32,
+    ) -> f32 {
+        if clip.frame_count == 0 {
+            return 0.0;
+        }
+        let seconds = own_time.unwrap_or(time_sec * layer.rate);
+        wrap_frame(
+            seconds * clip.fps.max(0.0),
+            clip.frame_count as f32,
+            clip.mode,
+        )
     }
 
     /// Number of bones in the skeleton (`BONECOUNT`).
@@ -282,12 +320,8 @@ impl PuppetRig {
                 continue;
             }
 
-            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
-            let frame = if clip.frame_count > 0 {
-                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
-            } else {
-                0.0
-            };
+            let own_time = self.layer_time(layer_idx);
+            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
 
             let track_limit = bone_count.min(clip.bone_tracks.len());
             for bi in 0..track_limit {
@@ -367,12 +401,8 @@ impl PuppetRig {
             if weight <= 1e-5 {
                 continue;
             }
-            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
-            let frame = if clip.frame_count > 0 {
-                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
-            } else {
-                0.0
-            };
+            let own_time = self.layer_time(layer_idx);
+            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
             let limit = bone_count.min(clip.bone_alpha_tracks.len());
             #[allow(clippy::needless_range_loop)]
             for bi in 0..limit {
@@ -435,12 +465,8 @@ impl PuppetRig {
             if weight <= 1e-5 {
                 continue;
             }
-            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
-            let frame = if clip.frame_count > 0 {
-                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
-            } else {
-                0.0
-            };
+            let own_time = self.layer_time(layer_idx);
+            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
             for (ch_idx, track) in clip.extra_tracks.iter().enumerate() {
                 if track.is_empty() || ch_idx >= out.len() {
                     continue;
@@ -939,6 +965,7 @@ mod tests {
                 out_bytes: vec![0; 64],
                 cached_pose_time_bits: None,
             }),
+            layer_times: RefCell::default(),
         };
 
         let mut weights = Vec::new();
@@ -990,12 +1017,18 @@ mod tests {
                 out_bytes: vec![0; 64],
                 cached_pose_time_bits: None,
             }),
+            layer_times: RefCell::default(),
         };
         assert!(rig.has_bone_alpha());
         let mut alphas = Vec::new();
         rig.evaluate_bone_alphas(0.05, &[], &mut alphas);
         assert_eq!(alphas.len(), 1);
         assert!((alphas[0] - 0.8).abs() < 1e-5);
+
+        // A scripted speed keeps its own clock, whatever the scene time is.
+        rig.set_layer_time(0, 0.1);
+        rig.evaluate_bone_alphas(7.3, &[], &mut alphas);
+        assert!((alphas[0] - 0.6).abs() < 1e-5);
     }
 
     #[test]
@@ -1076,6 +1109,7 @@ mod tests {
                 out_bytes: vec![0; 128],
                 cached_pose_time_bits: None,
             }),
+            layer_times: RefCell::default(),
         };
 
         let m0 = rig

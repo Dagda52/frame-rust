@@ -20,6 +20,8 @@ pub struct GpuTexture {
     pub image_size: (u32, u32),
     /// Size before any reduction, for layers that take their size from the texture.
     pub natural_size: (u32, u32),
+    /// `.tex` header flags. Bits 20 to 23 tell which channels of a packed mask were painted.
+    pub flags: u32,
     /// UV scale factor `[image_width / texture_width, image_height / texture_height]`
     /// to crop away WE's power-of-two texture padding in shaders (`g_Texture0Resolution`).
     pub uv_scale: [f32; 2],
@@ -78,6 +80,7 @@ impl GpuTexture {
             texture_size: (1, 1),
             image_size: (1, 1),
             natural_size: (1, 1),
+            flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -175,6 +178,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            flags: flags_raw,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -222,6 +226,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size,
+            flags: flags_raw,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -480,6 +485,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format,
@@ -609,6 +615,7 @@ fn upload_raw_2d_mips(
         texture_size,
         image_size,
         natural_size: image_size,
+        flags: tex_flags,
         uv_scale,
         is_bc_compressed,
         format,
