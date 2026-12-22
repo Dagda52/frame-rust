@@ -490,6 +490,10 @@ pub struct UiApp {
     config: UiAppConfig,
     config_path: PathBuf,
     settings: AppSettings,
+    /// A message for the window's first state: what had to be done during startup.
+    startup_toast: Option<UiToast>,
+    /// Start of the running rotation interval: the last wallpaper choice or interval change.
+    rotation_since: Instant,
     language: Arc<RwLock<String>>,
     library: Vec<UiWallpaperItem>,
     scanned_roots: Vec<String>,
@@ -628,7 +632,7 @@ impl UiApp {
             .config_path
             .clone()
             .unwrap_or_else(AppSettings::default_path);
-        let mut settings = AppSettings::load_or_default(&config_path)?;
+        let (mut settings, recovered_from) = AppSettings::load_or_recover(&config_path)?;
         if settings.language == "auto" {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
@@ -677,6 +681,8 @@ impl UiApp {
             config,
             config_path,
             settings,
+            startup_toast: None,
+            rotation_since: Instant::now(),
             language,
             library: Vec::new(),
             scanned_roots: Vec::new(),
@@ -741,6 +747,19 @@ impl UiApp {
             });
         }
 
+        if let Some(backup) = recovered_from {
+            tracing::warn!("settings were unreadable; kept as {}", backup.display());
+            let path = backup.display().to_string();
+            app.startup_toast = Some(UiToast {
+                kind: "error".into(),
+                message: app.tr_ui_fmt(
+                    "toast.settingsRecovered",
+                    "Settings were damaged and have been reset. The old file is at {path}",
+                    &[("path", path.as_str())],
+                ),
+            });
+        }
+
         app.rescan_library();
         trim_process_working_set();
         #[cfg(target_os = "linux")]
@@ -796,7 +815,6 @@ impl UiApp {
         let started = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_workshop_watch = Instant::now();
-        let mut last_playlist_cycle = Instant::now();
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -913,6 +931,7 @@ impl UiApp {
                     Ok(dir) => {
                         self.rescan_library();
                         let toast = if outcome.apply {
+                            self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             if target_mon == "default" {
                                 self.settings.monitors.clear();
@@ -1015,6 +1034,7 @@ impl UiApp {
                             String::new()
                         };
                         if outcome.apply {
+                            self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             if target_mon == "default" {
                                 self.settings.monitors.clear();
@@ -1207,12 +1227,13 @@ impl UiApp {
             }
 
             // 6. Automatic Playlist rotation when enabled in Settings.
-            let cycle_mins = self.settings.playlist_interval_minutes;
-            if cycle_mins > 0
-                && !self.supervisor.is_paused()
-                && last_playlist_cycle.elapsed() >= Duration::from_secs(u64::from(cycle_mins) * 60)
+            if !self.supervisor.is_paused()
+                && rotation_due(
+                    self.settings.playlist_interval_minutes,
+                    self.rotation_since.elapsed(),
+                )
             {
-                last_playlist_cycle = Instant::now();
+                self.rotation_since = Instant::now();
                 self.advance_playlist();
             }
 
@@ -1684,7 +1705,8 @@ impl UiApp {
     fn handle_ipc(&mut self, req: UiRequest) {
         match req {
             UiRequest::Bootstrap => {
-                self.push_state_to_ui(None);
+                let toast = self.startup_toast.take();
+                self.push_state_to_ui(toast);
             }
             UiRequest::SetLanguage { language } => {
                 self.settings.language = match language.as_str() {
@@ -1718,11 +1740,13 @@ impl UiApp {
                 monitor_key,
                 save_default,
             } => {
+                self.rotation_since = Instant::now();
                 let wp_path = PathBuf::from(&path);
                 let target_mon = monitor_key
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
+                let mut save_res = Ok(());
                 if save_default.unwrap_or(true) {
                     if target_mon == "default" {
                         self.settings.monitors.clear();
@@ -1731,7 +1755,7 @@ impl UiApp {
                     }
                     self.settings
                         .set_monitor_wallpaper(target_mon.clone(), wp_path.clone());
-                    let _ = self.settings.save(&self.config_path);
+                    save_res = self.settings.save(&self.config_path);
                 }
                 let res = self.supervisor.apply_on_monitor(
                     &target_mon,
@@ -1740,7 +1764,8 @@ impl UiApp {
                     &self.settings,
                 );
                 self.sync_tray_tooltip();
-                let toast = match res {
+                // A wallpaper that runs but was not saved is gone after a restart: say so.
+                let toast = match res.and(save_res) {
                     Ok(()) => Some(UiToast {
                         kind: "ok".into(),
                         message: match title.as_deref() {
@@ -2185,25 +2210,7 @@ impl UiApp {
                                 .parent()
                                 .map(std::path::Path::to_path_buf)
                                 .unwrap_or(chosen)
-                        } else if fname.ends_with(".model3.json")
-                            || matches!(
-                                ext.as_str(),
-                                "mp4"
-                                    | "mkv"
-                                    | "webm"
-                                    | "mov"
-                                    | "avi"
-                                    | "gif"
-                                    | "png"
-                                    | "jpg"
-                                    | "jpeg"
-                                    | "webp"
-                                    | "bmp"
-                                    | "html"
-                                    | "htm"
-                                    | "exe"
-                            )
-                        {
+                        } else if is_importable_file(&chosen) {
                             chosen
                         } else {
                             continue;
@@ -2384,7 +2391,12 @@ impl UiApp {
                     self.settings.check_for_updates = upd_chk;
                 }
                 if let Some(mins) = playlist_interval_minutes {
-                    self.settings.playlist_interval_minutes = mins.min(1440);
+                    let mins = mins.min(1440);
+                    // Saving the form resends the interval; only a change restarts it.
+                    if mins != self.settings.playlist_interval_minutes {
+                        self.rotation_since = Instant::now();
+                    }
+                    self.settings.playlist_interval_minutes = mins;
                 }
                 if let Some(fav_only) = playlist_favorites_only {
                     self.settings.playlist_favorites_only = fav_only;
@@ -2796,6 +2808,22 @@ impl UiApp {
                         }
                         return;
                     }
+                    if !is_importable_file(&chosen) {
+                        let name = chosen
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let message = self.tr_ui_fmt(
+                            "toast.importUnsupported",
+                            "Unsupported file type: {name}",
+                            &[("name", name.as_str())],
+                        );
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message,
+                        }));
+                        return;
+                    }
                     // If user picked `project.json` or `scene.pkg` inside a wallpaper folder, import the parent folder.
                     let import_target =
                         if chosen
@@ -3171,6 +3199,7 @@ impl UiApp {
         if picks.is_empty() {
             return;
         }
+        self.rotation_since = Instant::now();
 
         for (target, idx) in &picks {
             if target == "default" {
@@ -3208,6 +3237,28 @@ impl UiApp {
             }));
         }
     }
+}
+
+/// `true` for the single files that can be imported (archives are unpacked instead).
+fn is_importable_file(path: &std::path::Path) -> bool {
+    let lower = |part: Option<&std::ffi::OsStr>| {
+        part.map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let name = lower(path.file_name());
+    let ext = lower(path.extension());
+    matches!(name.as_str(), "project.json" | "scene.json")
+        || name.ends_with(".model3.json")
+        || frame_scene::VIDEO_EXTENSIONS.contains(&ext.as_str())
+        || matches!(
+            ext.as_str(),
+            "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "html" | "htm" | "exe" | "pkg"
+        )
+}
+
+/// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
+fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
+    interval_mins > 0 && since_choice >= Duration::from_secs(u64::from(interval_mins) * 60)
 }
 
 /// Monitor keys a playlist rotation advances, each with its own wallpaper.
@@ -3332,6 +3383,31 @@ mod tests {
             let s = settings(mode, default_monitor, &assigned);
             assert_eq!(rotation_targets(&s, None), [expected]);
         }
+    }
+
+    #[test]
+    fn only_wallpaper_files_are_importable() {
+        for name in [
+            "a.MP4",
+            "a.wmv",
+            "a.png",
+            "index.html",
+            "project.json",
+            "scene.pkg",
+            "h.model3.json",
+        ] {
+            assert!(is_importable_file(std::path::Path::new(name)), "{name}");
+        }
+        for name in ["bad.rar", "notes.txt", "settings.json", "noextension"] {
+            assert!(!is_importable_file(std::path::Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn rotation_is_due_only_after_a_full_interval() {
+        assert!(!rotation_due(0, Duration::from_secs(3600)));
+        assert!(!rotation_due(5, Duration::from_secs(299)));
+        assert!(rotation_due(5, Duration::from_secs(300)));
     }
 
     #[test]
