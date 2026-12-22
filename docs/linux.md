@@ -298,6 +298,13 @@ CONTAINER_ENGINE=podman linux/packaging/test-deb-in-containers.sh dist/*.deb
 A locally built package depends on the libraries of the machine that built it, so the 24.04 check
 only passes for a package built on 24.04.
 
+To release, set the version in `Cargo.toml`, commit, and push the tag `v<version>`.
+`.github/workflows/release.yml` builds the Windows files and creates the release. Only after that
+succeeds, a second job checks that the tag matches the version, builds and tests the `.deb`,
+attests it and adds it to the release with its own `SHA256SUMS-linux.txt`. `SHA256SUMS.txt` stays
+as the Windows job wrote it, because the Windows updater reads it. If the Linux job fails, the
+Windows release is already complete; rerun only the failed job.
+
 No AppImage is released: `build-appimage.sh` does not bundle WebKitGTK or libmpv, so the image
 does not start on a system without them.
 

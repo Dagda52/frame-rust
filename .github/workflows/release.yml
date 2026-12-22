@@ -111,3 +111,56 @@ jobs:
             dist/frame-rust-*-win64-portable.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
+
+  build-linux-release:
+    name: Build Linux .deb
+    # After the Windows job: it creates the release, and a failure here cannot block or change it.
+    needs: build-windows-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # add files to the release
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: linux/packaging/check-release-tag.sh "$TAG"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: linux/scripts/ci-build-deps.sh
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the .deb
+        run: linux/packaging/build-deb.sh --out dist
+
+      - name: Install, check and remove the .deb on Ubuntu 24.04 and 26.04
+        run: linux/packaging/test-deb-in-containers.sh dist/*.deb
+
+      # A separate file: the Windows updater reads SHA256SUMS.txt.
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum -- *.deb > SHA256SUMS-linux.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.deb
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.deb
+            dist/SHA256SUMS-linux.txt
+          fail_on_unmatched_files: true
