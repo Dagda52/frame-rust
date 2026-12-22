@@ -7380,10 +7380,18 @@ impl SceneRenderer {
     }
 }
 
-/// Manages one monitor's `wgpu::Surface` configured for `Unorm` WE scene rendering.
+enum SceneSurfaceInner {
+    Wgpu {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
+    #[cfg(windows)]
+    D3d11Blt(crate::d3d11_blt::D3d11BltSurface),
+}
+
+/// Manages one monitor's presentation surface configured for `Unorm` WE scene rendering.
 pub struct SceneMonitorSurface {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    inner: SceneSurfaceInner,
 }
 
 impl SceneMonitorSurface {
@@ -7396,30 +7404,126 @@ impl SceneMonitorSurface {
     ) -> Result<Self> {
         let config = gpu.build_unorm_surface_config(&surface, width, height)?;
         surface.configure(gpu.device(), &config);
-        Ok(Self { surface, config })
+        Ok(Self {
+            inner: SceneSurfaceInner::Wgpu { surface, config },
+        })
+    }
+
+    /// Configures a zero-copy D3D11 Blt-model (`DXGI_SWAP_EFFECT_DISCARD`) swapchain bound to
+    /// `hwnd_isize` on the same GPU adapter as `gpu` (issue #30 DirectFlip-free path).
+    #[cfg(windows)]
+    pub fn new_d3d11_blt(
+        gpu: &GpuContext,
+        hwnd_isize: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let blt = crate::d3d11_blt::D3d11BltSurface::new(gpu, hwnd_isize, width, height)?;
+        Ok(Self {
+            inner: SceneSurfaceInner::D3d11Blt(blt),
+        })
     }
 
     /// Returns the active swapchain texture format.
     #[must_use]
     pub const fn format(&self) -> wgpu::TextureFormat {
-        self.config.format
+        match &self.inner {
+            SceneSurfaceInner::Wgpu { config, .. } => config.format,
+            #[cfg(windows)]
+            SceneSurfaceInner::D3d11Blt(blt) => blt.format(),
+        }
     }
 
     /// Reconfigures the swapchain after a resize or DPI change.
     pub fn resize(&mut self, gpu: &GpuContext, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        if self.config.width == w && self.config.height == h {
-            return;
+        match &mut self.inner {
+            SceneSurfaceInner::Wgpu { surface, config } => {
+                let w = width.max(1);
+                let h = height.max(1);
+                if config.width == w && config.height == h {
+                    return;
+                }
+                config.width = w;
+                config.height = h;
+                surface.configure(gpu.device(), config);
+            }
+            #[cfg(windows)]
+            SceneSurfaceInner::D3d11Blt(blt) => blt.resize(gpu, width, height),
         }
-        self.config.width = w;
-        self.config.height = h;
-        self.surface.configure(gpu.device(), &self.config);
     }
 
     /// Reconfigures the swapchain with its current dimensions.
     pub fn reconfigure(&self, gpu: &GpuContext) {
-        self.surface.configure(gpu.device(), &self.config);
+        match &self.inner {
+            SceneSurfaceInner::Wgpu { surface, config } => {
+                surface.configure(gpu.device(), config);
+            }
+            #[cfg(windows)]
+            SceneSurfaceInner::D3d11Blt(_) => {}
+        }
+    }
+
+    fn with_frame_view<F>(&self, gpu: &GpuContext, draw: F) -> Result<()>
+    where
+        F: FnOnce(&wgpu::TextureView, u32, u32),
+    {
+        match &self.inner {
+            #[cfg(windows)]
+            SceneSurfaceInner::D3d11Blt(blt) => blt.render_and_present(gpu, draw),
+            SceneSurfaceInner::Wgpu { surface, config } => {
+                let (frame, reconfigure_after_present) = match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.configure(gpu.device(), config);
+                        match surface.get_current_texture() {
+                            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                            wgpu::CurrentSurfaceTexture::Timeout
+                            | wgpu::CurrentSurfaceTexture::Occluded => {
+                                return Err(RenderError::SurfaceAcquire(
+                                    SurfaceAcquireFailure::Timeout,
+                                ));
+                            }
+                            wgpu::CurrentSurfaceTexture::Outdated => {
+                                return Err(RenderError::SurfaceAcquire(
+                                    SurfaceAcquireFailure::Outdated,
+                                ));
+                            }
+                            wgpu::CurrentSurfaceTexture::Lost => {
+                                return Err(RenderError::SurfaceAcquire(
+                                    SurfaceAcquireFailure::Lost,
+                                ));
+                            }
+                            wgpu::CurrentSurfaceTexture::Validation => {
+                                return Err(RenderError::SurfaceAcquire(
+                                    SurfaceAcquireFailure::Validation,
+                                ));
+                            }
+                        }
+                    }
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        return Err(RenderError::SurfaceAcquire(
+                            SurfaceAcquireFailure::Validation,
+                        ));
+                    }
+                };
+
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                draw(&view, config.width, config.height);
+                gpu.queue().present(frame);
+                if reconfigure_after_present {
+                    surface.configure(gpu.device(), config);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Presents one scene frame onto this monitor's swapchain.
@@ -7430,57 +7534,9 @@ impl SceneMonitorSurface {
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
     ) -> Result<()> {
-        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.reconfigure(gpu);
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-                    }
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
-                    }
-                    wgpu::CurrentSurfaceTexture::Validation => {
-                        return Err(RenderError::SurfaceAcquire(
-                            SurfaceAcquireFailure::Validation,
-                        ));
-                    }
-                }
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RenderError::SurfaceAcquire(
-                    SurfaceAcquireFailure::Validation,
-                ));
-            }
-        };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_to_view(
-            gpu,
-            &view,
-            self.config.width,
-            self.config.height,
-            time_sec,
-            cursor_norm,
-        );
-        gpu.queue().present(frame);
-        if reconfigure_after_present {
-            self.reconfigure(gpu);
-        }
-        Ok(())
+        self.with_frame_view(gpu, |view, w, h| {
+            renderer.render_to_view(gpu, view, w, h, time_sec, cursor_norm);
+        })
     }
 
     /// Presents one Live2D frame onto this monitor's swapchain.
@@ -7489,50 +7545,9 @@ impl SceneMonitorSurface {
         gpu: &GpuContext,
         renderer: &mut crate::live2d::Live2DRenderer,
     ) -> Result<()> {
-        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.reconfigure(gpu);
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-                    }
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
-                    }
-                    wgpu::CurrentSurfaceTexture::Validation => {
-                        return Err(RenderError::SurfaceAcquire(
-                            SurfaceAcquireFailure::Validation,
-                        ));
-                    }
-                }
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RenderError::SurfaceAcquire(
-                    SurfaceAcquireFailure::Validation,
-                ));
-            }
-        };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_to_view(gpu, &view, self.config.width, self.config.height);
-        gpu.queue().present(frame);
-        if reconfigure_after_present {
-            self.reconfigure(gpu);
-        }
-        Ok(())
+        self.with_frame_view(gpu, |view, w, h| {
+            renderer.render_to_view(gpu, view, w, h);
+        })
     }
 
     /// Presents one native Now Playing / Music wallpaper frame onto this monitor's swapchain.
@@ -7542,50 +7557,9 @@ impl SceneMonitorSurface {
         renderer: &mut crate::music::MusicRenderer,
         time_sec: f32,
     ) -> Result<()> {
-        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.reconfigure(gpu);
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
-                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-                    }
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost => {
-                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
-                    }
-                    wgpu::CurrentSurfaceTexture::Validation => {
-                        return Err(RenderError::SurfaceAcquire(
-                            SurfaceAcquireFailure::Validation,
-                        ));
-                    }
-                }
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RenderError::SurfaceAcquire(
-                    SurfaceAcquireFailure::Validation,
-                ));
-            }
-        };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_to_view(gpu, &view, self.config.width, self.config.height, time_sec);
-        gpu.queue().present(frame);
-        if reconfigure_after_present {
-            self.reconfigure(gpu);
-        }
-        Ok(())
+        self.with_frame_view(gpu, |view, w, h| {
+            renderer.render_to_view(gpu, view, w, h, time_sec);
+        })
     }
 }
 

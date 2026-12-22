@@ -5,6 +5,8 @@ pub mod animated_color;
 pub mod assets;
 pub mod compare;
 pub mod context;
+#[cfg(windows)]
+mod d3d11_blt;
 pub mod error;
 mod hlsl_implicit;
 pub mod live2d;
