@@ -302,7 +302,7 @@ impl WallpaperSupervisor {
                 .to_string()
         });
 
-        self.paused = false;
+        let was_paused = std::mem::replace(&mut self.paused, false);
         self.last_error = None;
 
         #[cfg(target_os = "linux")]
@@ -334,6 +334,11 @@ impl WallpaperSupervisor {
             }
         }
         self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed_bytes);
+
+        // Applying ends the pause, so the other displays get their wallpapers back too.
+        if was_paused && let Err(err) = self.start_paused_slots(settings) {
+            tracing::warn!("could not resume the other displays: {err}");
+        }
 
         // Only attach an overlap ready-event when there is at least one previous worker to retire.
         let (event_name, mut ready_event) = if old_children.is_empty() && split.is_none() {
@@ -523,20 +528,25 @@ impl WallpaperSupervisor {
             Ok(())
         } else {
             self.last_error = None;
-            let keys: Vec<String> = self.workers.keys().cloned().collect();
-            for key in keys {
-                let path = self.workers[&key].wallpaper_path.clone();
-                let quiet = self.has_sound(&path, &key);
-                let (child, telemetry) =
-                    self.spawn_worker_process(&key, &path, settings, None, quiet)?;
-                if let Some(slot) = self.workers.get_mut(&key) {
-                    slot.child = Some(child);
-                    slot.telemetry = telemetry;
-                    slot.quiet = quiet;
-                }
-            }
-            Ok(())
+            self.start_paused_slots(settings)
         }
+    }
+
+    /// Starts a worker for every slot whose worker was stopped by the pause.
+    fn start_paused_slots(&mut self, settings: &AppSettings) -> Result<(), String> {
+        let keys: Vec<String> = self.workers.keys().cloned().collect();
+        for key in keys {
+            let path = self.workers[&key].wallpaper_path.clone();
+            let quiet = self.has_sound(&path, &key);
+            let (child, telemetry) =
+                self.spawn_worker_process(&key, &path, settings, None, quiet)?;
+            if let Some(slot) = self.workers.get_mut(&key) {
+                slot.child = Some(child);
+                slot.telemetry = telemetry;
+                slot.quiet = quiet;
+            }
+        }
+        Ok(())
     }
 
     /// Stops a single per-monitor worker if active (used when rescoping the default display).
@@ -1678,6 +1688,21 @@ mod tests {
         assert_eq!(audible(&sup, "/b"), 1);
         sup.apply_with_monitors("default", "/a".into(), None, &settings, &three())
             .expect("apply all");
+        assert_eq!(audible(&sup, "/a"), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn applying_on_one_display_while_paused_resumes_the_others() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        sup.set_paused(true, &settings).expect("pause");
+        sup.apply_with_monitors("D2", "/c".into(), None, &settings, &three())
+            .expect("apply while paused");
+        assert!(!sup.is_paused());
+        assert_eq!(shown(&sup), [("D1", "/a"), ("D2", "/c"), ("D3", "/a")]);
+        assert!(sup.workers.values().all(|slot| slot.child.is_some()));
         assert_eq!(audible(&sup, "/a"), 1);
     }
 
