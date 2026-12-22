@@ -16,6 +16,8 @@ const MAX_IMAGES: u32 = 4096;
 const MAX_MIPMAPS: u32 = 32;
 const MAX_SPRITE_FRAMES: u32 = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+/// The same for all images and mipmaps of one file together.
+const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Pixel / compression format identified by `TEXI0001.format_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +335,7 @@ impl TexFile {
         };
 
         let mut images = Vec::with_capacity(image_count as usize);
+        let mut total_decompressed = 0usize;
         for _ in 0..image_count {
             let mipmap_count = r.read_u32("tex_mipmap_count")?;
             if mipmap_count > MAX_MIPMAPS {
@@ -377,6 +380,13 @@ impl TexFile {
                             context: format!(
                                 "LZ4 decompressed size {decompressed_size} exceeds safety cap"
                             ),
+                        });
+                    }
+                    total_decompressed = total_decompressed.saturating_add(decompressed_size);
+                    if total_decompressed > MAX_TOTAL_DECOMPRESSED_BYTES {
+                        return Err(PkgError::OutOfBounds {
+                            context: "LZ4 decompressed images exceed the total safety cap"
+                                .to_string(),
                         });
                     }
                     lz4_flex::block::decompress(raw_slice, decompressed_size)
@@ -562,9 +572,9 @@ impl TexFile {
                 decoded_via_embedded_codec: false,
             })
         } else {
-            let mut cropped = Vec::with_capacity((target_w * target_h * 4) as usize);
-            let src_stride = (mip_w * 4) as usize;
-            let dst_stride = (target_w * 4) as usize;
+            let src_stride = mip_w as usize * 4;
+            let dst_stride = target_w as usize * 4;
+            let mut cropped = Vec::with_capacity(dst_stride * target_h as usize);
             for row in 0..target_h as usize {
                 let start = row * src_stride;
                 cropped.extend_from_slice(&full_rgba[start..start + dst_stride]);
@@ -734,6 +744,32 @@ pub fn build_synthetic_tex_v3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_sizes_and_decompression_bombs_do_not_panic_or_fill_memory() {
+        // 2^30 pixels wide and 0 high: no pixels, but the row size does not fit 32 bits.
+        let bytes = build_synthetic_tex_v3(0, 0, 1 << 30, 0, 1 << 30, 1, -1, false, &[]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        let _ = tex.decode_image_to_rgba(0);
+        let bytes = build_synthetic_tex_v3(0, 0, 1 << 30, 0, 5, 1, -1, false, &[]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        let _ = tex.decode_image_to_rgba(0);
+
+        // Twelve mipmaps that each promise 200 MiB.
+        let mut bytes = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, true, &[0; 64]);
+        let mip = 9 + 9 + 28 + 9 + 4 + 4 + 4;
+        let one = bytes[mip..].to_vec();
+        bytes[mip - 4..mip].copy_from_slice(&12u32.to_le_bytes());
+        for _ in 0..11 {
+            bytes.extend_from_slice(&one);
+        }
+        for n in 0..12 {
+            let at = mip + n * one.len() + 12;
+            bytes[at..at + 4].copy_from_slice(&(200u32 << 20).to_le_bytes());
+        }
+        let error = TexFile::from_bytes(&bytes).unwrap_err().to_string();
+        assert!(error.contains("total safety cap"), "{error}");
+    }
 
     #[test]
     fn decodes_lz4_compressed_dxt5_tex_with_padding_crop() {
