@@ -255,13 +255,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A static HTTPS server for a directory, run by `python3`.
+    /// A server run by `python3`: static HTTPS for a directory, or a proxy. It is stopped when this
+    /// is dropped, and exits by itself when this process ends in any other way.
     struct TlsServer {
         child: Child,
         port: u16,
     }
 
+    /// Ends the server when the pipe to the test process closes.
+    const EXIT_WITH_TEST: &str = "
+import os, sys, threading
+def leave():
+    sys.stdin.buffer.read()
+    os._exit(0)
+threading.Thread(target=leave, daemon=True).start()
+";
+
     impl TlsServer {
+        /// Runs `script`, which prints its port.
+        fn start(script: &str, dir: &Path, args: &[&str]) -> Option<Self> {
+            let child = Command::new("python3")
+                .args(["-I", "-c", &format!("{EXIT_WITH_TEST}{script}")])
+                .args(args)
+                .current_dir(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            // Owned from here on, so that no early return leaves it running.
+            let mut server = Self { child, port: 0 };
+            let mut line = String::new();
+            BufReader::new(server.child.stdout.take()?)
+                .read_line(&mut line)
+                .ok()?;
+            server.port = line.trim().parse().ok()?;
+            Some(server)
+        }
+
         fn url(&self, file: &str) -> String {
             format!("https://localhost:{}/{file}", self.port)
         }
@@ -297,23 +328,8 @@ server.serve_forever()
     }
 
     fn serve(dir: &Path, name: &str) -> Option<TlsServer> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-c", SERVER])
-            .args([format!("{name}.pem"), format!("{name}.key")])
-            .arg(".")
-            .current_dir(dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?)
-            .read_line(&mut line)
-            .ok()?;
-        let port = line.trim().parse().ok();
-        let mut server = TlsServer { child, port: 0 };
-        server.port = port?;
-        Some(server)
+        let (cert, key) = (format!("{name}.pem"), format!("{name}.key"));
+        TlsServer::start(SERVER, dir, &[&cert, &key, "."])
     }
 
     /// A throwaway CA (`ca.pem`), a `localhost` certificate it signed (`good`), a self-signed one
@@ -469,6 +485,24 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 ";
 
+    #[test]
+    fn a_test_server_ends_with_the_test_process() {
+        let dir = scratch("server");
+        let Some(mut server) = TlsServer::start(PROXY, &dir, &["connects"]) else {
+            eprintln!("SKIPPED: python3 is not available");
+            return;
+        };
+        assert!(server.child.try_wait().unwrap().is_none());
+        // What the system does when this process is killed.
+        drop(server.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the server is still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The proxy is configured through the environment, so the playback runs in a child process.
     #[test]
     fn hls_plays_through_a_connect_proxy_with_verification() {
@@ -488,21 +522,7 @@ server.serve_forever()
             std::fs::write(dir.join(format!("{name}.m3u8")), text).unwrap();
         }
         let log = dir.join("connects");
-        let mut child = Command::new("python3")
-            .args(["-I", "-c", PROXY])
-            .arg(&log)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let proxy = TlsServer {
-            child,
-            port: line.trim().parse().unwrap(),
-        };
+        let proxy = TlsServer::start(PROXY, &dir, &["connects"]).unwrap();
 
         // Captured so the child's test report does not mix into this one.
         let child = Command::new(std::env::current_exe().unwrap())
