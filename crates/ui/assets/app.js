@@ -4119,8 +4119,9 @@
     const locateAssetsBtn = document.getElementById("btn-locate-we-assets");
     if (locateAssetsBtn) {
       locateAssetsBtn.addEventListener("click", () => {
+        state.settingsTab = "system";
+        renderSettingsTab();
         switchView("settings");
-        switchSettingsTab("general");
       });
     }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
