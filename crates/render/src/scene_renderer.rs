@@ -4341,6 +4341,31 @@ impl SceneRenderer {
         }
     }
 
+    /// Whether something on screen samples this video. Scenes with several versions stack them and
+    /// leave all but one fully transparent; decoding those is wasted work.
+    fn is_video_shown(&self, video: &Arc<GpuTexture>) -> bool {
+        let mut layers = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                SceneNode::Image(layer) => Some(layer),
+                _ => None,
+            })
+            .filter(|layer| {
+                layer
+                    .passes
+                    .iter()
+                    .any(|pass| pass.textures.iter().any(|t| Arc::ptr_eq(t, video)))
+            })
+            .peekable();
+        // Sampled by something other than an image layer: assume it is visible.
+        layers.peek().is_none()
+            || layers.any(|layer| {
+                layer.visible.get()
+                    && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
+            })
+    }
+
     /// Conservatively returns `true` only when the scene has no scripts, video textures,
     /// parallax, camera path, audio/media/pointer reactivity, 3D/particle/text nodes,
     /// puppets, spritesheets, timelines, multi-pass effects, or time/pointer uniforms.
@@ -5617,8 +5642,10 @@ impl SceneRenderer {
             });
 
         // Wake all video texture workers first so multiple streams seek/decode in parallel, then upload.
-        for (_, player) in &self.video_textures {
-            player.request_time(time_sec);
+        for (tex, player) in &self.video_textures {
+            if !player.has_started() || self.is_video_shown(tex) {
+                player.request_time(time_sec);
+            }
         }
         for (tex, player) in &self.video_textures {
             player.upload_ready(gpu, &mut encoder, tex);
@@ -9404,6 +9431,7 @@ fn create_shadow_map_pass(
         sampler,
         texture_size: (atlas_dim, atlas_dim),
         image_size: (atlas_dim, atlas_dim),
+        natural_size: (atlas_dim, atlas_dim),
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -9574,6 +9602,7 @@ fn create_ssao_pass(
             sampler,
             texture_size: (w, h),
             image_size: (w, h),
+            natural_size: (w, h),
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba16Float,
@@ -10303,6 +10332,7 @@ fn try_load_or_cache_texture(
             mp4_bytes,
             tf.header.flags_raw,
             &resolved_path,
+            max_uncompressed_dim,
         ) {
             Ok((player, gpu_tex)) => {
                 stats.uncompressed_textures += 1;
@@ -11027,8 +11057,8 @@ fn resolve_layer_size(
         return [w as f32, h as f32];
     }
     [
-        primary_tex.image_size.0 as f32,
-        primary_tex.image_size.1 as f32,
+        primary_tex.natural_size.0 as f32,
+        primary_tex.natural_size.1 as f32,
     ]
 }
 

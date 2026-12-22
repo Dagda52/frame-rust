@@ -695,6 +695,7 @@ fn build_text_gpu_resources(
         sampler: gpu_sampler,
         texture_size: (tex_width, tex_height),
         image_size: (tex_width, tex_height),
+        natural_size: (tex_width, tex_height),
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
         format: wgpu::TextureFormat::Rgba8Unorm,
