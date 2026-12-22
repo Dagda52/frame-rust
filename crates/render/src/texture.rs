@@ -423,8 +423,9 @@ impl GpuTexture {
         if let Some(max_dim) = max_uncompressed_dim
             && tex.spritesheet.is_none()
             && orig_w.max(orig_h) > max_dim
-            && let Some(img) = image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels.clone())
         {
+            let img =
+                image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels).ok_or_else(no_pixels)?;
             let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
             let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
             let new_h = ((orig_h as f32 * scale).round() as u32).max(1);

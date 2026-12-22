@@ -10352,11 +10352,14 @@ fn preload_scene_textures_parallel(
                         };
                         tf
                     };
-                    // Leave embedded MP4 video streams (COM STA Media Foundation) and
-                    // spritesheets for the main layer loader.
+                    // Leave embedded MP4 video streams (COM STA Media Foundation),
+                    // spritesheets and pictures that decode to more for the main layer loader.
                     if tf.video_mp4_bytes().is_some()
                         || tf.images.len() > 1
                         || tf.spritesheet.is_some()
+                        || tf
+                            .decoded_rgba_bytes(0)
+                            .is_none_or(|n| n > MAX_PRELOAD_BYTES)
                     {
                         continue;
                     }
