@@ -727,7 +727,7 @@ mod tests {
         );
         assert_eq!(
             report.items[3].folder,
-            Path::new("deep/er").display().to_string()
+            Path::new("deep").join("er").display().to_string()
         );
         assert!(!report.item_limit_hit && !report.depth_limit_hit);
     }
