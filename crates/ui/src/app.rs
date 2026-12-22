@@ -2,6 +2,7 @@
 //! native Windows system tray icon, library scanner, persistent settings, and
 //! [`WallpaperSupervisor`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 #[cfg(windows)]
@@ -503,6 +504,8 @@ struct ExternalDownloadOutcome {
 pub struct UiApp {
     config: UiAppConfig,
     config_path: PathBuf,
+    /// Why the last save failed, until the window has shown it.
+    save_error: RefCell<Option<String>>,
     settings: AppSettings,
     /// A message for the window's first state: what had to be done during startup.
     startup_toast: Option<UiToast>,
@@ -702,6 +705,7 @@ impl UiApp {
         let mut app = Self {
             config,
             config_path,
+            save_error: RefCell::new(None),
             settings,
             startup_toast: None,
             rotation_since: Instant::now(),
@@ -971,7 +975,7 @@ impl UiApp {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             self.yield_trial(&target_mon);
                             self.assign_wallpaper(&target_mon, dir.clone());
-                            let _ = self.settings.save(&self.config_path);
+                            self.save_settings();
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
                                 dir,
@@ -1069,7 +1073,7 @@ impl UiApp {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             self.yield_trial(&target_mon);
                             self.assign_wallpaper(&target_mon, dir.clone());
-                            let _ = self.settings.save(&self.config_path);
+                            self.save_settings();
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
                                 dir.clone(),
@@ -1700,10 +1704,19 @@ impl UiApp {
         }
     }
 
+    /// Saves the settings; the next [`Self::push_state_to_ui`] says so if that failed.
+    fn save_settings(&self) {
+        if let Err(err) = self.settings.save(&self.config_path) {
+            tracing::error!("{err}");
+            self.save_error.replace(Some(err));
+        }
+    }
+
     fn push_state_to_ui(&self, toast: Option<UiToast>) {
         let Some(ref session) = self.session else {
             return;
         };
+        let toast = toast_with_save_error(toast, self.save_error.take());
         let monitors = enumerate_monitors().unwrap_or_default();
         let installed_ids: BTreeSet<String> = self.library.iter().map(|w| w.id.clone()).collect();
         let snapshot = UiStateSnapshot {
@@ -1761,7 +1774,7 @@ impl UiApp {
             }
             TrayCommand::ToggleMute => {
                 self.settings.muted = !self.settings.muted;
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 let _ = self.supervisor.reload(&self.settings);
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
@@ -1830,7 +1843,7 @@ impl UiApp {
                     *guard = self.settings.language.clone();
                 }
                 self.sync_tray_language();
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.push_state_to_ui(None);
             }
             UiRequest::RefreshLibrary => {
@@ -1955,7 +1968,7 @@ impl UiApp {
                 let wp_path = PathBuf::from(&path);
                 self.settings
                     .set_property_overrides_for_path(&wp_path, BTreeMap::new());
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.sync_library_overrides();
                 if apply_now.unwrap_or(true)
                     && self
@@ -2245,7 +2258,7 @@ impl UiApp {
                             self.settings
                                 .other_monitors
                                 .take_if(|m| normalize_wallpaper_key(&m.wallpaper_path) == norm);
-                            let _ = self.settings.save(&self.config_path);
+                            self.save_settings();
                             self.rescan_library();
                             self.push_state_to_ui(Some(UiToast {
                                 kind: "ok".into(),
@@ -2351,7 +2364,7 @@ impl UiApp {
                     }
                 }
                 let toast = if added > 0 || added_folders > 0 {
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     let before_count = self.library.len();
                     self.rescan_library();
                     let delta = self.library.len().saturating_sub(before_count);
@@ -2693,7 +2706,7 @@ impl UiApp {
                         let tm_disabled =
                             enabled && crate::autostart::is_task_manager_startup_disabled();
                         self.settings.start_with_windows = enabled && !tm_disabled;
-                        let _ = self.settings.save(&self.config_path);
+                        self.save_settings();
                         if tm_disabled {
                             UiToast {
                                 kind: "info".into(),
@@ -2728,7 +2741,7 @@ impl UiApp {
             }
             UiRequest::DismissWorkshopNotice => {
                 self.settings.workshop_notice_dismissed = true;
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.push_state_to_ui(None);
             }
             UiRequest::FetchExternalSource { query } => {
@@ -2933,7 +2946,7 @@ impl UiApp {
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);
                 let now_fav = self.settings.toggle_favorite(&wp_path);
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 let norm = normalize_wallpaper_key(&wp_path);
                 for item in &mut self.library {
                     if item.norm_key == norm {
@@ -2973,7 +2986,7 @@ impl UiApp {
                     } else if !self.settings.extra_library_dirs.contains(&chosen) {
                         self.settings.extra_library_dirs.push(chosen.clone());
                     }
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     let selected = chosen.display().to_string();
                     self.push_state_to_ui(Some(UiToast {
@@ -3076,7 +3089,7 @@ impl UiApp {
                         .unwrap_or("wallpaper")
                         .to_string();
                     self.settings.add_imported_wallpaper(import_target);
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     self.push_state_to_ui(Some(UiToast {
                         kind: "ok".into(),
@@ -3112,7 +3125,7 @@ impl UiApp {
                     } else {
                         self.settings.add_imported_wallpaper(chosen);
                     }
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     let msg = if is_collection {
                         let added = self.library.len().saturating_sub(before_count);
@@ -3146,7 +3159,7 @@ impl UiApp {
             UiRequest::RemoveImported { path } => {
                 let wp_path = PathBuf::from(&path);
                 if self.settings.remove_imported_wallpaper(&wp_path) {
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     self.push_state_to_ui(Some(UiToast {
                         kind: "info".into(),
@@ -3272,7 +3285,7 @@ impl UiApp {
                     let toast = if apply {
                         self.yield_trial("default");
                         self.assign_wallpaper("default", dir.clone());
-                        let _ = self.settings.save(&self.config_path);
+                        self.save_settings();
                         match self
                             .supervisor
                             .apply(dir, Some(title.clone()), &self.settings)
@@ -3527,7 +3540,7 @@ impl UiApp {
         for (target, idx) in &picks {
             self.assign_wallpaper(target, pool[*idx].1.clone());
         }
-        let _ = self.settings.save(&self.config_path);
+        self.save_settings();
 
         let mut switched: Vec<&str> = Vec::new();
         for (target, idx) in &picks {
@@ -3630,9 +3643,46 @@ fn shuffle_start_index(ticks_100ns: u64, nonce: u64) -> usize {
     (z ^ (z >> 31)) as usize
 }
 
+/// The one message to show: a change that was not saved matters more than "done".
+fn toast_with_save_error(toast: Option<UiToast>, save_error: Option<String>) -> Option<UiToast> {
+    match (toast, save_error) {
+        (Some(toast), Some(_)) if toast.kind == "error" => Some(toast),
+        (_, Some(message)) => Some(UiToast {
+            kind: "error".into(),
+            message,
+        }),
+        (toast, None) => toast,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_save_is_shown_instead_of_done() {
+        let toast = |kind: &str, message: &str| {
+            Some(UiToast {
+                kind: kind.into(),
+                message: message.into(),
+            })
+        };
+        let shown = |t: Option<UiToast>, err: Option<&str>| {
+            toast_with_save_error(t, err.map(String::from)).map(|t| (t.kind, t.message))
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(shown(None, None), None);
+        assert_eq!(shown(toast("ok", "Imported"), None), pair("ok", "Imported"));
+        assert_eq!(
+            shown(toast("ok", "Imported"), Some("disk full")),
+            pair("error", "disk full")
+        );
+        assert_eq!(shown(None, Some("disk full")), pair("error", "disk full"));
+        assert_eq!(
+            shown(toast("error", "Delete failed"), Some("disk full")),
+            pair("error", "Delete failed")
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
