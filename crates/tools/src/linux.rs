@@ -273,6 +273,9 @@ pub(crate) fn cmd_bench_video(args: &[String]) -> Result<(), String> {
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long after libmpv reached the end of a file a first frame may still show up.
 const END_OF_FILE_GRACE: Duration = Duration::from_secs(2);
+/// How long after the first frame the free heap is given back: by then the decoder and the GPU
+/// driver have finished setting up.
+const HEAP_TRIM_DELAY: Duration = Duration::from_secs(3);
 
 /// Holds back `--ready-event` of `run-video` until the first frame is on screen.
 pub(crate) struct FirstFrameGate {
@@ -281,6 +284,25 @@ pub(crate) struct FirstFrameGate {
     started: Instant,
     ended: Option<Instant>,
     presented: bool,
+    heap_trim: HeapTrim,
+}
+
+/// The one `malloc_trim` after a player finished loading. A still picture leaves about 8 MB of
+/// freed memory behind that glibc would otherwise keep for as long as the wallpaper is shown.
+#[derive(Default)]
+struct HeapTrim {
+    since: Option<Instant>,
+    done: bool,
+}
+
+impl HeapTrim {
+    /// Returns `true` once, [`HEAP_TRIM_DELAY`] after the first call.
+    fn due(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let due = !self.done && now.duration_since(since) >= HEAP_TRIM_DELAY;
+        self.done |= due;
+        due
+    }
 }
 
 impl FirstFrameGate {
@@ -293,6 +315,7 @@ impl FirstFrameGate {
             started: Instant::now(),
             ended: None,
             presented: false,
+            heap_trim: HeapTrim::default(),
         }
     }
 
@@ -312,6 +335,9 @@ impl FirstFrameGate {
     /// media is a local file, so no frame can be expected after that.
     pub(crate) fn poll(&mut self, players: &HashMap<String, VideoPlayer>) -> Result<(), String> {
         if self.presented {
+            if self.heap_trim.due(Instant::now()) {
+                frame_desktop_host::trim_process_working_set();
+            }
             return Ok(());
         }
         for player in players.values() {
@@ -579,6 +605,16 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     use super::*;
+
+    #[test]
+    fn the_heap_is_trimmed_once_after_the_delay() {
+        let mut trim = super::HeapTrim::default();
+        let start = Instant::now();
+        assert!(!trim.due(start));
+        assert!(!trim.due(start + super::HEAP_TRIM_DELAY / 2));
+        assert!(trim.due(start + super::HEAP_TRIM_DELAY));
+        assert!(!trim.due(start + super::HEAP_TRIM_DELAY * 2));
+    }
 
     #[test]
     fn mesa_egl_is_selected_only_when_its_manifest_exists() {
