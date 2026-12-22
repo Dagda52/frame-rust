@@ -149,7 +149,7 @@ cmd_start() {
     # A session that was killed leaves its FUSE mounts behind.
     local mount
     for mount in gvfs doc; do
-        ! mountpoint -q "$RUNTIME/$mount" 2>/dev/null || fusermount3 -uz "$RUNTIME/$mount" || true
+        ! grep -qF " $RUNTIME/$mount " /proc/self/mounts || fusermount3 -uz "$RUNTIME/$mount" || true
     done
     rm -rf --one-file-system -- "$ENVDIR"
     mkdir -p -m 700 "$DIR"
