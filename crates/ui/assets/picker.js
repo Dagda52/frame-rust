@@ -8,7 +8,6 @@
     Scene: "type.scene",
     Video: "type.video",
     Web: "type.web",
-    Application: "type.application",
     Live2D: "type.live2d",
     Image: "type.image",
   };
