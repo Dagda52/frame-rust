@@ -210,6 +210,9 @@
   - Intel and AMD use VA-API only, so a hybrid laptop's NVIDIA GPU is not opened; NVDEC stays for NVIDIA-rendered wallpapers and high performance mode. CPU decoding logs one warning naming the driver package and uses at most 6 threads. The `.deb` recommends the VA-API drivers.
   - A video, web or stream wallpaper on several displays plays sound from one of them (also a Windows change). Scene and Live2D wallpapers in low power mode no longer open the NVIDIA GPU. The dropped-frame count is read again.
   - Checked on an i7-12650H + RTX 3050 Ti laptop, Ubuntu 26.04, headless GNOME, with the Intel driver unpacked locally. Not run: AMD hardware, an NVIDIA-only system, real monitors.
+- **Linux port: Music wallpaper and sound from upstream #62, #63 and #58**:
+  - The Music wallpaper reads track, artwork and playback state over MPRIS. Artwork comes from local files or public `https` addresses only, with no redirects, size and time limits. Keep Running programs are left out of other-audio detection. Its on-desktop buttons are hidden on Linux (wallpaper windows get no clicks).
+  - Checked in a headless GNOME session with a fake MPRIS player on an Intel GPU. Not run: Windows, real players, `https` artwork, real monitors.
 
 ## Next Up
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.
