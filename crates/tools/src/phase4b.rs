@@ -115,6 +115,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             state: AudioMediaPlaybackState::Playing,
             position_sec: 42.0,
             duration_sec: 354.0,
+            ..Default::default()
         });
         // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
         let mut t = 0.0f32;

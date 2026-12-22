@@ -23,7 +23,9 @@ use zbus::message::Type;
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::Signal;
-use crate::media::{MediaMetadataSnapshot, MediaPlaybackState};
+use crate::media::{
+    MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
+};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// Proxy that mirrors another player and would double every entry.
@@ -86,6 +88,19 @@ impl SmtcMediaMonitor {
     pub fn start() -> Self {
         Self::start_on(None)
     }
+
+    /// Same as [`Self::start`]; the source filter and artwork options are not looked at yet.
+    #[must_use]
+    pub fn start_with_options(
+        _source_filter: MediaSourceFilter,
+        _fetch_artwork: bool,
+        _exclude_browsers: bool,
+    ) -> Self {
+        Self::start()
+    }
+
+    /// Does nothing yet.
+    pub fn send_transport(&self, _cmd: MediaTransportCommand) {}
 
     /// Starts on an explicit bus address (tests use a private bus).
     fn start_on(address: Option<String>) -> Self {
@@ -445,6 +460,7 @@ fn snapshot_of(player: Option<&Player>) -> MediaMetadataSnapshot {
         state: player.state,
         position_sec: player.position_now(),
         duration_sec: player.track.duration_sec,
+        ..MediaMetadataSnapshot::default()
     }
 }
 

@@ -77,6 +77,8 @@ pub enum WallpaperType {
     Preset,
     /// Native Live2D Cubism 3/4/5 model wallpaper (`*.model3.json`).
     Live2D,
+    /// Native low-power Now Playing / Music wallpaper reacting to OS media sessions (SMTC).
+    Music,
     /// Unrecognized `type` value preserved for forward compatibility.
     Other(String),
 }
@@ -92,6 +94,7 @@ impl WallpaperType {
             "application" => Self::Application,
             "preset" => Self::Preset,
             "live2d" => Self::Live2D,
+            "music" => Self::Music,
             _ => Self::Other(raw.to_string()),
         }
     }

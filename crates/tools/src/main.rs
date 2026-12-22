@@ -6,6 +6,8 @@ mod audio_owner;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live2d;
+#[cfg(windows)]
+mod music;
 #[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
@@ -112,6 +114,8 @@ fn main() -> ExitCode {
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
+        #[cfg(windows)]
+        "run-music" => music::cmd_run_music(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-web" => phase3::cmd_run_web(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
@@ -126,7 +130,7 @@ fn main() -> ExitCode {
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
-        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-web"
+        | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-music" | "run-web"
         | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(format!(
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
