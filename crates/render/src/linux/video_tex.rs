@@ -104,6 +104,7 @@ impl VideoTexturePlayer {
         mp4_bytes: &[u8],
         flags_raw: u32,
         label: &str,
+        _max_dim: Option<u32>,
     ) -> Result<(Self, GpuTexture), String> {
         if mp4_bytes.len() < 16 {
             return Err("MP4 buffer too small".to_string());
@@ -131,7 +132,7 @@ impl VideoTexturePlayer {
         };
 
         let texture =
-            GpuTexture::video_target(gpu, geometry.width, geometry.height, flags_raw, label);
+            GpuTexture::video_target(gpu, geometry.width, geometry.height, flags_raw, label, None);
         let player = Self {
             geometry,
             shared,
@@ -153,6 +154,12 @@ impl VideoTexturePlayer {
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.geometry.height
+    }
+
+    /// Whether [`Self::request_time`] was called before.
+    #[must_use]
+    pub const fn has_started(&self) -> bool {
+        self.has_presented_frame.get()
     }
 
     /// Passes the scene clock to the worker without blocking.
@@ -583,7 +590,7 @@ mod tests {
         };
         let playlist = b"#EXTM3U\n#EXTINF:1,\n/etc/hostname\n";
         for bytes in [&[0u8; 4][..], &[7u8; 4096][..], &playlist[..]] {
-            assert!(VideoTexturePlayer::from_mp4_bytes(&gpu, bytes, 0, "bad").is_err());
+            assert!(VideoTexturePlayer::from_mp4_bytes(&gpu, bytes, 0, "bad", None).is_err());
         }
     }
 
@@ -603,7 +610,7 @@ mod tests {
             return;
         };
         let (player, texture) =
-            VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "fixture").unwrap();
+            VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "fixture", None).unwrap();
         assert_eq!((player.width(), player.height()), (1920, 1080));
         let first = read_back(&gpu, &texture);
         save("first.png", &texture, &first);
@@ -635,7 +642,7 @@ mod tests {
         // Offline renders are exact, repeatable and wrap around the loop.
         let at = |time: f32| {
             let (player, texture) =
-                VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "offline").unwrap();
+                VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "offline", None).unwrap();
             let begin = Instant::now();
             frame(&gpu, &player, &texture, time);
             eprintln!("offline seek to {time} took {:?}", begin.elapsed());

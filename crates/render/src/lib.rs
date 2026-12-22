@@ -13,6 +13,8 @@ pub mod scene_renderer;
 pub mod text;
 pub mod texture;
 pub mod timeline;
+#[cfg(windows)]
+mod video_share;
 #[cfg_attr(target_os = "linux", path = "linux/video_tex.rs")]
 #[cfg_attr(
     not(any(windows, target_os = "linux")),
