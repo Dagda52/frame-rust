@@ -1370,6 +1370,8 @@ impl UiApp {
         // unregister hotkeys -> remove tray -> stop workers -> release single-instance mutex.
         self.yt_probe_cancel.store(true, Ordering::Release);
         self.yt_dl_cancel.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        crate::steamcmd::stop_running();
         self.session = None;
         self.hotkeys = None;
         self.tray = None;
@@ -3052,7 +3054,11 @@ impl UiApp {
                     },
                     Err(err) => UiToast {
                         kind: "error".into(),
-                        message: err,
+                        message: if err == crate::steamcmd::NO_TERMINAL {
+                            self.tr_ui("toast.steamcmdNoTerminal", crate::steamcmd::NO_TERMINAL)
+                        } else {
+                            err
+                        },
                     },
                 };
                 self.push_state_to_ui(Some(toast));

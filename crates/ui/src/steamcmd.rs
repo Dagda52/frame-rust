@@ -3,16 +3,26 @@
 //!
 //! frame-rust never handles a password: the user signs in once in SteamCMD's own window and later
 //! runs reuse the session SteamCMD saved.
+//!
+//! On Linux the window is a terminal emulator, and frame-rust remembers the account name typed
+//! there instead of reading SteamCMD's `config.vdf`, whose place differs between packages.
 
 use std::fs::{self, File};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 const WALLPAPER_ENGINE_APP: &str = "431960";
+/// Time one run gets besides what the item's size needs; short in tests, to try a hang.
+const BASE_WAIT_SECS: u64 = if cfg!(test) { 3 } else { 600 };
+/// Why [`open_login_window`] fails on a desktop without a known terminal emulator (Linux).
+pub const NO_TERMINAL: &str =
+    "No terminal app was found for signing in to Steam. Install one, then try again.";
 /// Asks for the account name, then hands over to SteamCMD for the password and Steam Guard.
+#[cfg(windows)]
 const SIGN_IN_SCRIPT: &str = "@echo off\r\n\
 title Sign in to Steam\r\n\
 echo Type your Steam account name. SteamCMD then asks for the password (it stays hidden while you\r\n\
@@ -22,16 +32,63 @@ set /p \"ACCOUNT=Account name: \"\r\n\
 \"%~dp0steamcmd.exe\" +login \"%ACCOUNT%\" +quit\r\n\
 echo.\r\n\
 pause\r\n";
+/// The same for a terminal: `$1` is SteamCMD, `$2` gets the account name once it is signed in.
+#[cfg(target_os = "linux")]
+const SIGN_IN_SCRIPT: &str = r#"#!/bin/sh
+echo "Type your Steam account name. SteamCMD then asks for the password (it stays hidden while you"
+echo "type) and for Steam Guard. frame-rust never sees either of them."
+echo
+printf 'Account name: '
+read -r account
+case $account in
+  '' | [!A-Za-z0-9]* | *[!A-Za-z0-9_.@-]*) echo "That is not a Steam account name." ;;
+  *)
+    if "$1" +@ShutdownOnFailedCommand 1 +login "$account" +quit; then
+      umask 077
+      printf '%s\n' "$account" > "$2"
+      echo
+      echo "Signed in. Close this window and download in frame-rust."
+    else
+      echo
+      echo "Sign-in did not succeed."
+    fi
+    ;;
+esac
+echo
+printf 'Press Enter to close. '
+read -r _
+"#;
+/// Terminal emulators and what goes before the command each one runs.
+#[cfg(target_os = "linux")]
+const TERMINALS: [(&str, &[&str]); 11] = [
+    ("xdg-terminal-exec", &[]),
+    ("ptyxis", &["--new-window", "--"]),
+    ("kgx", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("x-terminal-emulator", &["-e"]),
+    ("kitty", &[]),
+    ("alacritty", &["-e"]),
+    ("foot", &[]),
+    ("xterm", &["-e"]),
+];
+#[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// SteamCMD locks its own folder, so downloads run one at a time.
 static RUNNING: Mutex<()> = Mutex::new(());
-/// `config.vdf` timestamp when Steam last refused the saved session.
+/// Timestamp of the saved session's file when Steam last refused it.
 static REFUSED_SESSION: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// Process group of the running SteamCMD, and whether the app is quitting.
+#[cfg(target_os = "linux")]
+static GROUP: Mutex<(Option<u32>, bool)> = Mutex::new((None, false));
 
 /// Finds `steamcmd\steamcmd.exe` inside or next to the folder of the running executable, or where
 /// the `FRAME_RUST_STEAMCMD` environment variable points.
+#[cfg(windows)]
 #[must_use]
 pub fn locate() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FRAME_RUST_STEAMCMD").map(PathBuf::from) {
@@ -44,6 +101,50 @@ pub fn locate() -> Option<PathBuf> {
         .flatten()
         .map(|d| d.join("steamcmd").join("steamcmd.exe"))
         .find(|p| p.is_file())
+}
+
+/// Finds `steamcmd` or `steamcmd.sh` on `PATH`, where distribution packages and manual installs
+/// put it, or where the `FRAME_RUST_STEAMCMD` environment variable points.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn locate() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("FRAME_RUST_STEAMCMD").map(PathBuf::from) {
+        return is_program(&path).then_some(path);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    candidates(&path, home.as_deref())
+        .into_iter()
+        .find(|p| is_program(p))
+}
+
+/// Where SteamCMD may be, best first. Relative `PATH` entries are skipped.
+#[cfg(target_os = "linux")]
+fn candidates(path: &std::ffi::OsStr, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| [dir.join("steamcmd"), dir.join("steamcmd.sh")])
+        .collect();
+    // Debian's package installs to a folder a desktop session may not have on `PATH`.
+    found.extend(["/usr/games/steamcmd", "/usr/bin/steamcmd"].map(PathBuf::from));
+    if let Some(home) = home {
+        found.extend(
+            [
+                ".local/share/Steam/steamcmd/steamcmd.sh",
+                ".local/share/Steam/steamcmd.sh",
+                ".steam/steamcmd/steamcmd.sh",
+                "steamcmd/steamcmd.sh",
+            ]
+            .map(|p| home.join(p)),
+        );
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// State shown to the UI: `"missing"`, `"login"` (no usable session) or `"ready"`.
@@ -65,6 +166,7 @@ pub fn status() -> &'static str {
 }
 
 /// Opens the console window where the user signs in to Steam.
+#[cfg(windows)]
 pub fn open_login_window() -> Result<(), String> {
     let steamcmd = locate().ok_or("SteamCMD was not found")?;
     let script = steamcmd.with_file_name("frame-sign-in.cmd");
@@ -76,6 +178,72 @@ pub fn open_login_window() -> Result<(), String> {
         .spawn()
         .map(drop)
         .map_err(|e| format!("Could not open SteamCMD: {e}"))
+}
+
+/// Opens a terminal where the user signs in to Steam.
+#[cfg(target_os = "linux")]
+pub fn open_login_window() -> Result<(), String> {
+    let steamcmd = locate().ok_or("SteamCMD was not found")?;
+    let (terminal, before) = find_terminal().ok_or(NO_TERMINAL)?;
+    let script = data_dir().join("frame-sign-in.sh");
+    fs::create_dir_all(data_dir())
+        .and_then(|()| fs::write(&script, SIGN_IN_SCRIPT))
+        .map_err(|e| format!("Could not open SteamCMD: {e}"))?;
+    let mut child = Command::new(terminal)
+        .args(before)
+        .arg("/bin/sh")
+        .arg(script)
+        .arg(steamcmd)
+        .arg(account_file())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open a terminal: {e}"))?;
+    // Some terminals stay until closed; reap them without waiting here.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn find_terminal() -> Option<(PathBuf, &'static [&'static str])> {
+    let path = std::env::var_os("PATH")?;
+    TERMINALS.iter().find_map(|(name, before)| {
+        std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|p| is_program(p))
+            .map(|p| (p, *before))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn data_dir() -> PathBuf {
+    let downloads = crate::sources::external_downloads_dir();
+    downloads.parent().unwrap_or(&downloads).to_path_buf()
+}
+
+/// Holds the name of the account signed in from [`open_login_window`].
+#[cfg(target_os = "linux")]
+fn account_file() -> PathBuf {
+    data_dir().join("steamcmd-account")
+}
+
+/// Kills a running download and refuses new ones; the app is quitting.
+#[cfg(target_os = "linux")]
+pub fn stop_running() {
+    let mut group = GROUP.lock().unwrap_or_else(PoisonError::into_inner);
+    group.1 = true;
+    if let Some(pid) = group.0 {
+        kill_group(pid);
+    }
+}
+
+/// `steamcmd.sh` runs the real program as its child, so the whole group has to go.
+#[cfg(target_os = "linux")]
+fn kill_group(pid: u32) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
 }
 
 /// Downloads a Workshop item, plus the wallpaper it depends on, into `content_dir\<id>`.
@@ -120,9 +288,9 @@ fn fetch(
     if target.exists() {
         return Err(format!("{} already exists", target.display()));
     }
-    // Same drive as the collection, so the finished folder is moved in one step. Kept out of the
-    // collection because Steam's own bookkeeping file there would mark it as managed by Steam.
-    let staging = steamcmd.with_file_name("frame-staging").join(id);
+    // Next to the collection, so the finished folder is moved in one step. Kept out of the
+    // collection itself, which is scanned for wallpapers.
+    let staging = staging_dir(content_dir, id)?;
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("Could not create a download folder: {e}"))?;
     let result = run(steamcmd, account, &staging, id, size_bytes, on_stage).and_then(|()| {
@@ -138,6 +306,18 @@ fn fetch(
     result.map(|()| target)
 }
 
+fn staging_dir(content_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    // A collection that is a link to another disk is moved into where it really is. Windows
+    // keeps the path as written: SteamCMD does not take `\\?\` paths.
+    #[cfg(target_os = "linux")]
+    let content_dir = &fs::canonicalize(content_dir)
+        .map_err(|e| format!("The wallpaper library folder was not found: {e}"))?;
+    let parent = content_dir
+        .parent()
+        .ok_or("The wallpaper library folder was not found")?;
+    Ok(parent.join("frame-staging").join(id))
+}
+
 fn run(
     steamcmd: &Path,
     account: &str,
@@ -148,13 +328,14 @@ fn run(
 ) -> Result<(), String> {
     let log_path = staging.join("steamcmd-output.txt");
     // Ten minutes plus the time the item needs at 250 KB/s.
-    let limit = Duration::from_secs(600 + size_bytes / 250_000);
+    let limit = Duration::from_secs(BASE_WAIT_SECS + size_bytes / 250_000);
     let mut last_error = String::new();
     // Steam gives up on slow items by itself; a new run resumes where it stopped.
     for _ in 0..3 {
         on_stage("connecting");
         let log = File::create(&log_path).map_err(|e| format!("Could not write a log: {e}"))?;
-        let mut child = Command::new(steamcmd)
+        let mut command = Command::new(steamcmd);
+        command
             .args([
                 "+@NoPromptForPassword",
                 "1",
@@ -166,12 +347,10 @@ fn run(
             .args(["+login", account])
             .args(["+workshop_download_item", WALLPAPER_ENGINE_APP, id])
             .arg("+quit")
-            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(log)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not start SteamCMD: {e}"))?;
+            .stderr(Stdio::null());
+        let mut child = spawn(command)?;
         let started = Instant::now();
         let mut downloading = false;
         loop {
@@ -179,6 +358,8 @@ fn run(
                 Ok(Some(_)) => break,
                 Ok(None) if started.elapsed() < limit => {}
                 _ => {
+                    #[cfg(target_os = "linux")]
+                    kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("Steam took too long to answer".to_string());
@@ -189,6 +370,10 @@ fn run(
                 on_stage("downloading");
             }
             std::thread::sleep(Duration::from_millis(300));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            GROUP.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
         }
         let output = fs::read(&log_path).unwrap_or_default();
         match read_outcome(&String::from_utf8_lossy(&output), id) {
@@ -204,6 +389,29 @@ fn run(
         }
     }
     Err(last_error)
+}
+
+#[cfg(windows)]
+fn spawn(mut command: Command) -> Result<Child, String> {
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not start SteamCMD: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn(mut command: Command) -> Result<Child, String> {
+    use std::os::unix::process::CommandExt;
+    let mut group = GROUP.lock().unwrap_or_else(PoisonError::into_inner);
+    if group.1 {
+        return Err("frame-rust is quitting".to_string());
+    }
+    let child = command
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Could not start SteamCMD: {e}"))?;
+    group.0 = Some(child.id());
+    Ok(child)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,19 +457,42 @@ fn workshop_dir(staging: &Path, kind: &str) -> PathBuf {
         .join(WALLPAPER_ENGINE_APP)
 }
 
+/// The file that changes when the user signs in again.
+#[cfg(windows)]
 fn config_path(steamcmd: &Path) -> PathBuf {
     steamcmd.with_file_name("config").join("config.vdf")
+}
+
+#[cfg(target_os = "linux")]
+fn config_path(_steamcmd: &Path) -> PathBuf {
+    account_file()
 }
 
 fn config_stamp(steamcmd: &Path) -> Option<SystemTime> {
     fs::metadata(config_path(steamcmd)).ok()?.modified().ok()
 }
 
+#[cfg(windows)]
 fn saved_account(steamcmd: &Path) -> Option<String> {
     parse_saved_account(&fs::read_to_string(config_path(steamcmd)).ok()?)
 }
 
+#[cfg(target_os = "linux")]
+fn saved_account(steamcmd: &Path) -> Option<String> {
+    let name = fs::read_to_string(config_path(steamcmd)).ok()?;
+    Some(name.trim().to_string()).filter(|n| is_account_name(n))
+}
+
+/// Safe to pass as the argument of `+login`: nothing SteamCMD would read as another command.
+fn is_account_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+}
+
 /// First account of a `config.vdf` that also holds a saved session.
+#[cfg(any(windows, test))]
 fn parse_saved_account(config: &str) -> Option<String> {
     if !config.contains("\"ConnectCache\"") {
         return None;
@@ -269,11 +500,7 @@ fn parse_saved_account(config: &str) -> Option<String> {
     let (_, rest) = config.split_once("\"Accounts\"")?;
     let (_, rest) = rest.split_once('{')?;
     let name = rest.trim_start().strip_prefix('"')?.split('"').next()?;
-    let valid = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
-    valid.then(|| name.to_string())
+    is_account_name(name).then(|| name.to_string())
 }
 
 fn missing_dependency(item_dir: &Path, content_dir: &Path) -> Option<String> {
@@ -353,6 +580,139 @@ mod tests {
         fs::create_dir_all(root.join("10")).expect("dir");
         assert_eq!(missing_dependency(&item, &root), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linux/scripts/fake-steamcmd.sh")
+    }
+
+    /// Runs one download of `id` with the fake SteamCMD into a fresh library.
+    #[cfg(target_os = "linux")]
+    fn fake_fetch(id: &str) -> (PathBuf, Vec<String>, Result<PathBuf, String>) {
+        let root = std::env::temp_dir().join(format!("frame-fake-{id}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let library = root.join("content/431960");
+        fs::create_dir_all(&library).expect("library");
+        let mut stages = Vec::new();
+        let result = fetch(&fake(), "someone", &library, id, 0, &mut |s| {
+            stages.push(s.to_string());
+        });
+        assert!(
+            !root.join("content/frame-staging").join(id).exists(),
+            "{id}"
+        );
+        (root, stages, result)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_is_moved_into_the_library_also_after_a_timeout() {
+        for id in ["1", "7"] {
+            let (root, stages, result) = fake_fetch(id);
+            let item = result.expect("downloaded");
+            assert_eq!(item, root.join("content/431960").join(id));
+            assert!(item.join("project.json").is_file());
+            assert_eq!(stages.last().map(String::as_str), Some("saving"));
+            let again = fetch(
+                &fake(),
+                "someone",
+                item.parent().unwrap(),
+                id,
+                0,
+                &mut |_| {},
+            );
+            assert!(again.unwrap_err().contains("already exists"));
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failures_leave_the_library_empty_and_do_not_name_the_account() {
+        for (id, message) in [
+            ("2", "Your Steam session expired. Sign in again."),
+            ("3", "Steam could not download it: File Not Found"),
+            ("5", "Steam did not finish the download"),
+            ("6", "Steam sent something that is not a wallpaper"),
+        ] {
+            let (root, _, result) = fake_fetch(id);
+            assert_eq!(result.unwrap_err(), message);
+            assert_eq!(
+                fs::read_dir(root.join("content/431960")).unwrap().count(),
+                0
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_steamcmd_is_stopped_with_its_children() {
+        let started = Instant::now();
+        let (root, _, result) = fake_fetch("4");
+        assert_eq!(result.unwrap_err(), "Steam took too long to answer");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let pid = fs::read_to_string(root.join("content/frame-staging/4.pid")).expect("pid");
+        // Gone, or a zombie until its new parent reaps it.
+        std::thread::sleep(Duration::from_millis(200));
+        let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
+        assert!(stat.is_empty() || stat.contains(") Z "), "{stat}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sign_in_script_saves_the_account_only_after_success() {
+        use std::io::Write;
+        let saved = std::env::temp_dir().join(format!("frame-account-{}", std::process::id()));
+        for (typed, kept) in [
+            ("some_user\n\n", Some("some_user\n")),
+            ("wrong\n\n", None),
+            ("x +quit\n\n", None),
+            ("+quit\n\n", None),
+            ("$(id)\n\n", None),
+            ("\n\n", None),
+        ] {
+            let _ = fs::remove_file(&saved);
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", SIGN_IN_SCRIPT, "sign-in"])
+                .arg(fake())
+                .arg(&saved)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("sh");
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(typed.as_bytes()).expect("type");
+            drop(stdin);
+            child.wait().expect("wait");
+            assert_eq!(fs::read_to_string(&saved).ok().as_deref(), kept, "{typed}");
+        }
+        let _ = fs::remove_file(&saved);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steamcmd_is_looked_for_on_path_then_where_packages_put_it() {
+        let found = candidates("relative:/opt/bin".as_ref(), Some(Path::new("/home/u")));
+        assert_eq!(found[0], Path::new("/opt/bin/steamcmd"));
+        assert_eq!(found[1], Path::new("/opt/bin/steamcmd.sh"));
+        assert!(found.iter().all(|p| p.is_absolute()));
+        assert!(found.contains(&PathBuf::from("/usr/games/steamcmd")));
+        assert!(found.contains(&PathBuf::from(
+            "/home/u/.local/share/Steam/steamcmd/steamcmd.sh"
+        )));
+        assert!(!is_program(Path::new("/etc/hostname")));
+        assert!(is_program(&fake()));
+    }
+
+    #[test]
+    fn account_names_cannot_be_read_as_commands() {
+        assert!(is_account_name("some_user.1@x-y"));
+        for name in ["", "+quit", "-x", "a b", "a\"b", "a;b", "a\nb"] {
+            assert!(!is_account_name(name), "{name:?}");
+        }
     }
 
     /// `FRAME_RUST_STEAMCMD=... FRAME_TEST_ITEM=<id> cargo test -p frame-ui -- --ignored steamcmd`

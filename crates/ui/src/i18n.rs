@@ -103,5 +103,13 @@ mod tests {
             missing.is_empty(),
             "Turkish catalog missing keys from zh-CN: {missing:?}"
         );
+        let missing: Vec<&String> = tr_catalog()
+            .keys()
+            .filter(|k| !zh_cn_catalog().contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "zh-CN catalog missing keys from Turkish: {missing:?}"
+        );
     }
 }

@@ -699,5 +699,16 @@
   "yt.upToRes": "最高 {height}p",
   "yt.urlLabel": "YouTube 视频 URL",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=... 或 https://youtu.be/...",
-  "yt.working": "正在处理…"
+  "yt.working": "正在处理…",
+  "discover.guide.steamcmd": "<strong>创意工坊下载会直接存入你的壁纸库。</strong>在下方选择一张壁纸并点击<strong>下载</strong>；完成后它会出现在<strong>已安装</strong>中。你也可以浏览我们 100% 免费的内置来源：",
+  "toast.steamcmdLogin": "请在刚打开的窗口中登录 Steam，然后重试",
+  "toast.steamcmdNoTerminal": "未找到可用于登录 Steam 的终端应用。请安装一个终端后重试。",
+  "toast.steamcmdReady": "已登录 Steam，现在可以下载了。",
+  "workshop.download": "下载",
+  "workshop.hintDownload": "从 Steam 直接下载到你的壁纸库。",
+  "workshop.hintDownloading": "下载期间可以继续浏览。",
+  "workshop.hintSignIn": "打开 Valve 的 SteamCMD 窗口。密码只留在该窗口中。",
+  "workshop.signIn": "登录 Steam",
+  "workshop.stage.connecting": "正在连接 Steam…",
+  "workshop.stage.saving": "正在添加到壁纸库…"
 }
