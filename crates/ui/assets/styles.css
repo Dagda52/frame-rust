@@ -729,6 +729,10 @@ html, body {
   transition: border-color 90ms ease;
 }
 
+/* With `min-height: 0` WebKitGTK keeps the old row heights when the columns change width, and the
+   cards overlap at narrow windows, after a resize or beside the open filter drawer. */
+:root[data-platform="linux"] .wp-card { min-height: auto; }
+
 .wp-card:hover { border-color: var(--stroke-strong); }
 .wp-card.is-selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .wp-card-media-slot { position: absolute; inset: 0; overflow: hidden; }
