@@ -375,6 +375,29 @@ impl WallpaperSupervisor {
         Ok(())
     }
 
+    /// Restarts only the workers showing `normalized_key`, leaving other monitors untouched.
+    pub fn reload_wallpaper(
+        &mut self,
+        normalized_key: &str,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        if self.paused {
+            return Ok(());
+        }
+        let targets: Vec<(String, PathBuf, String)> = self
+            .workers
+            .iter()
+            .filter(|(_, s)| {
+                frame_scene::normalize_wallpaper_key(&s.wallpaper_path) == normalized_key
+            })
+            .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
+            .collect();
+        for (key, path, title) in targets {
+            self.apply_on_monitor(&key, path, Some(title), settings)?;
+        }
+        Ok(())
+    }
+
     /// Returns the primary active wallpaper path, if any.
     #[must_use]
     pub fn active_path(&self) -> Option<&Path> {
