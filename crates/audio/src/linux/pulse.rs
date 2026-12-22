@@ -131,6 +131,8 @@ pub(super) struct Identity {
     pub peer_pid: Option<u32>,
     /// `application.name`.
     pub app_name: String,
+    /// `application.process.binary`, the program's file name.
+    pub binary: String,
     /// `pipewire.access.portal.app_id`, set for sandboxed clients.
     pub portal_app_id: String,
     /// `pipewire.access` is `flatpak`.
@@ -326,6 +328,7 @@ fn identity(prop: impl Fn(&CStr) -> Option<String>) -> Identity {
         pid: prop(c"application.process.id").and_then(|v| v.parse().ok()),
         peer_pid: prop(c"pipewire.sec.pid").and_then(|v| v.parse().ok()),
         app_name: prop(c"application.name").unwrap_or_default(),
+        binary: prop(c"application.process.binary").unwrap_or_default(),
         portal_app_id: prop(c"pipewire.access.portal.app_id").unwrap_or_default(),
         sandboxed: prop(c"pipewire.access").is_some_and(|v| v == "flatpak"),
     }
