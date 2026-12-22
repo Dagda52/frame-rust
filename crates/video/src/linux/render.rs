@@ -114,11 +114,25 @@ unsafe extern "C" fn on_mpv_update(ctx: *mut c_void) {
 
 /// `mpv_opengl_init_params::get_proc_address`: resolves GL symbols through EGL.
 unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    // SAFETY: `name` is a NUL-terminated string from mpv.
+    let name = unsafe { CStr::from_ptr(name) };
+    if name == c"glFenceSync" {
+        return no_fence as *mut c_void;
+    }
     // SAFETY: `ctx` is the `EglWindow` the render context was created with; it outlives the
-    // render context. `name` is a NUL-terminated string from mpv.
-    let (egl, name) = unsafe { (&*(ctx as *const EglWindow), CStr::from_ptr(name)) };
+    // render context.
+    let egl = unsafe { &*(ctx as *const EglWindow) };
     name.to_str()
         .map_or(std::ptr::null_mut(), |name| egl.proc_address(name))
+}
+
+/// The `glFenceSync` given to libmpv: creates nothing and returns 0, as GL does on an error.
+///
+/// libmpv creates a fence after every frame and only frees them when it swaps buffers itself,
+/// which it never does behind the render API (seen with 0.41): about 0.5 MB a minute at 30 fps.
+/// Its other use of fences, mapped upload buffers, is off here.
+extern "system" fn no_fence(_condition: u32, _flags: u32) -> *mut c_void {
+    std::ptr::null_mut()
 }
 
 /// A created `mpv_render_context`; freed on drop (with the GL context current).
@@ -472,6 +486,21 @@ mod tests {
     #[test]
     fn idle_signal_has_no_work() {
         assert_eq!(RenderSignal::default().take(), None);
+    }
+
+    #[test]
+    fn libmpv_gets_no_fences_that_it_would_never_free() {
+        // SAFETY: the context is not used for this name.
+        let fence_sync = unsafe { get_proc_address(std::ptr::null_mut(), c"glFenceSync".as_ptr()) };
+        assert!(!fence_sync.is_null(), "libmpv needs the function itself");
+        // SAFETY: this is `no_fence`, which has this signature.
+        let fence_sync = unsafe {
+            std::mem::transmute::<*mut c_void, extern "system" fn(u32, u32) -> *mut c_void>(
+                fence_sync,
+            )
+        };
+        const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+        assert!(fence_sync(SYNC_GPU_COMMANDS_COMPLETE, 0).is_null());
     }
 
     #[test]
