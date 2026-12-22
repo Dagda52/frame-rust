@@ -48,7 +48,10 @@ use frame_render::{
 #[cfg(any(windows, target_os = "linux"))]
 use frame_scene::WallpaperProject;
 #[cfg(any(windows, target_os = "linux"))]
-use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
+use frame_video::{
+    MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode,
+    VideoScalingQuality,
+};
 
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|info| {
@@ -954,9 +957,20 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
+    let scaling_quality = if has_flag(flag_args, "--fast-scaling") {
+        VideoScalingQuality::Fast
+    } else if has_flag(flag_args, "--hq-scaling")
+        || saved_settings.quality_preset.eq_ignore_ascii_case("ultra")
+    {
+        VideoScalingQuality::High
+    } else {
+        VideoScalingQuality::Fast
+    };
+
     let player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
+        scaling_quality,
         muted,
         volume,
         speed,
