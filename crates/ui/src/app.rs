@@ -1557,6 +1557,8 @@ impl UiApp {
     /// are gone, without changing the saved assignments.
     #[cfg(target_os = "linux")]
     fn follow_monitors(&mut self) {
+        use crate::linux::monitors::SharedWorker;
+
         if crate::linux::monitors::take_change() {
             // The outputs settle shortly after the signal.
             self.monitors_due = Some(Instant::now() + Duration::from_millis(500));
@@ -1573,15 +1575,25 @@ impl UiApp {
             return;
         }
         self.monitors_due = None;
-        if let Some(running) = self.supervisor.worker_keys()
-            && !self.assignments.waiting
-        {
+        if self.supervisor.worker_keys().is_some() && !self.assignments.waiting {
             let connected = connected_monitors();
-            let desired = crate::linux::monitors::desired_workers(
+            let mut desired = crate::linux::monitors::desired_workers(
                 &self.settings.worker_assignments(&connected),
                 self.settings.resolved_default_monitor(),
                 &connected,
             );
+            if let Some(shared) = self.supervisor.shared_wallpaper()
+                && !desired.is_empty()
+            {
+                match crate::linux::monitors::plan_shared_worker(shared, &desired, &connected) {
+                    SharedWorker::Keep => {
+                        desired = BTreeMap::from([("default".to_string(), shared.to_path_buf())]);
+                    }
+                    SharedWorker::StopFirst => self.supervisor.stop_monitor("default"),
+                    SharedWorker::Split => {}
+                }
+            }
+            let running = self.supervisor.worker_keys().unwrap_or_default();
             for (key, path) in desired.iter().filter(|(k, _)| !running.contains(k)) {
                 let title = self.find_title_for_path(path);
                 if let Err(err) =

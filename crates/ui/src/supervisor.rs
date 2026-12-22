@@ -517,6 +517,14 @@ impl WallpaperSupervisor {
         (!self.halted).then(|| self.workers.keys().cloned().collect())
     }
 
+    /// The wallpaper of the one worker that covers all displays, if that is what runs.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn shared_wallpaper(&self) -> Option<&Path> {
+        let slot = self.workers.get("default")?;
+        Some(&slot.wallpaper_path)
+    }
+
     /// Pauses or resumes all active wallpapers (stopping workers while paused for guaranteed 0% GPU).
     pub fn set_paused(&mut self, paused: bool, settings: &AppSettings) -> Result<(), String> {
         if self.paused == paused {

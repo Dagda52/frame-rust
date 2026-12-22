@@ -2,7 +2,7 @@
 //! `org.gnome.Mutter.DisplayConfig` `MonitorsChanged` signal that says when to look again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use zbus::blocking::{Connection, MessageIterator};
@@ -41,6 +41,33 @@ pub(crate) fn desired_workers(
         .iter()
         .filter_map(|(key, path)| Some((plan(key)?, path.clone())))
         .collect()
+}
+
+/// What happens to the all-displays worker when the displays change.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SharedWorker {
+    /// It shows what every connected display needs.
+    Keep,
+    /// It has to stop first: only some displays need its wallpaper, and a display given what all
+    /// displays show gets no worker of its own.
+    StopFirst,
+    /// Starting another wallpaper on one display splits it into one worker per display.
+    Split,
+}
+
+/// Plans the all-displays worker showing `shared` for the `desired` workers.
+pub(crate) fn plan_shared_worker(
+    shared: &Path,
+    desired: &BTreeMap<String, PathBuf>,
+    connected: &BTreeSet<String>,
+) -> SharedWorker {
+    if desired.values().any(|path| path != shared) {
+        SharedWorker::Split
+    } else if desired.contains_key("default") || connected.iter().all(|m| desired.contains_key(m)) {
+        SharedWorker::Keep
+    } else {
+        SharedWorker::StopFirst
+    }
 }
 
 fn listen() -> zbus::Result<()> {
@@ -89,6 +116,23 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn the_shared_worker_stays_only_if_it_shows_what_every_display_needs() {
+        let plan = |desired: &[(&str, &str)], connected: &[&str]| {
+            plan_shared_worker(Path::new("a"), &map(desired), &set(connected))
+        };
+        let both = ["eDP-1", "DP-2"];
+        assert_eq!(plan(&[("default", "a")], &both), SharedWorker::Keep);
+        // A wallpaper saved for a display that is away leaves one entry per display.
+        let same = [("DP-2", "a"), ("eDP-1", "a")];
+        assert_eq!(plan(&same, &both), SharedWorker::Keep);
+        assert_eq!(plan(&same[1..], &["eDP-1"]), SharedWorker::Keep);
+        // Docked again with a wallpaper on the default display only.
+        assert_eq!(plan(&same[..1], &both), SharedWorker::StopFirst);
+        let mixed = [("DP-2", "b"), ("eDP-1", "a")];
+        assert_eq!(plan(&mixed, &both), SharedWorker::Split);
     }
 
     #[test]
