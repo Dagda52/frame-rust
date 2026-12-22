@@ -2531,3 +2531,14 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
   .app-backdrop i { display: none; }
   :root { --glass: #1a1d23; --glass-float: #22262d; }
 }
+
+/* "Try on desktop": the button under the inspector actions and the bar while trying */
+.btn-try { width: 100%; justify-content: center; }
+.btn-try[hidden], .try-bar[hidden] { display: none; }
+.try-bar {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin: 8px 10px 0; padding: 8px 8px 8px 16px;
+  border-radius: var(--r-pane); background: var(--glass-float); border: 1px solid var(--glass-edge); box-shadow: var(--glass-light);
+}
+.try-bar-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; }
+.try-bar-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.try-bar-text span { white-space: nowrap; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }

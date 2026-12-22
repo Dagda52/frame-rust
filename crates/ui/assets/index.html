@@ -287,6 +287,7 @@
                   </svg>
                 </button>
               </div>
+              <button class="win-btn btn-try" id="btn-try" data-i18n="try.button">Try on desktop</button>
             </div>
 
             <div class="we-assets-warn" id="wp-we-assets-warn" hidden>
@@ -528,6 +529,7 @@
                 <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser" data-i18n-title="workshop.browserTitle" data-i18n="workshop.browser">Browser</button>
                 <button class="win-btn" id="ws-btn-steam-downloads" title="Open Steam Downloads queue if Steam paused Workshop downloads" data-i18n-title="workshop.downloadsTitle" data-i18n="workshop.downloads">Downloads</button>
               </div>
+              <button class="win-btn btn-try" id="ws-btn-try" data-i18n="try.button" hidden>Try on desktop</button>
               <div class="ws-dl-progress" id="ws-dl-progress" hidden>
                 <div class="ws-dl-top">
                   <span class="ws-dl-stage-wrap">
@@ -1249,6 +1251,16 @@
           </section>
         </div>
       </main>
+
+      <!-- The wallpaper being tried: keep it or go back -->
+      <div class="try-bar" id="try-bar" role="region" tabindex="-1" aria-label="Try on desktop" data-i18n-aria-label="try.button" hidden>
+        <div class="try-bar-text">
+          <strong id="try-title" aria-live="polite"></strong>
+          <span id="try-sub"></span>
+        </div>
+        <button type="button" class="win-btn-accent" id="try-keep" data-i18n="try.keep">Keep</button>
+        <button type="button" class="win-btn" id="try-back">Go back</button>
+      </div>
 
       <!-- Subtle Native Status Strip -->
       <footer class="statusbar">
