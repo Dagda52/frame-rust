@@ -131,7 +131,7 @@ impl StreamManifest {
     /// Loads and validates `<dir>/stream.json`.
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
         let path = dir.join(STREAM_MANIFEST_FILE);
-        let raw = fs::read_to_string(&path)
+        let raw = crate::read_text_file(&path, crate::MAX_MANIFEST_BYTES)
             .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
         let parsed: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("Failed to parse `{}`: {e}", path.display()))?;

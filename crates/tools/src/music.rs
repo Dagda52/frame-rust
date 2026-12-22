@@ -6,7 +6,7 @@
 //! downloaded from the `https` URL the player names, and the on-desktop buttons are not shown,
 //! as wallpaper windows get no clicks there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,32 @@ use frame_scene::{AppSettings, MusicWallpaperConfig};
 
 use crate::present_stall::PresentStalls;
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag};
+
+/// Displays that did not get the newest frame, because they were paused or could not take it.
+/// Without a visualizer nothing else would draw them once the change is over, and they would
+/// keep showing the previous track.
+#[derive(Debug, Default)]
+struct OutdatedDisplays(HashSet<String>);
+
+impl OutdatedDisplays {
+    /// Records whether the display `name` got the current frame.
+    fn record(&mut self, name: &str, drawn: bool) {
+        if drawn {
+            self.0.remove(name);
+        } else {
+            self.0.insert(name.to_string());
+        }
+    }
+
+    /// Whether one of the `displays` that is not paused has to be drawn.
+    fn due<'a>(
+        &self,
+        mut displays: impl Iterator<Item = &'a str>,
+        is_paused: impl Fn(&str) -> bool,
+    ) -> bool {
+        displays.any(|name| self.0.contains(name) && !is_paused(name))
+    }
+}
 
 struct MusicRenderBundle {
     // Drop surfaces & renderer before gpu!
@@ -344,6 +370,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     // Linux: monitors owed a frame even while paused, and recovery of stalled windows.
     let mut unpainted = crate::unpainted_monitors(&host);
     let mut stalls = PresentStalls::default();
+    let mut outdated = OutdatedDisplays::default();
     // Drain any pre-existing latched mouse clicks before entering the event loop.
     let _ = host.take_raw_left_button_events();
     let (mut prev_lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
@@ -505,7 +532,13 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 && render_cfg.show_progress
                 && last_draw.elapsed() >= progress_idle_period;
 
-            let owed = !unpainted.is_empty();
+            let owed = !unpainted.is_empty()
+                || outdated.due(
+                    host.windows()
+                        .iter()
+                        .map(|w| w.monitor().device_name.as_str()),
+                    |dev| ev.pause_states.get(dev).is_some_and(|r| r.is_paused()),
+                );
             if needs_immediate || due_progress || ((continuous || owed) && now >= next_frame) {
                 break Some(ev);
             }
@@ -542,6 +575,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                     && ev.pause_states.get(dev).is_some_and(|r| r.is_paused())
                     && !unpainted.contains(dev)
                 {
+                    outdated.record(dev, false);
                     continue;
                 }
                 if let Some(ms) = bundle.surfaces.get(dev) {
@@ -552,6 +586,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                         Ok(()) => {
                             rendered_frames += 1;
                             unpainted.remove(dev);
+                            outdated.record(dev, true);
                         }
                         Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost)) => {
                             need_rebuild = true;
@@ -559,7 +594,12 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                         }
                         Err(RenderError::SurfaceAcquire(
                             SurfaceAcquireFailure::Timeout | SurfaceAcquireFailure::Outdated,
-                        )) => {}
+                        )) => {
+                            // Asking again is what makes `stalls` replace a stalled Linux window.
+                            if cfg!(target_os = "linux") {
+                                outdated.record(dev, false);
+                            }
+                        }
                         Err(err) => return Err(err.to_string()),
                     }
                 }
@@ -608,4 +648,24 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutdatedDisplays;
+
+    #[test]
+    fn a_display_that_missed_a_frame_is_drawn_once_it_is_no_longer_paused() {
+        let displays = || ["a", "b"].into_iter();
+        let mut outdated = OutdatedDisplays::default();
+        assert!(!outdated.due(displays(), |_| false));
+        outdated.record("a", false);
+        outdated.record("b", true);
+        assert!(!outdated.due(displays(), |name| name == "a"));
+        assert!(outdated.due(displays(), |_| false));
+        // An unplugged display must not keep the others drawing.
+        assert!(!outdated.due(["b"].into_iter(), |_| false));
+        outdated.record("a", true);
+        assert!(!outdated.due(displays(), |_| false));
+    }
 }

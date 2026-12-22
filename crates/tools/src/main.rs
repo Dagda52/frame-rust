@@ -74,7 +74,11 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     linux::init_logging();
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Lossy, so that a file name that is not Unicode is reported as missing instead of a panic.
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
     let result = match cmd {
@@ -917,7 +921,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let flag_args = &args[1..];
 
     let (media_path, project_title) = resolve_video_input(input)?;
-    if !media_path.exists() {
+    if !media_path.is_file() {
         return Err(format!(
             "video media file not found: `{}`",
             media_path.display()
@@ -1376,7 +1380,7 @@ fn cmd_bench_video(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "missing <video-or-project-dir> argument for `bench-video`".to_string())?;
     let flag_args = &args[1..];
     let (media_path, _) = resolve_video_input(input)?;
-    if !media_path.exists() {
+    if !media_path.is_file() {
         return Err(format!(
             "video media file not found: `{}`",
             media_path.display()

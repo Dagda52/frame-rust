@@ -293,6 +293,35 @@ fn follows_mock_players_on_a_private_bus() {
 }
 
 #[test]
+fn a_player_whose_object_appears_after_its_name_is_read_again() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("SKIPPED: dbus-daemon is not available");
+        return;
+    };
+    let mut monitor = SmtcMediaMonitor::start_on(Some(bus.1.clone()), Options::default());
+    // zbus answers calls with an error until the object is added, and sends no signal for it.
+    let conn = Builder::address(bus.1.as_str())
+        .unwrap()
+        .serve_at("/other", MockPlayer(Arc::default()))
+        .unwrap()
+        .name(format!("{PREFIX}late"))
+        .unwrap()
+        .build()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let state = MockState {
+        status: "Playing".into(),
+        title: "Late".into(),
+        ..MockState::default()
+    };
+    conn.object_server()
+        .at(PATH, MockPlayer(Arc::new(Mutex::new(state))))
+        .unwrap();
+    until("late player", || monitor.latest().title == "Late");
+    monitor.stop();
+}
+
+#[test]
 fn missing_bus_reports_nothing_and_stops_promptly() {
     let mut monitor = SmtcMediaMonitor::start_on(
         Some("unix:path=/nonexistent/frame-rust-bus".into()),

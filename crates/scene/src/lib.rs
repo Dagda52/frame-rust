@@ -2,6 +2,7 @@
 //! particle systems, puppet rigs, and Steam library resolution.
 
 pub mod config;
+pub mod files;
 pub mod flex;
 pub mod jsonc;
 pub mod library;
@@ -20,6 +21,9 @@ pub use config::{
     AppRule, AppRuleAction, AppSettings, MonitorWallpaperAssignment, MusicWallpaperConfig,
     NamedPlaylist, SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,
+};
+pub use files::{
+    MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, read_file, read_text_file,
 };
 pub use library::{
     LibraryScanResult, VIDEO_EXTENSIONS, WallpaperLibraryEntry, WallpaperSource,

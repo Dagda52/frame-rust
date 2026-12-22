@@ -4357,26 +4357,31 @@ impl SceneRenderer {
     /// Whether something on screen samples this video. Scenes with several versions stack them and
     /// leave all but one fully transparent; decoding those is wasted work.
     fn is_video_shown(&self, video: &Arc<GpuTexture>) -> bool {
-        let mut layers = self
-            .nodes
-            .iter()
-            .filter_map(|node| match node {
-                SceneNode::Image(layer) => Some(layer),
-                _ => None,
-            })
-            .filter(|layer| {
-                layer
-                    .passes
-                    .iter()
-                    .any(|pass| pass.textures.iter().any(|t| Arc::ptr_eq(t, video)))
-            })
-            .peekable();
-        // Sampled by something other than an image layer: assume it is visible.
-        layers.peek().is_none()
-            || layers.any(|layer| {
-                layer.visible.get()
-                    && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
-            })
+        // `video` itself, and one for each image layer slot that samples it.
+        let mut known_holders = 1;
+        for node in &self.nodes {
+            let SceneNode::Image(layer) = node else {
+                continue;
+            };
+            let slots = layer
+                .passes
+                .iter()
+                .flat_map(|pass| &pass.textures)
+                .filter(|t| Arc::ptr_eq(t, video))
+                .count();
+            if slots == 0 {
+                continue;
+            }
+            if layer.visible.get()
+                && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
+            {
+                return true;
+            }
+            known_holders += slots;
+        }
+        // Also held by a particle system, a model or a layer that scripts create: assume that is
+        // visible.
+        known_holders == 1 || Arc::strong_count(video) > known_holders
     }
 
     /// Conservatively returns `true` only when the scene has no scripts, video textures,
@@ -8467,6 +8472,7 @@ fn build_layer_effect_passes(
                     pass_spec
                         .bind
                         .iter()
+                        .filter(|b| b.index < MAX_TEXTURE_SLOTS)
                         .map(|b| b.index + 1)
                         .max()
                         .unwrap_or(0),
@@ -8495,6 +8501,7 @@ fn build_layer_effect_passes(
             let sampler_annots = extract_sampler_annotations(&vert_src, &frag_src);
             let needed_slots = sampler_annots
                 .iter()
+                .filter(|a| a.slot < MAX_TEXTURE_SLOTS)
                 .map(|a| a.slot + 1)
                 .max()
                 .unwrap_or(0)
@@ -8544,6 +8551,9 @@ fn build_layer_effect_passes(
 
             // Next, apply explicit `pass_spec.bind` entries (e.g. `previous` -> slot 0/1, `_rt_*`).
             for b in &pass_spec.bind {
+                if b.index >= MAX_TEXTURE_SLOTS {
+                    continue;
+                }
                 if b.index >= resolved_textures.len() {
                     resolved_textures.resize(b.index + 1, Arc::clone(fallback_white));
                     slot_is_bound.resize(b.index + 1, false);
@@ -10207,6 +10217,13 @@ fn resolve_rt_ref(
     fbo_map.get(name).map(Arc::clone)
 }
 
+/// Texture slots (`g_Texture0`, ...) a pass can use; shader stages can read at most 16.
+const MAX_TEXTURE_SLOTS: usize = 32;
+
+/// Largest unpacked texture that is loaded in parallel with others: 4096x4096 RGBA with mipmaps
+/// takes 85 MiB.
+const MAX_PRELOAD_BYTES: usize = 128 * 1024 * 1024;
+
 /// Pre-decodes and uploads all static `.tex` files referenced by visible scene layers and
 /// effects in parallel across CPU cores (`std::thread::scope`), eliminating single-threaded
 /// LZ4/PNG/JPEG/downscale stalls when switching wallpapers.
@@ -10328,16 +10345,21 @@ fn preload_scene_textures_parallel(
                         let Some(bytes) = assets.read_bytes(resolved) else {
                             continue;
                         };
-                        let Ok(tf) = TexFile::from_bytes(&bytes) else {
+                        // Up to eight are unpacked at once; the main layer loader takes the
+                        // larger ones, one at a time.
+                        let Ok(tf) = TexFile::from_bytes_capped(&bytes, MAX_PRELOAD_BYTES) else {
                             continue;
                         };
                         tf
                     };
-                    // Leave embedded MP4 video streams (COM STA Media Foundation) and
-                    // spritesheets for the main layer loader.
+                    // Leave embedded MP4 video streams (COM STA Media Foundation),
+                    // spritesheets and pictures that decode to more for the main layer loader.
                     if tf.video_mp4_bytes().is_some()
                         || tf.images.len() > 1
                         || tf.spritesheet.is_some()
+                        || tf
+                            .decoded_rgba_bytes(0)
+                            .is_none_or(|n| n > MAX_PRELOAD_BYTES)
                     {
                         continue;
                     }
@@ -11514,6 +11536,177 @@ mod tests {
         assert!((rgba[center_idx] as i32 - 100).abs() <= 3);
         assert!((rgba[center_idx + 1] as i32 - 100).abs() <= 3);
         assert!(rgba[center_idx + 2] < 5);
+    }
+
+    #[test]
+    fn a_video_of_a_hidden_layer_still_plays_for_a_particle_system() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let tex = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0, 200, 0, 255].repeat(16));
+        let shown = |objects: &str| {
+            let scene = format!(
+                r#"{{"general":{{"orthogonalprojection":{{"width":64,"height":64}}}},
+                    "objects":[{objects}]}}"#
+            );
+            let pkg_bytes = build_synthetic_pkg(
+                "PKGV0002",
+                &[
+                    ("scene.json", scene.as_bytes()),
+                    ("models/clip.json", br#"{"material":"materials/clip.json"}"#),
+                    (
+                        "materials/clip.json",
+                        br#"{"passes":[{"shader":"fallback_test","textures":["clip"]}]}"#,
+                    ),
+                    (
+                        "particles/clip.json",
+                        br#"{"material":"materials/clip.json","maxcount":8,
+                             "emitter":[{"name":"sphererandom","rate":4}],
+                             "renderer":[{"name":"sprite"}]}"#,
+                    ),
+                    ("materials/clip.tex", &tex),
+                ],
+            );
+            let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+            let renderer = SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("load scene");
+            let SceneNode::Image(layer) = &renderer.nodes[0] else {
+                panic!("the first node is not an image layer");
+            };
+            let video = Arc::clone(&layer.passes[0].textures[0]);
+            renderer.is_video_shown(&video)
+        };
+        let layer = |id: u32, more: &str| {
+            format!(
+                r#"{{"id":{id},"name":"L{id}","image":"models/clip.json","size":"64 64"{more}}}"#
+            )
+        };
+        let clear = layer(1, r#","alpha":0.0"#);
+        let particles = r#"{"id":9,"name":"P","particle":"particles/clip.json"}"#;
+        assert!(shown(&layer(1, "")));
+        assert!(!shown(&clear));
+        assert!(!shown(&format!("{clear},{}", layer(2, r#","alpha":0.0"#))));
+        assert!(shown(&format!("{clear},{}", layer(2, ""))));
+        assert!(shown(&format!("{clear},{particles}")));
+    }
+
+    #[test]
+    fn text_with_a_point_size_that_is_not_a_number_is_drawn_at_the_default_size() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let draw = |size: &str| {
+            let scene = format!(
+                r#"{{"general":{{"orthogonalprojection":{{"width":64,"height":64}}}},
+                    "objects":[{{"id":1,"name":"T","text":"abc","pointsize":{size},
+                                 "origin":"32 32 0","size":"64 64"}}]}}"#
+            );
+            let pkg = build_synthetic_pkg("PKGV0002", &[("scene.json", scene.as_bytes())]);
+            let assets = SceneAssetSource::from_parts(PkgArchive::from_bytes(pkg).ok(), None, None);
+            SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("load text scene")
+                .render_to_rgba(&gpu, 64, 64, 0.0, None)
+                .expect("render offscreen RGBA")
+        };
+        assert_eq!(draw(r#""nan""#), draw("24"));
+    }
+
+    /// Loads a 64x64 scene with these extra files and draws its first frame.
+    fn draw_scene(scene: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let mut entries = vec![("scene.json", scene)];
+        entries.extend_from_slice(files);
+        let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &entries)).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("load scene")
+            .render_to_rgba(&gpu, 64, 64, 0.0, None)
+            .expect("render offscreen RGBA")
+    }
+
+    #[test]
+    fn a_scene_with_damaged_textures_still_shows_its_other_layers() {
+        let good =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0, 200, 0, 255].repeat(16));
+        let empty = build_synthetic_tex_v3(0, 0, 0, 0, 0, 0, -1, false, &[]);
+        let wide = build_synthetic_tex_v3(9, 0, 40_000, 1, 40_000, 1, -1, false, &[9; 40_000]);
+        let mut bomb = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, true, &[0; 64]);
+        bomb[79..83].copy_from_slice(&(200u32 << 20).to_le_bytes());
+        let scene = br#"{
+            "general": {"orthogonalprojection": {"width": 64, "height": 64}},
+            "objects": [
+                {"id": 1, "name": "A", "image": "models/empty.json", "origin": "8 8 0", "size": "16 16"},
+                {"id": 2, "name": "B", "image": "models/wide.json", "origin": "56 8 0", "size": "16 16"},
+                {"id": 3, "name": "C", "image": "models/bomb.json", "origin": "8 56 0", "size": "16 16"},
+                {"id": 4, "name": "D", "image": "models/good.json", "origin": "32 32 0", "size": "32 32"}
+            ]
+        }"#;
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, tex) in [
+            ("empty", empty),
+            ("wide", wide),
+            ("bomb", bomb),
+            ("good", good),
+        ] {
+            files.push((
+                format!("models/{name}.json"),
+                format!(r#"{{"material":"materials/{name}.json"}}"#).into_bytes(),
+            ));
+            files.push((
+                format!("materials/{name}.json"),
+                format!(r#"{{"passes":[{{"shader":"fallback_test","textures":["{name}"]}}]}}"#)
+                    .into_bytes(),
+            ));
+            files.push((format!("materials/{name}.tex"), tex));
+        }
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (&n[..], &d[..])).collect();
+        let rgba = draw_scene(scene, &files);
+        let center = (32 * 64 + 32) * 4;
+        assert!((i32::from(rgba[center + 1]) - 200).abs() <= 2);
+        assert!(rgba[center] < 5);
+    }
+
+    #[test]
+    fn effect_textures_beyond_the_last_slot_are_ignored() {
+        let tex = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0, 200, 0, 255].repeat(16));
+        let vert = b"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }
+";
+        let frag = br#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture88888888888; // {"default":"util/white"}
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord); }
+"#;
+        draw_scene(
+            br#"{
+                "general": {"orthogonalprojection": {"width": 64, "height": 64}},
+                "objects": [{"id": 1, "name": "A", "image": "models/a.json", "origin": "32 32 0",
+                             "size": "64 64", "effects": [{"file": "effects/e.json"}]}]
+            }"#,
+            &[
+                ("models/a.json", br#"{"material":"materials/a.json"}"#),
+                (
+                    "materials/a.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["a"]}]}"#,
+                ),
+                ("materials/a.tex", &tex),
+                (
+                    "effects/e.json",
+                    br#"{"passes":[{"material":"materials/e.json",
+                         "bind":[{"name":"previous","index":0},{"name":"previous","index":1e30}]}]}"#,
+                ),
+                ("materials/e.json", br#"{"passes":[{"shader":"e"}]}"#),
+                ("shaders/e.vert", vert),
+                ("shaders/e.frag", frag),
+            ],
+        );
     }
 
     #[test]

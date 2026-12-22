@@ -68,6 +68,10 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a player is left alone after a call to it timed out; doubles up to [`MAX_QUIET`].
 const QUIET: Duration = Duration::from_secs(5);
 const MAX_QUIET: Duration = Duration::from_secs(60);
+/// Reads of a player that answers with an error, [`REFUSED_RETRY`] apart, before waiting for one
+/// of its signals: a program may take its bus name before its player object is there.
+const REFUSED_TRIES: u32 = 5;
+const REFUSED_RETRY: Duration = Duration::from_secs(1);
 /// Pause between two bursts of signals, which bounds how often a flood is looked at.
 const BURST_GAP: Duration = Duration::from_millis(50);
 /// Most senders whose signals are kept between two looks at the mailbox.
@@ -422,6 +426,8 @@ struct Player {
     quiet: Duration,
     /// A read of all properties is owed.
     stale: bool,
+    /// Reads in a row that the player answered with an error.
+    refused: u32,
 }
 
 impl Player {
@@ -440,6 +446,7 @@ impl Player {
             quiet_until: None,
             quiet: QUIET,
             stale: false,
+            refused: 0,
         }
     }
 
@@ -776,10 +783,17 @@ fn read_player(signal: &Signal, conn: &Connection, player: &mut Player, activity
     let all: zbus::Result<HashMap<String, OwnedValue>> =
         call(conn, &player.owner, PATH, PROPERTIES, "GetAll", &(PLAYER,));
     player.called(&all);
+    if all.is_err() && player.reachable() {
+        player.refused += 1;
+        if player.refused < REFUSED_TRIES {
+            player.quiet_until = Some(Instant::now() + REFUSED_RETRY);
+        }
+    }
     // Read it again once the player is no longer left alone.
     player.stale = !player.reachable();
     match all {
         Ok(all) => {
+            player.refused = 0;
             player.apply(&all, activity);
             identify(signal, conn, player);
         }

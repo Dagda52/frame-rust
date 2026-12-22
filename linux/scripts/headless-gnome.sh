@@ -146,7 +146,12 @@ cmd_start() {
     # Only ever delete the env directory of this run, inside the verified private root.
     [[ ! -L "$DIR" && ! -L "$ENVDIR" ]] || die "$DIR or $ENVDIR is a symlink; refusing"
     [[ "$ENVDIR" == "$ROOT"/headless-*/env ]] || die "unexpected env directory $ENVDIR"
-    rm -rf -- "$ENVDIR"
+    # A session that was killed leaves its FUSE mounts behind.
+    local mount
+    for mount in gvfs doc; do
+        ! grep -qF " $RUNTIME/$mount " /proc/self/mounts || fusermount3 -uz "$RUNTIME/$mount" || true
+    done
+    rm -rf --one-file-system -- "$ENVDIR"
     mkdir -p -m 700 "$DIR"
     mkdir -p "$ENVDIR"/{home,config,userdata,cache,runtime} \
         "$ENVDIR/data/gnome-shell/modes" "$ENVDIR/data/gnome-shell/extensions" "$DIR/shots" "$DIR/logs"

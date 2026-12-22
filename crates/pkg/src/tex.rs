@@ -16,6 +16,14 @@ const MAX_IMAGES: u32 = 4096;
 const MAX_MIPMAPS: u32 = 32;
 const MAX_SPRITE_FRAMES: u32 = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+/// Safety cap for one image with its mipmaps. The largest image the cap above admits, 8192x8192
+/// RGBA, takes 341 MiB with mipmaps.
+const MAX_IMAGE_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Longest side of an embedded picture, the largest texture of desktop GPUs.
+const MAX_IMAGE_SIDE: u32 = 16_384;
+/// Safety cap for a file with several images, the pages of an animated texture: 16 pages of
+/// 4096x4096 RGBA, which is 96 frames of 1080p, or 64 such pages in DXT5.
+const MAX_ATLAS_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Pixel / compression format identified by `TEXI0001.format_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +263,12 @@ impl TexFile {
 
     /// Parses a `.tex` binary buffer from memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_capped(bytes, usize::MAX)
+    }
+
+    /// Like [`Self::from_bytes`], but fails when the images take more than `max_unpacked` bytes
+    /// after LZ4 decompression.
+    pub fn from_bytes_capped(bytes: &[u8], max_unpacked: usize) -> Result<Self> {
         let mut r = BinReader::new(bytes);
 
         let version_magic = r.read_nul_string(MAX_MAGIC_STRING, "tex_version_magic")?;
@@ -332,7 +346,19 @@ impl TexFile {
             _ => false,
         };
 
+        let total_cap = max_unpacked.min(if image_count > 1 {
+            MAX_ATLAS_DECOMPRESSED_BYTES
+        } else {
+            MAX_IMAGE_DECOMPRESSED_BYTES
+        });
+        // Embedded pictures and videos, 3D textures and formats not known here have other sizes.
+        let is_plain_pixels = free_image_format < 0
+            && !is_video_mp4
+            && !header.is_video_flag()
+            && (header.flags_raw & TEX_FLAG_IS_3D) == 0
+            && header.format.is_supported_for_png();
         let mut images = Vec::with_capacity(image_count as usize);
+        let mut total_decompressed = 0usize;
         for _ in 0..image_count {
             let mipmap_count = r.read_u32("tex_mipmap_count")?;
             if mipmap_count > MAX_MIPMAPS {
@@ -376,6 +402,29 @@ impl TexFile {
                         return Err(PkgError::OutOfBounds {
                             context: format!(
                                 "LZ4 decompressed size {decompressed_size} exceeds safety cap"
+                            ),
+                        });
+                    }
+                    // LZ4 keeps the start of a file readable, so an MP4 without its flags shows.
+                    let start = &raw_slice[..raw_slice.len().min(32)];
+                    let is_mp4 = start.windows(4).any(|w| w == b"ftyp");
+                    if is_plain_pixels
+                        && !is_mp4
+                        && decompressed_size > largest_mip_bytes(width, height)
+                    {
+                        return Err(PkgError::OutOfBounds {
+                            context: format!(
+                                "LZ4 decompressed size {decompressed_size} is too large for a \
+                                 {width}x{height} mipmap"
+                            ),
+                        });
+                    }
+                    total_decompressed = total_decompressed.saturating_add(decompressed_size);
+                    if total_decompressed > total_cap {
+                        return Err(PkgError::OutOfBounds {
+                            context: format!(
+                                "LZ4 decompressed images exceed the total safety cap of \
+                                 {total_cap} bytes"
                             ),
                         });
                     }
@@ -458,18 +507,22 @@ impl TexFile {
         // Handle embedded FreeImage codecs (`TEXB0003`/`TEXB0004` with free_image_format >= 0)
         // or payloads beginning with standard PNG/JPEG/GIF/WebP/BMP/TIFF/HDR magic bytes.
         if self.free_image_format >= 0 || looks_like_encoded_image(&mip.data) {
-            let dyn_img = image::load_from_memory(&mip.data)
+            let decode = |format| {
+                embedded_reader(&mip.data, format)
+                    .and_then(|reader| reader.decode().map_err(|e| e.to_string()))
+            };
+            let rgba = decode(None)
                 .or_else(|first_err| {
-                    // TGA (`FIF_TARGA = 17`) has no leading magic header, so `load_from_memory`
-                    // requires an explicit format hint.
+                    // TGA (`FIF_TARGA = 17`) has no leading magic header, so it is not guessed
+                    // and requires an explicit format hint.
                     if self.free_image_format == 17 {
-                        image::load_from_memory_with_format(&mip.data, image::ImageFormat::Tga)
+                        decode(Some(image::ImageFormat::Tga))
                     } else {
                         Err(first_err)
                     }
                 })
-                .map_err(|e| PkgError::ImageCodec(format!("embedded codec decode failed: {e}")))?;
-            let rgba = dyn_img.to_rgba8();
+                .map_err(|e| PkgError::ImageCodec(format!("embedded codec decode failed: {e}")))?
+                .into_rgba8();
             let (w, h) = rgba.dimensions();
             return Ok(DecodedRgbaImage {
                 width: w,
@@ -562,9 +615,9 @@ impl TexFile {
                 decoded_via_embedded_codec: false,
             })
         } else {
-            let mut cropped = Vec::with_capacity((target_w * target_h * 4) as usize);
-            let src_stride = (mip_w * 4) as usize;
-            let dst_stride = (target_w * 4) as usize;
+            let src_stride = mip_w as usize * 4;
+            let dst_stride = target_w as usize * 4;
+            let mut cropped = Vec::with_capacity(dst_stride * target_h as usize);
             for row in 0..target_h as usize {
                 let start = row * src_stride;
                 cropped.extend_from_slice(&full_rgba[start..start + dst_stride]);
@@ -576,6 +629,29 @@ impl TexFile {
                 decoded_via_embedded_codec: false,
             })
         }
+    }
+
+    /// Bytes that [`Self::decode_image_to_rgba`] would return for `image_index`, read from the
+    /// headers only. `None` when they cannot be read.
+    #[must_use]
+    pub fn decoded_rgba_bytes(&self, image_index: usize) -> Option<usize> {
+        let mip = self.images.get(image_index)?.mipmaps.first()?;
+        let size = |format| {
+            embedded_reader(&mip.data, format)
+                .ok()?
+                .into_dimensions()
+                .ok()
+        };
+        let (w, h) = if self.free_image_format >= 0 || looks_like_encoded_image(&mip.data) {
+            size(None).or_else(|| {
+                (self.free_image_format == 17)
+                    .then(|| size(Some(image::ImageFormat::Tga)))
+                    .flatten()
+            })?
+        } else {
+            (mip.width, mip.height)
+        };
+        (w as usize).checked_mul(h as usize)?.checked_mul(4)
     }
 
     /// Decodes image `image_index` and saves it to `out_path` as a PNG file.
@@ -667,6 +743,36 @@ fn parse_spritesheet(r: &mut BinReader<'_>) -> Result<TexSpritesheet> {
     })
 }
 
+/// Upper bound for the pixels of one mipmap: RGBA, the largest known format, with the size rounded
+/// up to whole 4x4 blocks. A little extra room keeps padded files loading.
+fn largest_mip_bytes(width: u32, height: u32) -> usize {
+    let side = |n: u32| (n.max(1) as usize).next_multiple_of(4);
+    side(width)
+        .saturating_mul(side(height))
+        .saturating_mul(4)
+        .saturating_add(4096)
+}
+
+/// Reader for an embedded picture, of a guessed format if `format` is `None`.
+fn embedded_reader(
+    data: &[u8],
+    format: Option<image::ImageFormat>,
+) -> std::result::Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    let data = std::io::Cursor::new(data);
+    let mut reader = match format {
+        Some(format) => image::ImageReader::with_format(data, format),
+        None => image::ImageReader::new(data)
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_IMAGE_DECOMPRESSED_BYTES as u64);
+    reader.limits(limits);
+    Ok(reader)
+}
+
 fn looks_like_mp4(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
@@ -734,6 +840,89 @@ pub fn build_synthetic_tex_v3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_size_beyond_32_bits_does_not_panic() {
+        // 2^30 pixels wide and 0 high: no pixels, but the row size does not fit 32 bits.
+        let bytes = build_synthetic_tex_v3(0, 0, 1 << 30, 0, 1 << 30, 1, -1, false, &[]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        let _ = tex.decode_image_to_rgba(0);
+        let bytes = build_synthetic_tex_v3(0, 0, 1 << 30, 0, 5, 1, -1, false, &[]);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        let _ = tex.decode_image_to_rgba(0);
+    }
+
+    /// A file of `images` images with one mipmap each that promises to unpack to `promised` bytes.
+    fn lz4_tex(images: u32, size: u32, promised: u32) -> Vec<u8> {
+        let mut bytes = build_synthetic_tex_v3(0, 0, size, size, size, size, -1, true, &[0; 64]);
+        let count_at = 9 + 9 + 28 + 9;
+        let first = count_at + 8;
+        bytes[count_at..count_at + 4].copy_from_slice(&images.to_le_bytes());
+        let promised_at = first + 4 + 12;
+        bytes[promised_at..promised_at + 4].copy_from_slice(&promised.to_le_bytes());
+        let one = bytes[first..].to_vec();
+        for _ in 1..images {
+            bytes.extend_from_slice(&one);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_mipmap_cannot_unpack_to_more_than_its_pixels() {
+        assert!(TexFile::from_bytes(&lz4_tex(1, 8, 8 * 8 * 4)).is_ok());
+        let error = TexFile::from_bytes(&lz4_tex(1, 8, 200 << 20)).unwrap_err();
+        assert!(
+            error.to_string().contains("too large for a 8x8 mipmap"),
+            "{error}"
+        );
+    }
+
+    /// A gray PNG of `w`x`h` that is a few KB for hundreds of MB of pixels.
+    fn flat_png(w: u32, h: u32) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(w, h)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    #[test]
+    fn embedded_pictures_have_a_size_limit() {
+        let tex = |w, h| {
+            let bytes = build_synthetic_tex_v3(0, 0, w, h, w, h, 13, false, &flat_png(w, h));
+            TexFile::from_bytes(&bytes).unwrap()
+        };
+        // Known from the header, before any pixel is decoded.
+        let big = tex(8192, 8192);
+        assert!(big.images[0].mipmaps[0].data.len() < 1 << 20);
+        assert_eq!(big.decoded_rgba_bytes(0), Some(8192 * 8192 * 4));
+        assert_eq!(tex(64, 32).decoded_rgba_bytes(0), Some(64 * 32 * 4));
+        assert_eq!(
+            tex(16_384, 2).decode_image_to_rgba(0).unwrap().width,
+            16_384
+        );
+        assert!(tex(16_385, 2).decode_image_to_rgba(0).is_err());
+        // An 18-byte TGA header alone promises 1 GiB.
+        let mut tga = vec![0u8; 18];
+        (tga[2], tga[16], tga[17]) = (2, 32, 8);
+        tga[12..16].copy_from_slice(&[0, 64, 0, 64]);
+        let bytes = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, 17, false, &tga);
+        let tex = TexFile::from_bytes(&bytes).unwrap();
+        assert_eq!(tex.decoded_rgba_bytes(0), Some(16_384 * 16_384 * 4));
+        assert!(tex.decode_image_to_rgba(0).is_err());
+    }
+
+    #[test]
+    fn the_images_of_one_file_have_a_total_limit() {
+        // 4096x4096 RGBA pages, 64 MiB each.
+        let page = 4096 * 4096 * 4;
+        assert!(TexFile::from_bytes(&lz4_tex(16, 4096, page)).is_ok());
+        let error = TexFile::from_bytes(&lz4_tex(17, 4096, page)).unwrap_err();
+        assert!(error.to_string().contains("total safety cap"), "{error}");
+        let capped = |cap| TexFile::from_bytes_capped(&lz4_tex(2, 4096, page), cap);
+        assert!(capped(128 << 20).is_ok());
+        assert!(capped((128 << 20) - 1).is_err());
+    }
 
     #[test]
     fn decodes_lz4_compressed_dxt5_tex_with_padding_crop() {
