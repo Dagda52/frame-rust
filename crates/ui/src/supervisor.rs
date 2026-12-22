@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
 
+use crate::trial::{Slot, Snapshot, plan_restore};
 use crate::i18n::{tr_fmt, tr_or};
 #[cfg(target_os = "linux")]
 use crate::linux::worker::{
@@ -768,6 +769,146 @@ impl WallpaperSupervisor {
         }
     }
 
+    /// What runs now, for [`Self::restore`].
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        let slots: Vec<Slot> = self
+            .workers
+            .iter()
+            .filter(|(_, s)| self.paused || s.child.is_some())
+            .map(|(key, s)| Slot {
+                key: key.clone(),
+                path: s.wallpaper_path.clone(),
+                title: s.title.clone(),
+            })
+            .collect();
+        #[cfg(target_os = "linux")]
+        let halted = self.halted;
+        #[cfg(windows)]
+        let halted = self.workers.is_empty();
+        Snapshot {
+            halted: halted && slots.is_empty(),
+            paused: self.paused,
+            slots,
+        }
+    }
+
+    /// `true` while a worker shows `wallpaper_path`.
+    #[must_use]
+    pub fn has_live(&self, wallpaper_path: &Path) -> bool {
+        self.workers
+            .values()
+            .any(|s| s.child.is_some() && s.wallpaper_path == wallpaper_path)
+    }
+
+    /// Makes the workers show `snapshot` again without touching the saved settings.
+    pub fn restore(&mut self, snapshot: &Snapshot, settings: &AppSettings) -> Result<(), String> {
+        let connected = connected_monitors();
+        self.restore_with_monitors(snapshot, settings, &connected)
+    }
+
+    fn restore_with_monitors(
+        &mut self,
+        snapshot: &Snapshot,
+        settings: &AppSettings,
+        connected: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let running = self
+            .workers
+            .iter()
+            .filter(|(_, s)| s.child.is_some())
+            .map(|(key, s)| (key.clone(), s.wallpaper_path.clone()))
+            .collect();
+        let plan = plan_restore(&running, &snapshot.slots, connected);
+        self.last_error = None;
+        self.paused = snapshot.paused;
+        #[cfg(target_os = "linux")]
+        {
+            self.halted = snapshot.halted;
+            // The wallpaper being left must not come back if a restarted worker fails.
+            self.displaced.clear();
+        }
+        if snapshot.paused || snapshot.slots.is_empty() {
+            self.terminate_all_children();
+            self.workers = plan
+                .start
+                .into_iter()
+                .map(|s| {
+                    let slot = WorkerSlot {
+                        monitor_key: s.key.clone(),
+                        wallpaper_path: s.path,
+                        title: s.title,
+                        child: None,
+                        telemetry: Arc::default(),
+                        quiet: false,
+                    };
+                    (s.key, slot)
+                })
+                .collect();
+            return Ok(());
+        }
+
+        self.terminate_retiring_children("default");
+        let mut old: Vec<(String, Child)> = Vec::new();
+        for (key, mut slot) in std::mem::take(&mut self.workers) {
+            if plan.keep.contains(&key) {
+                self.workers.insert(key, slot);
+                continue;
+            }
+            self.completed_network_bytes = self
+                .completed_network_bytes
+                .saturating_add(take_slot_bytes(&slot.telemetry));
+            if let Some(child) = slot.child.take() {
+                old.push((key, child));
+            }
+        }
+
+        // As in a change of wallpaper, the old workers stay until the new ones have painted.
+        let mut started: Vec<(String, Option<OwnedNamedEvent>)> = Vec::new();
+        let mut result = Ok(());
+        for s in plan.start {
+            let (event_name, event) = if old.is_empty() {
+                (None, None)
+            } else {
+                self.new_ready_event()
+            };
+            match self.start_slot(&s.key, s.path, s.title, settings, event_name.as_deref()) {
+                Ok(slot) => {
+                    self.workers.insert(s.key.clone(), slot);
+                    started.push((s.key, event));
+                }
+                Err(err) => result = Err(err),
+            }
+        }
+        let to_all = started.iter().any(|(key, _)| key == "default");
+        for (key, child) in old {
+            let mut retiring = RetiringWorker {
+                child,
+                monitor_key: key,
+                ready_event: None,
+                heirs: Vec::new(),
+                started_at: Instant::now(),
+            };
+            if to_all {
+                retiring.monitor_key = "default".to_string();
+                retiring.ready_event = started[0].1.take();
+            } else if retiring.monitor_key == "default" {
+                retiring.heirs = std::mem::take(&mut started);
+            } else if let Some((_, event)) = started
+                .iter_mut()
+                .find(|(key, _)| *key == retiring.monitor_key)
+            {
+                retiring.ready_event = event.take();
+            } else {
+                terminate_child(retiring.child);
+                continue;
+            }
+            self.retiring.push(retiring);
+        }
+        self.restore_audio(settings);
+        result
+    }
+
     /// Drops the slots of workers that exited, so a reload does not start them again.
     #[cfg(target_os = "linux")]
     pub fn forget_exited(&mut self) {
@@ -1468,6 +1609,83 @@ mod tests {
         sup.apply_with_monitors("default", "/a".into(), None, &settings, &three())
             .expect("apply all");
         assert_eq!(audible(&sup, "/a"), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn going_back_restores_per_display_wallpapers_after_trying_one_on_all() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        for (monitor, path) in [("D2", "/b"), ("D3", "/c")] {
+            sup.apply_with_monitors(monitor, path.into(), None, &settings, &three())
+                .expect("apply");
+        }
+        let before = sup.snapshot();
+        sup.apply_with_monitors("default", "/t".into(), None, &settings, &three())
+            .expect("try");
+        sup.restore_with_monitors(&before, &settings, &three())
+            .expect("go back");
+        assert_eq!(shown(&sup), [("D1", "/a"), ("D2", "/b"), ("D3", "/c")]);
+        assert_eq!(sup.snapshot(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn going_back_from_one_display_restores_the_all_displays_worker() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        let before = sup.snapshot();
+        sup.apply_with_monitors("D2", "/t".into(), None, &settings, &three())
+            .expect("try");
+        sup.restore_with_monitors(&before, &settings, &three())
+            .expect("go back");
+        assert_eq!(shown(&sup), [("default", "/a")]);
+        assert!(sup.has_live(Path::new("/a")) && !sup.has_live(Path::new("/t")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn going_back_leaves_untouched_displays_running() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply");
+        let pid = |s: &WallpaperSupervisor, k: &str| s.workers[k].child.as_ref().map(Child::id);
+        let before = sup.snapshot();
+        let kept = pid(&sup, "D3");
+        sup.apply_with_monitors("D2", "/t".into(), None, &settings, &three())
+            .expect("try");
+        sup.restore_with_monitors(&before, &settings, &three())
+            .expect("go back");
+        assert_eq!(pid(&sup, "D3"), kept);
+        assert_eq!(sup.snapshot(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn going_back_restores_a_paused_state() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.set_paused(true, &settings).expect("pause");
+        let before = sup.snapshot();
+        assert!(before.paused);
+        sup.apply_with_monitors("default", "/t".into(), None, &settings, &three())
+            .expect("try");
+        sup.restore_with_monitors(&before, &settings, &three())
+            .expect("go back");
+        assert!(sup.is_paused());
+        assert!(sup.workers.values().all(|s| s.child.is_none()));
+        assert_eq!(sup.snapshot(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn going_back_restores_no_wallpaper() {
+        let (mut sup, settings) = supervisor_on_all_displays();
+        sup.stop();
+        let before = sup.snapshot();
+        sup.apply_with_monitors("default", "/t".into(), None, &settings, &three())
+            .expect("try");
+        sup.restore_with_monitors(&before, &settings, &three())
+            .expect("go back");
+        assert!(sup.workers.is_empty() && sup.retiring.is_empty());
+        assert_eq!(sup.worker_keys(), None);
     }
 
     #[cfg(target_os = "linux")]
