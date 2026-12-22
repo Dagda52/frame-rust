@@ -711,10 +711,10 @@ mod tests {
         t.file("notes.txt", "x");
         t.file(".hidden.png", "x");
         t.file(".cache/c.png", "x");
-        t.file("deep/er/d é <i>.webp", "x");
+        t.file("deep/er/d é & i.webp", "x");
         t.file("page.html", "x");
         let report = run(std::slice::from_ref(&t.0), ScanLimits::default());
-        assert_eq!(names(&report), ["a", "b", "page", "d é <i>"]);
+        assert_eq!(names(&report), ["a", "b", "page", "d é & i"]);
         let kinds: Vec<ItemKind> = report.items.iter().map(|i| i.kind).collect();
         assert_eq!(
             kinds,
