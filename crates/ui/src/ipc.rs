@@ -1061,7 +1061,8 @@ fn wallpaper_entry_to_ui(
 }
 
 /// Returns `true` strictly when `path` is a child inside `frame-rust`'s own managed
-/// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories.
+/// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories,
+/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]).
 #[must_use]
 pub fn is_managed_deletable_path(path: &Path) -> bool {
     let Ok(canon_target) = std::fs::canonicalize(path) else {
@@ -1079,7 +1080,32 @@ pub fn is_managed_deletable_path(path: &Path) -> bool {
             return true;
         }
     }
-    false
+    is_standalone_workshop_copy(&canon_target)
+}
+
+/// Returns `true` for `<root>/steamapps/workshop/content/431960/<id>` when `<root>` is a copy the
+/// user keeps outside Steam. Folders of a real Steam library are never deletable: Steam owns them
+/// and would download the item again.
+fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
+    let is_item = canon_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let Some(content) = canon_target.parent().filter(|_| is_item) else {
+        return false;
+    };
+    if !content.ends_with(Path::new("steamapps/workshop/content/431960")) {
+        return false;
+    }
+    let Some(steamapps) = content.ancestors().nth(3) else {
+        return false;
+    };
+    let steam_markers = [
+        steamapps.join("workshop").join("appworkshop_431960.acf"),
+        steamapps.join("libraryfolders.vdf"),
+        steamapps.join("..").join("libraryfolder.vdf"),
+    ];
+    !steam_markers.iter().any(|marker| marker.exists())
 }
 
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
@@ -1439,6 +1465,30 @@ mod tests {
         assert_eq!(a, a_again);
         assert_ne!(a, b);
         assert!(a.starts_with("wp_"));
+    }
+
+    #[test]
+    fn only_standalone_workshop_copies_are_deletable() {
+        let root = std::env::temp_dir().join(format!("frame-ui-copy-{}", std::process::id()));
+        let content = root.join("steamapps/workshop/content/431960");
+        let item = content.join("123456");
+        std::fs::create_dir_all(item.join("materials")).unwrap();
+        std::fs::create_dir_all(content.join("notes")).unwrap();
+        assert!(is_managed_deletable_path(&item));
+        assert!(!is_managed_deletable_path(&content));
+        assert!(!is_managed_deletable_path(&content.join("notes")));
+        assert!(!is_managed_deletable_path(&item.join("materials")));
+
+        for marker in [
+            "libraryfolder.vdf",
+            "steamapps/libraryfolders.vdf",
+            "steamapps/workshop/appworkshop_431960.acf",
+        ] {
+            std::fs::write(root.join(marker), "").unwrap();
+            assert!(!is_managed_deletable_path(&item), "{marker}");
+            std::fs::remove_file(root.join(marker)).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
