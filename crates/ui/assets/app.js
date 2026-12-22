@@ -30,6 +30,7 @@
     Workshop: "source.workshop",
     "WE Preset": "source.wePreset",
     Custom: "source.custom",
+    Imported: "source.imported",
   };
   const RATING_KEYS = {
     Everyone: "rating.everyone",
