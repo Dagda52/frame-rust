@@ -11,6 +11,7 @@ mod render;
 mod software;
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::Arc;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -273,9 +274,57 @@ where
     Ok((handle, render))
 }
 
+/// Picture formats that libmpv decodes to RGB.
+const RGB_EXTENSIONS: [&str; 8] = ["gif", "png", "bmp", "webp", "tif", "tiff", "tga", "qoi"];
+
+/// Makes the saturation and hue settings of `handle` work for the file it is about to load.
+///
+/// libmpv applies both while it converts YUV to RGB, so on an RGB picture they do nothing. Such a
+/// file is converted to YUV first, and only when one of the two is set.
+pub(crate) fn prepare_colors(handle: &MpvHandle, path: &Path) {
+    let is_rgb = path.extension().is_some_and(|extension| {
+        RGB_EXTENSIONS
+            .iter()
+            .any(|rgb| extension.eq_ignore_ascii_case(rgb))
+    });
+    let is_set = |name| handle.get_property_f64(name).is_some_and(|v| v != 0.0);
+    let filter = if is_rgb && (is_set("saturation") || is_set("hue")) {
+        "lavfi=[format=yuva444p|yuv444p]"
+    } else {
+        ""
+    };
+    if let Err(error) = handle.set_property_string("vf", filter) {
+        tracing::warn!(%error, "saturation and hue may not apply to this picture");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturation_and_hue_convert_rgb_pictures_only() {
+        let Ok(lib) = MpvLibrary::load(None) else {
+            eprintln!("SKIPPED: libmpv is not installed");
+            return;
+        };
+        let filters = |file: &str, saturation: f64, hue: f64| {
+            let handle = lib.create_handle().unwrap();
+            configure(&handle, &VideoPlayerConfig::default()).unwrap();
+            handle.initialize().unwrap();
+            handle.set_property_f64("saturation", saturation).unwrap();
+            handle.set_property_f64("hue", hue).unwrap();
+            prepare_colors(&handle, Path::new(file));
+            handle.get_property_string("vf").unwrap_or_default()
+        };
+        for file in ["a.gif", "b.PNG"] {
+            assert!(filters(file, -100.0, 0.0).contains("yuv444p"), "{file}");
+            assert!(filters(file, 0.0, 50.0).contains("yuv444p"), "{file}");
+            assert_eq!(filters(file, 0.0, 0.0), "", "{file}");
+        }
+        assert_eq!(filters("c.mp4", -100.0, 50.0), "");
+        assert_eq!(filters("d.jpg", -100.0, 50.0), "");
+    }
 
     #[test]
     fn render_api_needs_client_api_two() {

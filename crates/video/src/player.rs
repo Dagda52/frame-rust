@@ -484,6 +484,8 @@ impl VideoPlayer {
         if !path.exists() {
             return Err(VideoError::MediaFileNotFound(path.to_path_buf()));
         }
+        #[cfg(target_os = "linux")]
+        crate::linux::prepare_colors(&self.handle, path);
         let path_str = path.to_string_lossy();
         self.handle.command(&["loadfile", &path_str, "replace"])
     }
