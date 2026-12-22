@@ -92,6 +92,12 @@ pub fn extract_wallpaper_archive_into(
         return Err(format!("Failed to unpack the wallpaper folder: {e}"));
     }
 
+    // The library skips a folder whose `project.json` cannot be read; one is written below.
+    let project = dest_dir.join("project.json");
+    if project.is_file() && frame_scene::WallpaperProject::load_from_dir(&dest_dir).is_err() {
+        let _ = fs::remove_file(project);
+    }
+
     // Locate the primary wallpaper entry inside the extracted tree.
     let found = detect_extracted_entry(&dest_dir).ok_or_else(|| {
         let _ = fs::remove_dir_all(&dest_dir);
@@ -742,6 +748,26 @@ mod tests {
         assert!(!again.wallpaper_dir.join("old.txt").exists());
         assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_broken_project_file_is_replaced_so_that_the_import_shows_up() {
+        let tmp =
+            std::env::temp_dir().join(format!("frame-rust-archive-project-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("clip.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, bytes) in [("project.json", &b"{nope"[..]), ("a.mp4", b"video")] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        let made = extract_wallpaper_archive_into(&zip_path, &tmp.join("downloads")).unwrap();
+        let project = frame_scene::WallpaperProject::load_from_dir(&made.wallpaper_dir).unwrap();
+        assert_eq!(project.file, "a.mp4");
         let _ = fs::remove_dir_all(&tmp);
     }
 
