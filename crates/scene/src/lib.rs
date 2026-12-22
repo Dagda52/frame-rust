@@ -8,6 +8,7 @@ pub mod library;
 #[cfg(target_os = "linux")]
 pub mod linux_paths;
 pub mod material;
+pub mod music;
 pub mod particle;
 pub mod project;
 pub mod scene;
@@ -16,8 +17,8 @@ pub mod stream;
 pub mod youtube;
 
 pub use config::{
-    AppRule, AppRuleAction, AppSettings, MonitorWallpaperAssignment, NamedPlaylist,
-    SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
+    AppRule, AppRuleAction, AppSettings, MonitorWallpaperAssignment, MusicWallpaperConfig,
+    NamedPlaylist, SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,
 };
 pub use library::{
@@ -28,6 +29,9 @@ pub use library::{
 pub use material::{
     EffectDefinition, EffectFboSpec, EffectPassBind, EffectPassSpec, MaterialDefinition,
     MaterialPass, ModelDefinition,
+};
+pub use music::{
+    MUSIC_MANIFEST_FILE, ensure_music_wallpaper_dir, is_music_wallpaper_dir, music_wallpaper_dir,
 };
 pub use particle::{
     ParticleChild, ParticleControlPoint, ParticleDefinition, ParticleEntry,
