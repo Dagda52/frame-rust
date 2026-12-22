@@ -1471,6 +1471,8 @@ struct PreparedLayer {
     brightness: f32,
     alpha: Cell<f32>,
     fullscreen: bool,
+    /// Draws the scene below it instead of an image of its own.
+    is_compose: bool,
     /// True for `"sprite"` billboard objects (camera-facing world quad, e.g. `billboard4` sun flare).
     is_billboard_sprite: bool,
     /// True when `"camerarelative": true` offsets this layer's world origin by `eye_position`.
@@ -1828,6 +1830,9 @@ impl SceneRenderer {
         let user_props = assets.load_user_property_defaults();
         let composite_sources = insert_composite_sources(&mut doc, &user_props);
         let doc = doc;
+        let scripts_tint_layers = any_script(&doc.objects, |source| {
+            script_assigns(source, ".alpha") || script_assigns(source, ".color")
+        });
 
         let ortho_w = doc
             .general
@@ -2999,6 +3004,7 @@ impl SceneRenderer {
                                     brightness,
                                     alpha: Cell::new(alpha),
                                     fullscreen: false,
+                                    is_compose: false,
                                     is_billboard_sprite: false,
                                     camera_relative: obj.camerarelative.unwrap_or(false),
                                     skip_when_silent: false,
@@ -3568,13 +3574,19 @@ impl SceneRenderer {
                     s.eq_ignore_ascii_case("genericimage2")
                         || s.eq_ignore_ascii_case("genericimage4")
                 });
-                let identity_tint = (color[0] - 1.0).abs() < 1e-3
+                // The base pass applies the color and the opacity, so it can only be skipped if
+                // they never change.
+                let fixed_tint = !scripts_tint_layers
+                    && [&obj.color, &obj.alpha]
+                        .into_iter()
+                        .flatten()
+                        .all(|value| !value.has_script() && !value.has_animation());
+                let identity_tint = fixed_tint
+                    && (color[0] - 1.0).abs() < 1e-3
                     && (color[1] - 1.0).abs() < 1e-3
                     && (color[2] - 1.0).abs() < 1e-3
                     && (brightness - 1.0).abs() < 1e-3
-                    && (alpha - 1.0).abs() < 1e-3
-                    && !obj.color.as_ref().is_some_and(DynamicValue::has_script)
-                    && !obj.alpha.as_ref().is_some_and(DynamicValue::has_script);
+                    && (alpha - 1.0).abs() < 1e-3;
                 let can_skip_base_pass = !is_compose
                     && !has_channelmaps
                     && spritesheet_anim.is_none()
@@ -4204,6 +4216,7 @@ impl SceneRenderer {
                 brightness,
                 alpha: Cell::new(alpha),
                 fullscreen,
+                is_compose,
                 is_billboard_sprite: obj.sprite.is_some(),
                 camera_relative: obj.camerarelative.unwrap_or(false),
                 skip_when_silent,
@@ -6517,8 +6530,9 @@ impl SceneRenderer {
             let layer_visible = layer.visible.get();
             let layer_alpha = layer.alpha.get();
             // Opacity applies to the layer's own image, before its effects. Effects that write their
-            // own alpha (light shafts) stay visible on a fully transparent layer.
-            let has_effects = layer.passes.len() > 1;
+            // own alpha (light shafts) stay visible on a fully transparent layer. A composition
+            // layer has no image of its own.
+            let has_effects = layer.passes.len() > 1 && !layer.is_compose;
             if !layer_visible || (!layer.fullscreen && !has_effects && layer_alpha <= 1e-4) {
                 continue;
             }
@@ -7602,6 +7616,51 @@ fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
             || check(o.alpha.as_ref())
             || check(o.color.as_ref())
             || check(o.text.as_ref())
+    })
+}
+
+/// Properties of a layer that scripts and timelines can drive.
+fn layer_properties(obj: &SceneObject) -> [(&'static str, Option<&DynamicValue>); 6] {
+    [
+        ("visible", obj.visible.as_ref()),
+        ("alpha", obj.alpha.as_ref()),
+        ("color", obj.color.as_ref()),
+        ("origin", obj.origin.as_ref()),
+        ("scale", obj.scale.as_ref()),
+        ("angles", obj.angles.as_ref()),
+    ]
+}
+
+/// Whether any script of the scene passes `test`.
+fn any_script(objects: &[SceneObject], test: impl Fn(&str) -> bool) -> bool {
+    let passes = |value: Option<&DynamicValue>| {
+        value
+            .and_then(DynamicValue::script_binding)
+            .is_some_and(|(source, _)| test(source))
+    };
+    objects.iter().any(|obj| {
+        let mut constants = obj
+            .effects
+            .iter()
+            .flat_map(|effect| &effect.passes)
+            .flat_map(|pass| pass.constantshadervalues.values())
+            .filter_map(|value| value.get("script")?.as_str());
+        layer_properties(obj)
+            .into_iter()
+            .map(|(_, value)| value)
+            .chain([obj.text.as_ref()])
+            .chain(obj.effects.iter().map(|effect| effect.visible.as_ref()))
+            .any(passes)
+            || constants.any(&test)
+    })
+}
+
+/// Whether a script assigns a value to `property`, written with its dot.
+fn script_assigns(source: &str, property: &str) -> bool {
+    source.split(property).skip(1).any(|rest| {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(['+', '-', '*', '/']).unwrap_or(rest);
+        rest.starts_with('=') && !rest.starts_with("==")
     })
 }
 
@@ -12956,6 +13015,134 @@ void main() {
             fs.samplers.iter().any(|s| s.name == "g_Texture0"),
             "g_Texture0 sampler should be reflected"
         );
+    }
+
+    /// Average color of a `size`-wide square around a point of a 64x64 frame.
+    fn color_at(rgba: &[u8], x: usize, y: usize) -> [i32; 3] {
+        let at = (y * 64 + x) * 4;
+        [0, 1, 2].map(|c| i32::from(rgba[at + c]))
+    }
+
+    fn is_near(color: [i32; 3], expected: [i32; 3]) -> bool {
+        (0..3).all(|c| (color[c] - expected[c]).abs() <= 6)
+    }
+
+    fn headless_gpu() -> GpuContext {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        GpuContext::new(instance, None, cfg).expect("headless gpu")
+    }
+
+    fn load_test_scene(gpu: &GpuContext, files: &[(&str, &[u8])]) -> SceneRenderer {
+        let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", files)).expect("pkg");
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        SceneRenderer::load_offscreen(gpu, &assets).expect("load scene")
+    }
+
+    #[test]
+    fn layers_with_effects_fade_out_unless_the_effect_draws_by_itself() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        // On the left, an image that fades out. On the right, light on a transparent image.
+        let scene = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [
+                {
+                    "name": "Splash", "image": "models/bg.json", "origin": "16 32 0",
+                    "size": "20 20",
+                    "alpha": {
+                        "animation": {
+                            "c0": [{ "frame": 0, "value": 1 }, { "frame": 10, "value": 0 }],
+                            "options": { "fps": 10, "length": 10, "mode": "single" }
+                        },
+                        "value": 1
+                    },
+                    "effects": [{ "file": "effects/red/effect.json", "passes": [{}] }]
+                },
+                {
+                    "name": "Light", "image": "models/bg.json", "origin": "48 32 0",
+                    "size": "20 20", "alpha": 0,
+                    "effects": [{ "file": "effects/light/effect.json", "passes": [{}] }]
+                }
+            ]
+        }"#;
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let red = br#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+        let light = b"void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }";
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+                (
+                    "effects/red/effect.json",
+                    br#"{"passes":[{"material":"materials/red.json"}]}"#,
+                ),
+                (
+                    "materials/red.json",
+                    br#"{"passes":[{"shader":"effects/red"}]}"#,
+                ),
+                ("shaders/effects/red.vert", vert),
+                ("shaders/effects/red.frag", red),
+                (
+                    "effects/light/effect.json",
+                    br#"{"passes":[{"material":"materials/light.json"}]}"#,
+                ),
+                (
+                    "materials/light.json",
+                    br#"{"passes":[{"shader":"effects/light"}]}"#,
+                ),
+                ("shaders/effects/light.vert", vert),
+                ("shaders/effects/light.frag", light),
+            ],
+        );
+        assert_eq!(renderer.report().effects_loaded, 2);
+        for (time, splash) in [(0.0, [255, 0, 0]), (0.5, [128, 0, 0]), (2.0, [0; 3])] {
+            let rgba = renderer
+                .render_to_rgba(&gpu, 64, 64, time, None)
+                .expect("frame");
+            let shown = color_at(&rgba, 16, 32);
+            assert!(is_near(shown, splash), "{shown:?} at {time}");
+            assert!(is_near(color_at(&rgba, 48, 32), [0, 255, 0]));
+        }
+    }
+
+    #[test]
+    fn finds_the_scripts_that_assign_a_property() {
+        for source in ["thisLayer.alpha = 1", "layer.alpha=v", "l.alpha *= 0.5"] {
+            assert!(script_assigns(source, ".alpha"), "{source}");
+        }
+        for source in [
+            "if (layer.alpha == 1)",
+            "let a = l.alpha;",
+            "l.alphabet = 1",
+            "",
+        ] {
+            assert!(!script_assigns(source, ".alpha"), "{source}");
+        }
     }
 
     #[test]
