@@ -2967,12 +2967,15 @@ impl SceneRenderer {
                         .unwrap_or(1.0);
                     let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
                     let start_silent = obj.startsilent.unwrap_or(false);
+                    let min_delay = obj.mintime.unwrap_or(1.0).max(0.0);
+                    let max_delay = obj.maxtime.unwrap_or(5.0).max(min_delay);
                     sound_specs.push(SoundLayerSpec {
                         name: obj.name.clone(),
                         tracks,
                         volume,
                         mode,
                         start_silent,
+                        delay_range: (min_delay, max_delay),
                     });
                     stats.sounds_loaded += 1;
                 }

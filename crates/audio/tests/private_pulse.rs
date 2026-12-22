@@ -200,6 +200,7 @@ fn scene_sound() -> SceneSoundPlayer {
             volume: 1.0,
             mode: SoundPlaybackMode::Loop,
             start_silent: false,
+            delay_range: (0.0, 0.0),
         }],
         1.0,
         false,
