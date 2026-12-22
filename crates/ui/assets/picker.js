@@ -410,7 +410,6 @@
         video.autoplay = true;
         video.playsInline = true;
         video.setAttribute("aria-label", item.title);
-        video.addEventListener("loadeddata", () => stage.replaceChildren(video));
         video.addEventListener("loadedmetadata", () =>
           describe(meta, item, video.videoWidth, video.videoHeight, video.duration));
         video.addEventListener("error", () => {
@@ -418,8 +417,12 @@
         });
         media.url = URL.createObjectURL(blob);
         media.node = video;
+        // In the page before it gets its source: WebKit does not run a detached video.
+        stage.append(video);
+        video.addEventListener("canplay", () => video.play().catch((error) => {
+          note.textContent = String(error);
+        }));
         video.src = media.url;
-        video.play().catch(() => {});
       })
       .catch((error) => {
         if (error.name !== "AbortError" && view && view.media === media) cannot();
