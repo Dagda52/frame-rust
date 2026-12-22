@@ -51,6 +51,20 @@ const TUNING_OPTIONS: [(&str, &str); 23] = [
     ("dscale", "bilinear"),
 ];
 
+/// mpv's built-in Lua scripts (statistics overlay, console, selection menus and the like). No
+/// wallpaper can reach them without input or an OSD, but each one costs a Lua state and they
+/// start a subtitle renderer: about 6 MB of private memory in every player.
+const BUILTIN_SCRIPT_OPTIONS: [(&str, &str); 8] = [
+    ("load-stats-overlay", "no"),
+    ("load-console", "no"),
+    ("load-osd-console", "no"),
+    ("load-auto-profiles", "no"),
+    ("load-select", "no"),
+    ("load-positioning", "no"),
+    ("load-commands", "no"),
+    ("load-context-menu", "no"),
+];
+
 /// Backend options for the render API. Decoding starts off: [`attach`] picks the decoders once
 /// it knows which GPU renders (see [`hwdec`]).
 const BACKEND_OPTIONS: [(&str, &str); 3] =
@@ -121,7 +135,7 @@ where
 /// Sets every pre-init option of the Linux player on `handle`. `d3d11_adapter` has no meaning
 /// here and is ignored.
 fn configure(handle: &MpvHandle, config: &VideoPlayerConfig) -> Result<()> {
-    for (opt, val) in TUNING_OPTIONS {
+    for (opt, val) in TUNING_OPTIONS.into_iter().chain(BUILTIN_SCRIPT_OPTIONS) {
         if let Err(err) = handle.set_option_string(opt, val) {
             tracing::debug!(option = opt, value = val, error = %err, "optional mpv tuning skipped");
         }
