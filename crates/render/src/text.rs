@@ -940,6 +940,16 @@ pub fn rasterize_text_rgba(
 }
 
 #[cfg(not(target_os = "linux"))]
+pub(crate) fn load_system_font_candidates(candidates: &[&str]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
 fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result<Vec<u8>, String> {
     if let Some(rel) = font_path {
         if let Some(bytes) = assets.read_bytes(rel) {
@@ -952,19 +962,31 @@ fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result
             }
         }
     }
-    for fallback in [
+    if let Some(bytes) = load_system_font_candidates(&[
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\consola.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(fallback) {
-            return Ok(bytes);
-        }
+    ]) {
+        return Ok(bytes);
     }
     Err(format!(
         "could not locate requested font `{}` or Windows system fallback font",
         font_path.unwrap_or("<default>")
     ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn load_system_font_candidates(candidates: &[&str]) -> Option<Vec<u8>> {
+    let font_dirs = [
+        Path::new("/usr/share/fonts/TTF"),
+        Path::new("/usr/share/fonts/truetype/dejavu"),
+        Path::new("/usr/share/fonts/truetype/liberation2"),
+        Path::new("/usr/share/fonts/Adwaita"),
+        Path::new("/usr/share/fonts/noto"),
+    ];
+    candidates
+        .iter()
+        .find_map(|name| read_system_font(&font_dirs, name))
 }
 
 #[cfg(target_os = "linux")]
@@ -986,15 +1008,13 @@ fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result
     if let Some(bytes) = font_path.and_then(|p| read_system_font(&font_dirs, p)) {
         return Ok(bytes);
     }
-    for name in [
+    if let Some(bytes) = load_system_font_candidates(&[
         "DejaVuSans.ttf",
         "LiberationSans-Regular.ttf",
         "AdwaitaSans-Regular.ttf",
         "NotoSans-Regular.ttf",
-    ] {
-        if let Some(bytes) = read_system_font(&font_dirs, name) {
-            return Ok(bytes);
-        }
+    ]) {
+        return Ok(bytes);
     }
     Err(format!(
         "could not locate requested font `{}` or Linux system fallback font (install ttf-dejavu)",

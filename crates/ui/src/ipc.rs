@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
-    AppRule, AppSettings, ComboOption, LibraryScanResult, NamedPlaylist, ProjectProperty,
-    WallpaperLibraryEntry, WallpaperType, normalize_wallpaper_key,
+    AppRule, AppSettings, ComboOption, LibraryScanResult, MusicWallpaperConfig, NamedPlaylist,
+    ProjectProperty, WallpaperLibraryEntry, WallpaperType, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -363,6 +363,27 @@ pub enum UiRequest {
     },
     /// Cancel any in-flight YouTube probe or download task.
     CancelYouTubeTask,
+    /// Save preferences for the built-in Now Playing / Music wallpaper (and hot-reload if active).
+    SaveMusicSettings {
+        /// Updated music wallpaper toggle configuration.
+        music: UiMusicSettingsDto,
+        /// Reload immediately if the Music wallpaper is currently running.
+        #[serde(
+            default = "default_true_ipc",
+            rename = "applyIfActive",
+            alias = "apply_if_active"
+        )]
+        apply_if_active: bool,
+    },
+    /// Create/refresh the managed Music wallpaper manifest and apply it to the target display.
+    ApplyMusicWallpaper {
+        /// Target monitor key (`"default"` or `\\.\DISPLAY1`).
+        #[serde(default, rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: Option<String>,
+        /// Optional updated toggles saved before launch.
+        #[serde(default)]
+        music: Option<UiMusicSettingsDto>,
+    },
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
         /// Folder path on disk.
@@ -527,6 +548,72 @@ pub struct UiComboOption {
     pub value: Value,
 }
 
+/// Serializable toggle configuration for the built-in native Music wallpaper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiMusicSettingsDto {
+    /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
+    pub source_filter: String,
+    /// Enable live WASAPI loopback FFT visualizer (`false` disables audio capture entirely).
+    pub visualizer_enabled: bool,
+    /// Visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
+    pub visualizer_style: String,
+    /// Backdrop style: `"blur"`, `"gradient"`, or `"minimal"`.
+    pub backdrop_style: String,
+    /// Render the SMTC album cover card.
+    pub show_album_art: bool,
+    /// Render track title, artist, and source badge.
+    pub show_track_info: bool,
+    /// Render timeline progress bar and timestamps.
+    pub show_progress: bool,
+    /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
+    pub exclude_browsers: bool,
+    /// Render clickable Prev / Play-Pause / Next desktop controls.
+    pub show_controls: bool,
+}
+
+impl Default for UiMusicSettingsDto {
+    fn default() -> Self {
+        Self::from(&MusicWallpaperConfig::default())
+    }
+}
+
+impl From<&MusicWallpaperConfig> for UiMusicSettingsDto {
+    fn from(m: &MusicWallpaperConfig) -> Self {
+        Self {
+            source_filter: m.source_filter.clone(),
+            visualizer_enabled: m.visualizer_enabled,
+            visualizer_style: m.visualizer_style.clone(),
+            backdrop_style: m.backdrop_style.clone(),
+            show_album_art: m.show_album_art,
+            show_track_info: m.show_track_info,
+            show_progress: m.show_progress,
+            exclude_browsers: m.exclude_browsers,
+            show_controls: m.show_controls,
+        }
+    }
+}
+
+impl UiMusicSettingsDto {
+    /// Converts this UI payload into a sanitized [`MusicWallpaperConfig`].
+    #[must_use]
+    pub fn to_config(&self) -> MusicWallpaperConfig {
+        let mut cfg = MusicWallpaperConfig {
+            source_filter: self.source_filter.clone(),
+            visualizer_enabled: self.visualizer_enabled,
+            visualizer_style: self.visualizer_style.clone(),
+            backdrop_style: self.backdrop_style.clone(),
+            show_album_art: self.show_album_art,
+            show_track_info: self.show_track_info,
+            show_progress: self.show_progress,
+            exclude_browsers: self.exclude_browsers,
+            show_controls: self.show_controls,
+        };
+        cfg.sanitize();
+        cfg
+    }
+}
+
 /// Serializable settings model synchronized with `AppSettings`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -599,6 +686,8 @@ pub struct UiSettingsDto {
     pub we_assets_override: Option<String>,
     /// Custom library folder paths.
     pub extra_library_dirs: Vec<String>,
+    /// Built-in Now Playing / Music wallpaper toggles.
+    pub music: UiMusicSettingsDto,
 }
 
 impl From<&AppSettings> for UiSettingsDto {
@@ -645,6 +734,7 @@ impl From<&AppSettings> for UiSettingsDto {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            music: UiMusicSettingsDto::from(&s.music),
         }
     }
 }
@@ -774,6 +864,7 @@ fn imported_path_to_ui(
                 frame_scene::WallpaperType::Web => "Web",
                 frame_scene::WallpaperType::Application => "Application",
                 frame_scene::WallpaperType::Live2D => "Live2D",
+                frame_scene::WallpaperType::Music => "Music",
                 _ => "Scene",
             })
             .unwrap_or_else(|| {
@@ -1320,6 +1411,29 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req5, UiRequest::FetchExternalSource { .. }));
+
+        let req_music: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveMusicSettings","music":{"sourceFilter":"spotify","visualizerEnabled":false,"visualizerStyle":"wave","backdropStyle":"minimal","showAlbumArt":true,"showTrackInfo":true,"showProgress":false},"applyIfActive":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            req_music,
+            UiRequest::SaveMusicSettings {
+                apply_if_active: false,
+                ref music,
+            } if music.source_filter == "spotify" && !music.visualizer_enabled
+        ));
+
+        let req_apply_music: UiRequest =
+            serde_json::from_str(r#"{"cmd":"applyMusicWallpaper","monitorKey":"\\\\.\\DISPLAY2"}"#)
+                .unwrap();
+        assert!(matches!(
+            req_apply_music,
+            UiRequest::ApplyMusicWallpaper {
+                monitor_key: Some(ref m),
+                music: None,
+            } if m == r"\\.\DISPLAY2"
+        ));
     }
 
     #[test]

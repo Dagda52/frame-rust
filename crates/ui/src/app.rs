@@ -16,8 +16,8 @@ use frame_desktop_host::{
     trim_process_working_set,
 };
 use frame_scene::{
-    AppSettings, YouTubeQuality, is_single_wallpaper_project_dir, normalize_wallpaper_key,
-    scan_wallpaper_library,
+    AppSettings, YouTubeQuality, ensure_music_wallpaper_dir, is_single_wallpaper_project_dir,
+    normalize_wallpaper_key, scan_wallpaper_library,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -2438,6 +2438,77 @@ impl UiApp {
             UiRequest::CancelYouTubeTask => {
                 self.yt_probe_cancel.store(true, Ordering::Release);
                 self.yt_dl_cancel.store(true, Ordering::Release);
+            }
+            UiRequest::SaveMusicSettings {
+                music,
+                apply_if_active,
+            } => {
+                self.settings.music = music.to_config();
+                let save_res = self.settings.save(&self.config_path);
+                let mut reload_err = None;
+                if apply_if_active
+                    && let Err(e) = self
+                        .supervisor
+                        .reload_matching(frame_scene::is_music_wallpaper_dir, &self.settings)
+                {
+                    reload_err = Some(e);
+                }
+                let toast = match (save_res, reload_err) {
+                    (Err(e), _) | (_, Some(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), None) => None,
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::ApplyMusicWallpaper { monitor_key, music } => {
+                match ensure_music_wallpaper_dir() {
+                    Ok(dir) => {
+                        if let Some(dto) = music {
+                            self.settings.music = dto.to_config();
+                        }
+                        let target_mon = monitor_key
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                self.settings.resolved_default_monitor().to_string()
+                            });
+                        if target_mon == "default" {
+                            self.settings.monitors.clear();
+                        } else {
+                            self.settings.monitors.remove("default");
+                        }
+                        self.settings
+                            .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                        let save_res = self.settings.save(&self.config_path);
+                        let res = self.supervisor.apply_on_monitor(
+                            &target_mon,
+                            dir,
+                            Some("Now Playing (Music)".to_string()),
+                            &self.settings,
+                        );
+                        self.sync_tray_tooltip();
+                        let toast = match (save_res, res) {
+                            (Err(e), _) | (_, Err(e)) => Some(UiToast {
+                                kind: "error".into(),
+                                message: e,
+                            }),
+                            (Ok(()), Ok(())) => Some(UiToast {
+                                kind: "ok".into(),
+                                message: self
+                                    .tr_ui("toast.musicApplied", "Applied Now Playing (Music)"),
+                            }),
+                        };
+                        self.push_state_to_ui(toast);
+                    }
+                    Err(e) => {
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message: e,
+                        }));
+                    }
+                }
             }
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);
