@@ -491,6 +491,7 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
         0x001f => "tr",
+        0x0001 => "ar",
         _ => "en",
     }
 }
@@ -1474,6 +1475,7 @@ impl UiApp {
                 self.settings.language = match language.as_str() {
                     "zh-CN" => "zh-CN",
                     "tr" => "tr",
+                    "ar" => "ar",
                     _ => "en",
                 }
                 .to_string();

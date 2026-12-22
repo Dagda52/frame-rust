@@ -2,7 +2,7 @@
   "use strict";
 
   const DEFAULT_LANGUAGE = "en";
-  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr"]);
+  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr", "ar"]);
   const i18n = {
     language: DEFAULT_LANGUAGE,
     requested: DEFAULT_LANGUAGE,
@@ -204,11 +204,13 @@
       i18n.language = DEFAULT_LANGUAGE;
       i18n.translations = null;
       document.documentElement.lang = DEFAULT_LANGUAGE;
+      document.documentElement.dir = DEFAULT_LANGUAGE === "ar" ? "rtl" : "ltr";
       applyTranslations();
       if (state.settings) renderAll();
       return;
     }
     document.documentElement.lang = target;
+    document.documentElement.dir = target === "ar" ? "rtl" : "ltr";
     const catalog = await loadCatalog(target);
     if (i18n.requested !== target) return;
     i18n.language = target;

@@ -843,6 +843,7 @@ impl AppSettings {
             "auto" => "auto".to_string(),
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
+            "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);

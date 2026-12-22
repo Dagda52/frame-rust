@@ -56,6 +56,9 @@ pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
 /// Embedded Turkish translation catalog (served only when `tr` is selected).
 pub const TR_JSON: &str = include_str!("../assets/i18n/tr.json");
 
+/// Embedded Arabic translation catalog (served only when `ar` is selected).
+pub const AR_JSON: &str = include_str!("../assets/i18n/ar.json");
+
 /// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
@@ -120,6 +123,9 @@ pub fn serve_ui_request(
         ),
         "i18n/tr.json" if language == "tr" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", TR_JSON)
+        }
+        "i18n/ar.json" if language == "ar" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", AR_JSON)
         }
         "logo.png" => Response::builder()
             .status(StatusCode::OK)
