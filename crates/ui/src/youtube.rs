@@ -32,7 +32,7 @@ use serde_json::Value;
 
 #[cfg(target_os = "linux")]
 use crate::linux::process::{ProcessGroupGuard as OwnedJobObject, resolve_worker_executable};
-use crate::sources::{download_youtube_thumbnail_bytes, external_downloads_dir};
+use crate::sources::{EmptyFolderGuard, download_youtube_thumbnail_bytes, external_downloads_dir};
 #[cfg(windows)]
 use crate::supervisor::{OwnedJobObject, resolve_worker_executable};
 
@@ -388,6 +388,7 @@ where
         crate::linux::process::remove_stale_download_folders(&external_downloads_dir());
 
         let target_dir = external_downloads_dir().join(&parsed.folder_slug);
+        let _empty_folder = EmptyFolderGuard(target_dir.clone());
         let stage_dir = target_dir.join(format!("tmp-{}", std::process::id()));
         if stage_dir.exists() {
             let _ = fs::remove_dir_all(&stage_dir);

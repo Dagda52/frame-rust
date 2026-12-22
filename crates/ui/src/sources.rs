@@ -399,7 +399,7 @@ where
 }
 
 /// Removes a download folder that is still empty when the download ends.
-struct EmptyFolderGuard(PathBuf);
+pub(crate) struct EmptyFolderGuard(pub(crate) PathBuf);
 
 impl Drop for EmptyFolderGuard {
     fn drop(&mut self) {
