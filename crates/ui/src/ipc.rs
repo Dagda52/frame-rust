@@ -278,6 +278,35 @@ pub enum UiRequest {
         #[serde(default)]
         apply: bool,
     },
+    /// **Try on desktop** on a wallpaper in the library: play it without saving it.
+    TryWallpaper {
+        /// Library path to launch.
+        path: String,
+        /// Display title.
+        title: Option<String>,
+        /// Target monitor key, as in [`Self::ApplyWallpaper`].
+        monitor_key: Option<String>,
+    },
+    /// **Try on desktop** on a Discover item: download it to the trial folder and play it.
+    TryExternalWallpaper {
+        /// Selected item metadata.
+        item: ExternalWallpaperItem,
+    },
+    /// **Try on desktop** on a Free Catalog item.
+    TryCatalogItem {
+        /// Catalog ID.
+        id: String,
+    },
+    /// The trial bar's **Keep**: save the tried wallpaper as Apply does.
+    TryKeep {
+        /// [`UiTrial::id`], so a late click cannot act on a newer trial.
+        id: u64,
+    },
+    /// The trial bar's **Go back** or, while downloading, **Cancel**.
+    TryGoBack {
+        /// [`UiTrial::id`].
+        id: u64,
+    },
     /// Toggle a wallpaper's favorite flag (`★`).
     ToggleFavorite {
         /// Wallpaper folder path.
@@ -417,6 +446,20 @@ pub enum UiRequest {
 
 fn default_true_ipc() -> bool {
     true
+}
+
+/// The wallpaper being tried, pushed to `window.__frameReceiveTrial(...)`; `null` for none.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTrial {
+    /// Identifies this trial in [`UiRequest::TryKeep`] and [`UiRequest::TryGoBack`].
+    pub id: u64,
+    /// Wallpaper title.
+    pub title: String,
+    /// The Discover item's ID while it downloads; `None` once it plays.
+    pub downloading: Option<String>,
+    /// Seconds until the old wallpaper comes back by itself.
+    pub seconds_left: u64,
 }
 
 /// Complete state payload pushed from Rust to `window.__frameReceiveState(...)`.

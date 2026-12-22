@@ -784,10 +784,93 @@
     receivePage(list, res, res.request, () => renderExternalSource(res.source));
   };
 
+  // "Try on desktop": Rust owns the countdown; the page only shows it.
+  let trying = null;
+  let tryDeadline = 0;
+  let tryTimer = null;
+
+  window.__frameReceiveTrial = function (view) {
+    const started = view && !view.downloading && (!trying || trying.id !== view.id);
+    trying = view || null;
+    if (trying) tryDeadline = Date.now() + trying.secondsLeft * 1000;
+    if (trying && !tryTimer) tryTimer = setInterval(renderTryBar, 500);
+    if (!trying && tryTimer) {
+      clearInterval(tryTimer);
+      tryTimer = null;
+    }
+    renderTryBar();
+    renderDiscoverTryButton();
+    // Tab then reaches Keep and Go back; no button is focused, so no key press can pick one.
+    if (started && document.activeElement && document.activeElement.matches(".btn-try")) {
+      document.getElementById("try-bar").focus();
+    }
+  };
+
+  function renderTryBar() {
+    const bar = document.getElementById("try-bar");
+    bar.hidden = !trying;
+    if (!trying) return;
+    const loading = Boolean(trying.downloading);
+    const title = loading
+      ? t("try.downloading", "Downloading {title}…", { title: trying.title })
+      : t("try.trying", "Trying {title}", { title: trying.title });
+    const titleEl = document.getElementById("try-title");
+    // Only a change is announced to screen readers.
+    if (titleEl.textContent !== title) titleEl.textContent = title;
+    const prog = loading && state.externalDownloadProgress.get(trying.downloading);
+    document.getElementById("try-sub").textContent = loading
+      ? (prog && prog.percent > 0 ? `${prog.percent}%` : "")
+      : t("try.countdown", "Going back in {seconds} s", {
+        seconds: Math.max(0, Math.ceil((tryDeadline - Date.now()) / 1000)),
+      });
+    document.getElementById("try-keep").hidden = loading;
+    document.getElementById("try-back").textContent = loading
+      ? t("try.cancel", "Cancel")
+      : t("try.goBack", "Go back");
+  }
+
+  // The selected Discover item, if it can be tried: not Wallsflow (apps only get a short clip)
+  // and not a Workshop item that is not installed.
+  function discoverTryItem() {
+    const src = state.discoverSource;
+    if (src === "free") return state.catalog.find((c) => c.id === state.catalogSelectedId);
+    if (src === "wallsflow") return null;
+    const list = isExternalDiscoverSource(src) ? state.external[src] : state.workshop;
+    const item = list && list.items.find((i) => i.id === list.selectedId);
+    return item && (isExternalDiscoverSource(src) || item.installed) ? item : null;
+  }
+
+  function renderDiscoverTryButton() {
+    const btn = document.getElementById("ws-btn-try");
+    const item = discoverTryItem();
+    btn.hidden = !item;
+    if (!item) return;
+    // Off while the item downloads; the bar below has Cancel. A button that turned into Cancel
+    // would cancel on a double click.
+    btn.disabled = state.downloadingExternalIds.has(item.id)
+      || Boolean(trying && trying.downloading === item.id);
+  }
+
+  function tryDiscoverItem() {
+    const item = discoverTryItem();
+    if (!item) return;
+    if (state.discoverSource === "free") {
+      post({ cmd: "tryCatalogItem", id: item.id });
+      return;
+    }
+    const local = item.installed && state.library.find((w) => w.id === item.id);
+    if (local) {
+      post({ cmd: "tryWallpaper", path: local.path, title: local.title });
+    } else if (isExternalDiscoverSource(state.discoverSource)) {
+      post({ cmd: "tryExternalWallpaper", item });
+    }
+  }
+
   window.__frameExternalDownloadProgress = function (prog) {
     if (!prog || !prog.id) return;
     state.downloadingExternalIds.add(prog.id);
     state.externalDownloadProgress.set(prog.id, prog);
+    renderTryBar();
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalDownloadProgress(state.discoverSource);
     }
@@ -1658,6 +1741,7 @@
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
     const isDownloading = state.downloadingExternalIds.has(item.id);
+    renderDiscoverTryButton();
 
     browserBtn.hidden = !item.sourceUrl;
     browserBtn.textContent = t("discover.source", "Source");
@@ -1669,7 +1753,9 @@
       subBtn.textContent = prog && prog.percent > 0 && prog.stage === "downloading"
         ? t("common.downloadingPctEllipsis", "Downloading {pct}%…", { pct: prog.percent })
         : t("common.downloading", "Downloading…");
-      hint.textContent = t("discover.hintSaving", "Saving to your local library — it will apply on your desktop automatically once ready.");
+      hint.textContent = trying && trying.downloading === item.id
+        ? t("try.hintDownloading", "Downloading to try it. It is saved only if you keep it.")
+        : t("discover.hintSaving", "Saving to your local library — it will apply on your desktop automatically once ready.");
     } else if (item.installed) {
       subBtn.textContent = t("discover.applyInstalled", "Apply Installed Wallpaper");
       hint.textContent = t("discover.hintSavedLocally", "Saved locally in your Installed library — works offline with zero re-downloading.");
@@ -1884,6 +1970,7 @@
     const hint = document.getElementById("ws-insp-hint");
     const dlProg = document.getElementById("ws-dl-progress");
     if (dlProg) dlProg.hidden = true;
+    renderDiscoverTryButton();
     subBtn.disabled = false;
     browserBtn.hidden = true;
     if (dlBtn) dlBtn.hidden = true;
@@ -2613,6 +2700,7 @@
     const hint = document.getElementById("ws-insp-hint");
     const dlProg = document.getElementById("ws-dl-progress");
     if (dlProg) dlProg.hidden = true;
+    renderDiscoverTryButton();
     subBtn.disabled = false;
     browserBtn.hidden = false;
     browserBtn.textContent = t("workshop.browser", "Browser");
@@ -4186,6 +4274,19 @@
     });
 
     document.getElementById("btn-apply").addEventListener("click", () => applySelectedWallpaper(true));
+    document.getElementById("btn-try").addEventListener("click", () => {
+      const wp = selectedWallpaper();
+      if (!wp) return;
+      const monitorKey = document.getElementById("insp-monitor").value || "default";
+      post({ cmd: "tryWallpaper", path: wp.path, title: wp.title, monitor_key: monitorKey });
+    });
+    document.getElementById("ws-btn-try").addEventListener("click", tryDiscoverItem);
+    document.getElementById("try-keep").addEventListener("click", () => {
+      if (trying) post({ cmd: "tryKeep", id: trying.id });
+    });
+    document.getElementById("try-back").addEventListener("click", () => {
+      if (trying) post({ cmd: "tryGoBack", id: trying.id });
+    });
     document.getElementById("btn-stop").addEventListener("click", () => post({ cmd: "stopWallpaper" }));
     document.getElementById("btn-open-folder").addEventListener("click", () => {
       const wp = selectedWallpaper();

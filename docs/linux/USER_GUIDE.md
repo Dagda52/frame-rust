@@ -165,6 +165,31 @@ Right-click a wallpaper to add it to **Favorites** or a playlist, open its folde
 **Remove from Library** only forgets an imported item. **Delete from Disk** appears for downloaded
 and Free Catalog wallpapers and removes the files for good.
 
+## Try on desktop
+
+To see a wallpaper on your desktop before keeping it, click it and press **Try on desktop** in
+the panel. It plays on the display chosen in **Display**, and nothing is saved.
+
+A bar at the bottom shows **Trying**, the name and a countdown:
+
+- **Keep** saves it, just as **Apply Wallpaper** would.
+- **Go back** restores what was there before on every display, including a paused wallpaper.
+- With no answer in 60 seconds it goes back by itself, even if the window is closed.
+
+It works for installed wallpapers and for **MotionBGs**, **Wallhaven**, **NASA Live**,
+**Wikimedia** and the **Free Catalog**. A Discover item is downloaded to a temporary folder first;
+**Cancel** in the bar stops the download. **Go back** deletes the files, and **Keep** moves them
+into your library. Steam Workshop items must be installed first, and **Wallsflow** has no
+**Try on desktop** because the site gives apps only a short preview clip.
+
+While you are trying a wallpaper:
+
+- Applying another wallpaper or pressing next wallpaper ends the try and does what you asked.
+  **Stop** removes all wallpapers as usual.
+- Plugging in or unplugging a display ends the try and goes back.
+- Playlist rotation waits.
+- If you quit or the app crashes, the next start shows your saved wallpapers.
+
 ## Displays page
 
 - The picture at the top shows where your displays are. Click one to choose its wallpaper.

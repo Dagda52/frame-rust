@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::time::Instant;
 
@@ -211,6 +212,21 @@ pub fn download_external_wallpaper(item: &ExternalWallpaperItem) -> Result<PathB
 /// Same as [`download_external_wallpaper`], streaming live byte-level progress callbacks for UI animation.
 pub fn download_external_wallpaper_with_progress<F>(
     item: &ExternalWallpaperItem,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ExternalDownloadProgress),
+{
+    let cancel = AtomicBool::new(false);
+    download_external_wallpaper_into(&external_downloads_dir(), item, &cancel, on_progress)
+}
+
+/// Same as [`download_external_wallpaper_with_progress`], into a folder under `root`. Setting
+/// `cancel` ends the download with an error.
+pub fn download_external_wallpaper_into<F>(
+    root: &Path,
+    item: &ExternalWallpaperItem,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -223,7 +239,7 @@ where
     if slug.is_empty() {
         return Err("Invalid external wallpaper identifier".to_string());
     }
-    let dir = external_downloads_dir().join(&slug);
+    let dir = root.join(&slug);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create download folder `{}`: {e}", dir.display()))?;
 
@@ -247,6 +263,7 @@ where
     };
 
     validate_allowed_download_url(&media_url)?;
+    check_cancelled(cancel)?;
     let ext = infer_media_extension(&media_url, &item.wallpaper_type);
     let media_filename = format!("wallpaper.{ext}");
     let media_path = dir.join(&media_filename);
@@ -261,6 +278,7 @@ where
             &media_url,
             &tmp_path,
             MAX_WALLPAPER_DOWNLOAD_BYTES,
+            cancel,
             |downloaded, header_total| {
                 let total = if header_total > 0 {
                     header_total
@@ -321,7 +339,7 @@ where
         let p_path = dir.join(&p_name);
         if !p_path.is_file() {
             let tmp = dir.join(format!("{p_name}.tmp"));
-            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024).is_ok() {
+            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024, cancel).is_ok() {
                 let _ = fs::rename(&tmp, &p_path);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -354,6 +372,7 @@ where
         desc_parts.push(format!("Source: {}", item.source_url.trim()));
     }
 
+    check_cancelled(cancel)?;
     let project_json = serde_json::json!({
         "title": item.title,
         "type": "video",
@@ -1332,14 +1351,28 @@ fn http_get_bytes(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn download_url_to_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
-    download_url_to_file_with_progress(url, dest, max_bytes, |_, _| {})
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("Download cancelled".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn download_url_to_file(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    download_url_to_file_with_progress(url, dest, max_bytes, cancel, |_, _| {})
 }
 
 fn download_url_to_file_with_progress<P>(
     url: &str,
     dest: &Path,
     max_bytes: usize,
+    cancel: &AtomicBool,
     mut on_progress: P,
 ) -> Result<(), String>
 where
@@ -1351,6 +1384,7 @@ where
         .map_err(|e| format!("Failed to create `{}`: {e}", dest.display()))?;
     let mut downloaded: u64 = 0;
     http_get_stream(&host, &path, max_bytes, |chunk, total_bytes| {
+        check_cancelled(cancel)?;
         file.write_all(chunk)
             .map_err(|e| format!("Failed writing download chunk: {e}"))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -1798,6 +1832,32 @@ mod tests {
         );
         assert!(validate_allowed_download_url("http://w.wallhaven.cc/full/9d/a.jpg").is_err());
         assert!(validate_allowed_download_url("https://evil.example.com/payload.exe").is_err());
+    }
+
+    #[test]
+    fn a_cancelled_download_saves_nothing() {
+        let root = std::env::temp_dir().join(format!("frame-cancel-{}", std::process::id()));
+        let item = ExternalWallpaperItem {
+            id: "wh-test".into(),
+            source: "wallhaven".into(),
+            title: String::new(),
+            description: String::new(),
+            preview_url: String::new(),
+            download_url: "https://w.wallhaven.cc/full/te/wallhaven-test.jpg".into(),
+            source_url: String::new(),
+            author: String::new(),
+            license: String::new(),
+            wallpaper_type: "Image".into(),
+            resolution: None,
+            file_size_bytes: 0,
+            tags: Vec::new(),
+            installed: false,
+        };
+        let cancel = AtomicBool::new(true);
+        let result = download_external_wallpaper_into(&root, &item, &cancel, |_| {});
+        assert_eq!(result, Err("Download cancelled".to_string()));
+        assert!(!root.join("wh-test/wallpaper.jpg").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

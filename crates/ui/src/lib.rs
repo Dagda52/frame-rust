@@ -27,6 +27,8 @@ pub mod protocol;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod supervisor;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod trial;
 pub mod updater;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "linux/window.rs")]
