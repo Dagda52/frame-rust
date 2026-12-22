@@ -1167,7 +1167,7 @@ fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
         return false;
     }
     // Every installed game leaves an `appmanifest_<id>.acf` in its Steam library.
-    std::fs::read_dir(&steamapps).is_ok_and(|entries| {
+    std::fs::read_dir(steamapps).is_ok_and(|entries| {
         !entries.flatten().any(|e| {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             name.starts_with("appmanifest_") && name.ends_with(".acf")
