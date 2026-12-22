@@ -113,7 +113,12 @@ fn try_cooperative_pause(hwnd: HWND, paused: bool) -> bool {
             return false;
         }
         let state = if paused { 2_usize } else { 1_usize };
-        SetPropW(hwnd, PAUSE_STATE, Some(HANDLE(state as *mut c_void))).is_ok()
+        SetPropW(
+            hwnd,
+            PAUSE_STATE,
+            Some(HANDLE(std::ptr::without_provenance_mut(state))),
+        )
+        .is_ok()
     }
 }
 
@@ -426,7 +431,7 @@ mod tests {
             SetPropW(
                 hwnd,
                 COOPERATIVE_PAUSE,
-                Some(HANDLE(1_usize as *mut c_void)),
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
             )
             .expect("register capability");
             assert!(try_cooperative_pause(hwnd, false));
