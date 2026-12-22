@@ -19,6 +19,7 @@ use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
 use crate::window::WindowsAccentPalette;
 use crate::workshop::WorkshopQuery;
+use crate::workshop::detect_workshop_dir;
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
@@ -905,7 +906,7 @@ fn imported_path_to_ui(
                 .is_some_and(|p| p.general.supportsmultimedia),
             is_favorite: settings.is_favorite(path),
             is_imported: true,
-            is_deletable: is_managed_deletable_path(path),
+            is_deletable: is_managed_deletable_path(path, settings),
             tags: project.as_ref().map(|p| p.tags.clone()).unwrap_or_default(),
             content_rating: project.as_ref().and_then(|p| p.contentrating.clone()),
             description: None,
@@ -984,7 +985,7 @@ fn imported_path_to_ui(
         media_integration: false,
         is_favorite: settings.is_favorite(path),
         is_imported: true,
-        is_deletable: is_managed_deletable_path(path),
+        is_deletable: is_managed_deletable_path(path, settings),
         tags: Vec::new(),
         content_rating: Some("Everyone".to_string()),
         description: None,
@@ -1047,7 +1048,7 @@ fn wallpaper_entry_to_ui(
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),
         is_imported: false,
-        is_deletable: is_managed_deletable_path(&entry.dir),
+        is_deletable: is_managed_deletable_path(&entry.dir, settings),
         tags: entry.project.tags.clone(),
         content_rating: entry.project.contentrating.clone(),
         description,
@@ -1062,9 +1063,11 @@ fn wallpaper_entry_to_ui(
 
 /// Returns `true` strictly when `path` is a child inside `frame-rust`'s own managed
 /// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories,
-/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]).
+/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]). A copy
+/// item must also be a real folder of the Workshop collection the app itself uses, and nothing in
+/// a folder or file the user added to the library.
 #[must_use]
-pub fn is_managed_deletable_path(path: &Path) -> bool {
+pub fn is_managed_deletable_path(path: &Path, settings: &AppSettings) -> bool {
     let Ok(canon_target) = std::fs::canonicalize(path) else {
         return false;
     };
@@ -1081,6 +1084,43 @@ pub fn is_managed_deletable_path(path: &Path) -> bool {
         }
     }
     is_standalone_workshop_copy(&canon_target)
+        // A link would only lose the link itself, and links are the user's own.
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && !touches_user_path(path, &canon_target, settings)
+        && canon_target
+            .parent()
+            .is_some_and(|content| is_app_workshop_dir(content, settings))
+}
+
+/// `true` if `path` is, holds or lies inside a folder or file the user added to the library.
+/// Letter case is ignored, which can only refuse more.
+fn touches_user_path(path: &Path, canon_target: &Path, settings: &AppSettings) -> bool {
+    let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let overlaps = |a: &Path, b: &Path| {
+        let (a, b) = (fold(a), fold(b));
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    settings
+        .extra_library_dirs
+        .iter()
+        .chain(&settings.imported_wallpapers)
+        .any(|added| {
+            // As written too: an added folder may reach the item through a link.
+            path.starts_with(added)
+                || std::fs::canonicalize(added).is_ok_and(|added| overlaps(canon_target, &added))
+        })
+}
+
+/// `true` if `content` is the Workshop collection of the Wallpaper Engine copy the assets setting
+/// points to, or the one [`detect_workshop_dir`] finds.
+fn is_app_workshop_dir(content: &Path, settings: &AppSettings) -> bool {
+    let is_content = |dir: PathBuf| std::fs::canonicalize(dir).is_ok_and(|d| d == content);
+    let assets = settings.we_assets_override.as_deref();
+    assets
+        // `<root>/steamapps/common/wallpaper_engine/assets`
+        .and_then(|a| a.ancestors().nth(3))
+        .is_some_and(|steamapps| is_content(steamapps.join("workshop/content/431960")))
+        || detect_workshop_dir(assets).is_some_and(is_content)
 }
 
 /// Returns `true` for `<root>/steamapps/workshop/content/431960/<id>` when `<root>` is a copy the
@@ -1105,7 +1145,20 @@ fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
         steamapps.join("libraryfolders.vdf"),
         steamapps.join("..").join("libraryfolder.vdf"),
     ];
-    !steam_markers.iter().any(|marker| marker.exists())
+    // A marker that cannot be checked counts as present.
+    if !steam_markers
+        .iter()
+        .all(|marker| matches!(marker.try_exists(), Ok(false)))
+    {
+        return false;
+    }
+    // Every installed game leaves an `appmanifest_<id>.acf` in its Steam library.
+    std::fs::read_dir(&steamapps).is_ok_and(|entries| {
+        !entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("appmanifest_") && name.ends_with(".acf")
+        })
+    })
 }
 
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
@@ -1467,27 +1520,128 @@ mod tests {
         assert!(a.starts_with("wp_"));
     }
 
+    /// A Wallpaper Engine copy under a fresh temporary folder, with the settings pointing at it.
+    fn workshop_copy(name: &str) -> (PathBuf, PathBuf, AppSettings) {
+        let root = std::env::temp_dir().join(format!("frame-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let content = root.join("steamapps/workshop/content/431960");
+        std::fs::create_dir_all(content.join("123456/materials")).unwrap();
+        let settings = AppSettings {
+            we_assets_override: Some(root.join("steamapps/common/wallpaper_engine/assets")),
+            ..AppSettings::default()
+        };
+        std::fs::create_dir_all(settings.we_assets_override.as_ref().unwrap()).unwrap();
+        (root, content, settings)
+    }
+
     #[test]
     fn only_standalone_workshop_copies_are_deletable() {
-        let root = std::env::temp_dir().join(format!("frame-ui-copy-{}", std::process::id()));
-        let content = root.join("steamapps/workshop/content/431960");
+        let (root, content, settings) = workshop_copy("copy");
         let item = content.join("123456");
-        std::fs::create_dir_all(item.join("materials")).unwrap();
         std::fs::create_dir_all(content.join("notes")).unwrap();
-        assert!(is_managed_deletable_path(&item));
-        assert!(!is_managed_deletable_path(&content));
-        assert!(!is_managed_deletable_path(&content.join("notes")));
-        assert!(!is_managed_deletable_path(&item.join("materials")));
+        std::fs::write(content.join("777"), "a file, not an item").unwrap();
+        assert!(is_managed_deletable_path(&item, &settings));
+        assert!(!is_managed_deletable_path(&root, &settings));
+        assert!(!is_managed_deletable_path(&content, &settings));
+        assert!(!is_managed_deletable_path(
+            &content.join("notes"),
+            &settings
+        ));
+        assert!(!is_managed_deletable_path(&content.join("777"), &settings));
+        assert!(!is_managed_deletable_path(
+            &item.join("materials"),
+            &settings
+        ));
+        assert!(!is_managed_deletable_path(&item.join(".."), &settings));
 
         for marker in [
             "libraryfolder.vdf",
             "steamapps/libraryfolders.vdf",
             "steamapps/workshop/appworkshop_431960.acf",
+            "steamapps/appmanifest_431960.acf",
         ] {
             std::fs::write(root.join(marker), "").unwrap();
-            assert!(!is_managed_deletable_path(&item), "{marker}");
+            assert!(!is_managed_deletable_path(&item, &settings), "{marker}");
             std::fs::remove_file(root.join(marker)).unwrap();
         }
+        // The same layout the app does not use as its own collection stays.
+        assert!(!is_managed_deletable_path(&item, &AppSettings::default()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn folders_the_user_added_are_never_deletable() {
+        let (root, content, settings) = workshop_copy("added");
+        let item = content.join("123456");
+        let upper = PathBuf::from(root.to_string_lossy().to_uppercase());
+        for added in [
+            root.clone(),
+            content.clone(),
+            item.clone(),
+            item.join("materials"),
+            content.join("123456/../123456"),
+        ] {
+            let mut linked = settings.clone();
+            linked.extra_library_dirs = vec![added.clone()];
+            assert!(!is_managed_deletable_path(&item, &linked), "{added:?}");
+            let mut imported = settings.clone();
+            imported.imported_wallpapers = vec![added.clone()];
+            assert!(!is_managed_deletable_path(&item, &imported), "{added:?}");
+        }
+        // A folder that differs only in case may be the same one on Windows.
+        if upper.exists() {
+            let mut cased = settings.clone();
+            cased.extra_library_dirs = vec![upper];
+            assert!(!is_managed_deletable_path(&item, &cased));
+        }
+        let mut elsewhere = settings.clone();
+        elsewhere.extra_library_dirs = vec![root.join("steamapps/common")];
+        assert!(is_managed_deletable_path(&item, &elsewhere));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_are_never_deletable_nor_followed() {
+        use std::os::unix::fs::symlink;
+        let (root, content, mut settings) = workshop_copy("links");
+        let item = content.join("123456");
+        let mine = root.join("mine");
+        std::fs::create_dir_all(mine.join("photos")).unwrap();
+        std::fs::write(mine.join("photos/keep.txt"), "keep").unwrap();
+
+        // An item that is a link to the user's folder, or to another item.
+        symlink(mine.join("photos"), content.join("2")).unwrap();
+        symlink(&item, content.join("3")).unwrap();
+        assert!(!is_managed_deletable_path(&content.join("2"), &settings));
+        assert!(!is_managed_deletable_path(&content.join("3"), &settings));
+        // A link in a folder the user added, pointing at a copy item.
+        symlink(&item, mine.join("favorite")).unwrap();
+        symlink(&content, mine.join("all")).unwrap();
+        assert!(!is_managed_deletable_path(
+            &mine.join("favorite"),
+            &settings
+        ));
+        settings.extra_library_dirs = vec![mine.clone()];
+        assert!(!is_managed_deletable_path(
+            &mine.join("all/123456"),
+            &settings
+        ));
+        settings.extra_library_dirs.clear();
+
+        // A link inside a deleted item goes away without what it points to.
+        symlink(mine.join("photos"), item.join("materials/linked")).unwrap();
+        assert!(is_managed_deletable_path(&item, &settings));
+        std::fs::remove_dir_all(&item).unwrap();
+        assert!(mine.join("photos/keep.txt").is_file());
+
+        // A copy whose collection is a link into a real Steam library.
+        let steam = root.join("real/steamapps/workshop/content/431960");
+        std::fs::create_dir_all(steam.join("9")).unwrap();
+        std::fs::write(root.join("real/libraryfolder.vdf"), "").unwrap();
+        std::fs::remove_dir_all(&content).unwrap();
+        symlink(&steam, &content).unwrap();
+        assert!(!is_managed_deletable_path(&content.join("9"), &settings));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1539,22 +1693,31 @@ mod tests {
     #[test]
     fn managed_deletable_path_blocks_linux_system_paths() {
         for path in ["/", "/etc", "/usr/bin", "/tmp/.."] {
-            assert!(!is_managed_deletable_path(Path::new(path)), "{path}");
+            assert!(
+                !is_managed_deletable_path(Path::new(path), &AppSettings::default()),
+                "{path}"
+            );
         }
     }
 
     #[test]
     fn managed_deletable_path_blocks_system_and_traversal_paths() {
-        assert!(!is_managed_deletable_path(Path::new(r"C:\Windows")));
         assert!(!is_managed_deletable_path(
-            &crate::sources::external_downloads_dir()
+            Path::new(r"C:\Windows"),
+            &AppSettings::default()
         ));
         assert!(!is_managed_deletable_path(
-            &crate::catalog::catalog_install_root()
+            &crate::sources::external_downloads_dir(),
+            &AppSettings::default()
         ));
-        assert!(!is_managed_deletable_path(Path::new(
-            r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"
-        )));
+        assert!(!is_managed_deletable_path(
+            &crate::catalog::catalog_install_root(),
+            &AppSettings::default()
+        ));
+        assert!(!is_managed_deletable_path(
+            Path::new(r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"),
+            &AppSettings::default()
+        ));
     }
 
     /// A monitor as `frame-desktop-host` reports it on Linux: each logical edge times its own

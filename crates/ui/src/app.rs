@@ -2154,7 +2154,7 @@ impl UiApp {
             }
             UiRequest::DeleteDownloadedWallpaper { path } => {
                 let wp_path = PathBuf::from(&path);
-                if !is_managed_deletable_path(&wp_path) {
+                if !is_managed_deletable_path(&wp_path, &self.settings) {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "error".into(),
                         message: self.tr_ui(
