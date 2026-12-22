@@ -5,10 +5,12 @@
 //! `animationlayers`, packing `mat4x3` skinning matrices in GLSL `std140` layout (`64` bytes/bone)
 //! for `uniform mat4x3 g_Bones[BONECOUNT]`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use frame_pkg::{MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlFile};
+use frame_pkg::{
+    MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlFile, MdlMorphs,
+};
 use serde_json::Value;
 
 /// Decomposed local bone transform (`T * Rz * Ry * Rx * S`).
@@ -118,6 +120,10 @@ pub struct PuppetRig {
     /// Playback position in seconds of the layers whose speed a script controls. Kept apart from
     /// `scratch`, which stays borrowed while a mesh is drawn with its bones.
     layer_times: RefCell<Vec<Option<f32>>>,
+    /// Shapes the clips can blend the mesh into.
+    morphs: Option<MdlMorphs>,
+    /// Whether any clip fades a bone. Checked once: it reads every frame of every clip.
+    fades_bones: OnceCell<bool>,
 }
 
 impl PuppetRig {
@@ -211,6 +217,8 @@ impl PuppetRig {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            morphs: mdl.morphs.clone(),
+            fades_bones: OnceCell::new(),
         })
     }
 
@@ -364,11 +372,76 @@ impl PuppetRig {
     /// with values differing from `1.0`.
     #[must_use]
     pub fn has_bone_alpha(&self) -> bool {
-        self.animations.values().any(|a| {
-            a.bone_alpha_tracks
-                .iter()
-                .any(|t| t.iter().any(|&v| (v - 1.0).abs() > 1e-3))
+        *self.fades_bones.get_or_init(|| {
+            self.animations.values().any(|a| {
+                a.bone_alpha_tracks
+                    .iter()
+                    .any(|t| t.iter().any(|&v| (v - 1.0).abs() > 1e-3))
+            })
         })
+    }
+
+    /// Weight of every morph target at `time_sec`, written to `out`. Stays empty without targets.
+    pub fn evaluate_morph_weights(
+        &self,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        let Some(morphs) = &self.morphs else {
+            return;
+        };
+        out.resize(morphs.targets.len(), 0.0);
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let Some(clip) = self.animations.get(&layer.animation_id) else {
+                continue;
+            };
+            if clip.morph_tracks.is_empty() {
+                continue;
+            }
+            let blend = blend_overrides
+                .get(layer_idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| layer.blend.eval(time_sec))
+                .clamp(0.0, 1.0);
+            if blend <= 1e-5 {
+                continue;
+            }
+            let frame = Self::clip_frame(layer, clip, self.layer_time(layer_idx), time_sec);
+            for track in clip.morph_tracks.iter().filter(|t| t.hash == morphs.hash) {
+                let (Some(weight), Some(last)) = (
+                    out.get_mut(usize::from(track.target)),
+                    track.weights.len().checked_sub(1),
+                ) else {
+                    continue;
+                };
+                let idx0 = (frame.max(0.0) as usize).min(last);
+                let idx1 = (idx0 + 1).min(last);
+                let sample = track.weights[idx0]
+                    + (track.weights[idx1] - track.weights[idx0]) * frame.fract().max(0.0);
+                if layer.additive {
+                    *weight += sample * blend;
+                } else {
+                    *weight += (sample - *weight) * blend;
+                }
+            }
+        }
+    }
+
+    /// How far `weights` move the vertex that uses `slot` of the morph targets, in model units.
+    #[must_use]
+    pub fn morph_offset(&self, weights: &[f32], slot: u32) -> [f32; 3] {
+        let mut sum = [0.0; 3];
+        for (target, weight) in self.morphs.iter().flat_map(|m| &m.targets).zip(weights) {
+            if let Some(offset) = target.offsets.get(slot as usize) {
+                for (sum, offset) in sum.iter_mut().zip(offset) {
+                    *sum += offset * weight;
+                }
+            }
+        }
+        sum
     }
 
     /// Evaluates per-bone alpha weights across active animation layers (`g_BonesAlpha[BONECOUNT]`),
@@ -903,6 +976,8 @@ pub(crate) fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
 
 #[cfg(test)]
 mod tests {
+    use frame_pkg::{MdlMorphTarget, MdlMorphTrack};
+
     use super::*;
 
     #[test]
@@ -942,6 +1017,7 @@ mod tests {
                 bone_tracks: Vec::new(),
                 extra_tracks: vec![vec![1.0, 0.5, 0.0]],
                 bone_alpha_tracks: Vec::new(),
+                morph_tracks: Vec::new(),
             },
         );
         let rig = PuppetRig {
@@ -966,6 +1042,8 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            morphs: None,
+            fades_bones: OnceCell::new(),
         };
 
         let mut weights = Vec::new();
@@ -994,6 +1072,7 @@ mod tests {
                 bone_tracks: Vec::new(),
                 extra_tracks: Vec::new(),
                 bone_alpha_tracks: vec![vec![1.0, 0.6, 0.2]],
+                morph_tracks: Vec::new(),
             },
         );
         let rig = PuppetRig {
@@ -1018,6 +1097,8 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            morphs: None,
+            fades_bones: OnceCell::new(),
         };
         assert!(rig.has_bone_alpha());
         let mut alphas = Vec::new();
@@ -1029,6 +1110,68 @@ mod tests {
         rig.set_layer_time(0, 0.1);
         rig.evaluate_bone_alphas(7.3, &[], &mut alphas);
         assert!((alphas[0] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn morph_weights_add_up_over_the_layers_and_move_the_vertex() {
+        let track = |target, weights: &[f32]| MdlMorphTrack {
+            hash: 9,
+            target,
+            weights: weights.to_vec(),
+        };
+        let clip = |id, morph_tracks| MdlAnimation {
+            id,
+            name: String::new(),
+            mode: MdlAnimationMode::Loop,
+            fps: 10.0,
+            frame_count: 2,
+            bone_tracks: Vec::new(),
+            extra_tracks: Vec::new(),
+            bone_alpha_tracks: Vec::new(),
+            morph_tracks,
+        };
+        let layer = |source_index, animation_id, additive| PuppetAnimLayer {
+            source_index,
+            animation_id,
+            additive,
+            rate: 1.0,
+            blend: BlendCurve::Constant(1.0),
+        };
+        let target = |offset| MdlMorphTarget {
+            name: String::new(),
+            offsets: vec![[0.0; 3], offset],
+        };
+        let rig = PuppetRig {
+            parents: vec![-1],
+            inv_bind_world: vec![identity_mat4()],
+            default_local_trs: vec![BoneTrs::default()],
+            attachments: Vec::new(),
+            animations: HashMap::from([
+                (1, clip(1, vec![track(0, &[0.0, 1.0, 0.0])])),
+                (2, clip(2, vec![track(0, &[0.2; 3]), track(1, &[1.0; 3])])),
+            ]),
+            layers: vec![layer(0, 1, false), layer(1, 2, true)],
+            scratch: RefCell::new(PuppetScratch {
+                cur_trs: vec![BoneTrs::default()],
+                local_mats: vec![identity_mat4()],
+                world_pose: vec![identity_mat4()],
+                visit_state: vec![0],
+                out_bytes: vec![0; 64],
+                cached_pose_time_bits: None,
+            }),
+            layer_times: RefCell::default(),
+            morphs: Some(MdlMorphs {
+                hash: 9,
+                targets: vec![target([10.0, 0.0, 0.0]), target([0.0, 4.0, 0.0])],
+            }),
+            fades_bones: OnceCell::new(),
+        };
+        let mut weights = Vec::new();
+        rig.evaluate_morph_weights(0.05, &[None, Some(0.5)], &mut weights);
+        assert!((weights[0] - 0.6).abs() < 1e-5 && (weights[1] - 0.5).abs() < 1e-5);
+        assert_eq!(rig.morph_offset(&weights, 0), [0.0; 3]);
+        let moved = rig.morph_offset(&weights, 1);
+        assert!((moved[0] - 6.0).abs() < 1e-4 && (moved[1] - 2.0).abs() < 1e-4);
     }
 
     #[test]
@@ -1070,6 +1213,7 @@ mod tests {
                 ],
                 extra_tracks: Vec::new(),
                 bone_alpha_tracks: Vec::new(),
+                morph_tracks: Vec::new(),
             },
         );
         let mut att_mat = identity_mat4();
@@ -1110,6 +1254,8 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            morphs: None,
+            fades_bones: OnceCell::new(),
         };
 
         let m0 = rig

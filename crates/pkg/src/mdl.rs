@@ -80,6 +80,8 @@ pub struct MdlSubmesh {
     pub vertices: Vec<MdlVertex>,
     /// Triangle list `u16` indices.
     pub indices: Vec<u16>,
+    /// `(vertex index, slot in the morph targets)` of the vertices that morph targets move.
+    pub morph_slots: Vec<(u32, u32)>,
 }
 
 impl MdlSubmesh {
@@ -172,6 +174,37 @@ pub struct MdlAnimation {
     /// Optional per-bone alpha/visibility keyframe tracks (`MDLA0006` `has_alpha != 0`),
     /// indexed by bone index (`1.0` = fully opaque, `0.0` = hidden).
     pub bone_alpha_tracks: Vec<Vec<f32>>,
+    /// Morph target weights over the clip (`MDLA0006` `has_morph != 0`).
+    pub morph_tracks: Vec<MdlMorphTrack>,
+}
+
+/// Weight of one morph target at every frame of a clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphTrack {
+    /// [`MdlMorphs::hash`] of the target set.
+    pub hash: u32,
+    /// Index into [`MdlMorphs::targets`].
+    pub target: u16,
+    /// One weight per frame (`frame_count + 1`).
+    pub weights: Vec<f32>,
+}
+
+/// Shape a puppet mesh can blend into, such as closed eyelids.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphTarget {
+    /// Display name.
+    pub name: String,
+    /// Offset in model units, indexed by the slot in [`MdlSubmesh::morph_slots`].
+    pub offsets: Vec<[f32; 3]>,
+}
+
+/// Morph targets of a puppet mesh (`MDMP####`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphs {
+    /// Identifier the clips use to refer to this set.
+    pub hash: u32,
+    /// Shapes in the order [`MdlMorphTrack::target`] indexes.
+    pub targets: Vec<MdlMorphTarget>,
 }
 
 /// Named bone attachment point from an `MDAT####` section.
@@ -203,6 +236,8 @@ pub struct MdlFile {
     pub attachments: Vec<MdlAttachment>,
     /// Optional animation clips (`MDLA`).
     pub animations: Vec<MdlAnimation>,
+    /// Optional morph targets (`MDMP`).
+    pub morphs: Option<MdlMorphs>,
 }
 
 impl MdlFile {
@@ -308,6 +343,7 @@ impl MdlFile {
             }
             let vbytes = r.read_exact(vertex_bytes_len, "MDLV vertex_data")?;
             let vertices = unpack_vertices(vbytes, vertex_flags, stride)?;
+            let morph_slots = unpack_morph_slots(vbytes, vertex_flags, stride);
 
             let index_bytes_len = r.read_u32("MDLV index_bytes_len")? as usize;
             if index_bytes_len > MAX_INDEX_BYTES || !index_bytes_len.is_multiple_of(2) {
@@ -334,12 +370,14 @@ impl MdlFile {
                 vertex_flags,
                 vertices,
                 indices,
+                morph_slots,
             });
         }
 
         let mut skeleton = None;
         let mut attachments = Vec::new();
         let mut animations = Vec::new();
+        let mut morphs = None;
 
         // Parse optional trailing tagged sections (`MDLS####`, `MDAT####`, `MDLA####`).
         // `MDLV0023` puppets with blend-shape / morph targets store a variable-length morph table
@@ -355,6 +393,8 @@ impl MdlFile {
             } else if peek == b"MDLA" {
                 // A clip that cannot be read must not cost the ones before it.
                 let _ = parse_mdla_section(&mut r, &mut animations);
+            } else if peek == b"MDMP" {
+                morphs = parse_mdmp_section(&mut r).ok();
             } else if let Some(rel) = find_next_mdl_section(&bytes[r.position()..]) {
                 let target = r.position() + rel;
                 r.seek(target, "skip MDLV morph/trailer to next MDL section")?;
@@ -370,6 +410,7 @@ impl MdlFile {
             skeleton,
             attachments,
             animations,
+            morphs,
         })
     }
 
@@ -410,7 +451,9 @@ fn find_next_mdl_section(tail: &[u8]) -> Option<usize> {
     }
     for i in 0..=(tail.len() - 9) {
         let s = &tail[i..i + 9];
-        if (s.starts_with(b"MDLS") || s.starts_with(b"MDAT") || s.starts_with(b"MDLA"))
+        if [b"MDLS", b"MDAT", b"MDLA", b"MDMP"]
+            .iter()
+            .any(|tag| s.starts_with(*tag))
             && s[4..8].iter().all(u8::is_ascii_digit)
             && s[8] == 0
         {
@@ -447,6 +490,21 @@ const fn vertex_stride_for_flags(flags: u32) -> usize {
         stride += 16;
     }
     stride
+}
+
+/// Vertices whose 4th position component names an entry of the morph targets (counted from 1).
+fn unpack_morph_slots(vbytes: &[u8], flags: u32, stride: usize) -> Vec<(u32, u32)> {
+    if flags & MDL_VFLAG_POSITION4 == 0 {
+        return Vec::new();
+    }
+    vbytes
+        .chunks_exact(stride)
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let slot = f32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+            (slot >= 1.0 && slot.fract() == 0.0).then(|| (i as u32, slot as u32 - 1))
+        })
+        .collect()
 }
 
 fn unpack_vertices(vbytes: &[u8], flags: u32, stride: usize) -> Result<Vec<MdlVertex>> {
@@ -728,6 +786,7 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
         }
 
         let mut bone_alpha_tracks = Vec::new();
+        let mut morph_tracks = Vec::new();
         if mdla_version >= 6 {
             // `MDLA0006` clip tail:
             // 1. `has_alpha: u8` -> if non-zero, `bone_track_count` scalar f32 tracks `(unk, len, bytes)`
@@ -770,11 +829,11 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
                         });
                     }
                     for _ in 0..morph_count {
-                        let _hash = r.read_u32("MDLA0006 morph hash")?;
+                        let hash = r.read_u32("MDLA0006 morph hash")?;
                         // One weight track per morph target the clip moves.
                         let target_count = r.read_u16("MDLA0006 morph target_count")?;
                         for _ in 0..target_count {
-                            let _target = r.read_u16("MDLA0006 morph target")?;
+                            let target = r.read_u16("MDLA0006 morph target")?;
                             let byte_len = r.read_u32("MDLA0006 morph byte_len")? as usize;
                             if byte_len > MAX_TRACK_BYTES {
                                 return Err(PkgError::OutOfBounds {
@@ -783,7 +842,17 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
                                     ),
                                 });
                             }
-                            let _raw = r.read_exact(byte_len, "MDLA0006 morph values")?;
+                            let raw = r.read_exact(byte_len, "MDLA0006 morph values")?;
+                            morph_tracks.push(MdlMorphTrack {
+                                hash,
+                                target,
+                                weights: raw
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|v| f32::from_le_bytes(*v))
+                                    .collect(),
+                            });
                         }
                     }
                 }
@@ -831,6 +900,7 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
             bone_tracks,
             extra_tracks,
             bone_alpha_tracks,
+            morph_tracks,
         });
     }
 
@@ -839,6 +909,41 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
     }
 
     Ok(())
+}
+
+/// Parses an `MDMP####` section: `end: u32`, `target_count: u16`, `hash: u32` and `scale: u32`,
+/// then per target `id: u32`, an unknown `u32`, the name, and two length-prefixed `i16` arrays:
+/// `xyz` offsets as fractions of `scale` model units, and one opacity per vertex.
+fn parse_mdmp_section(r: &mut BinReader<'_>) -> Result<MdlMorphs> {
+    let _tag = r.read_exact(9, "MDMP tag")?;
+    let _section_end = r.read_u32("MDMP section_end")?;
+    let target_count = r.read_u16("MDMP target_count")?;
+    let hash = r.read_u32("MDMP hash")?;
+    let scale = r.read_u32("MDMP scale")? as f32 / f32::from(i16::MAX);
+
+    let mut targets = Vec::new();
+    for _ in 0..target_count {
+        let _id = r.read_u32("MDMP target id")?;
+        let _unk = r.read_u32("MDMP target unk")?;
+        let name = r.read_nul_string(1024, "MDMP target name")?;
+        let byte_len = r.read_u32("MDMP offsets byte_len")? as usize;
+        if byte_len > MAX_TRACK_BYTES || !byte_len.is_multiple_of(6) {
+            return Err(PkgError::OutOfBounds {
+                context: format!("MDMP target `{name}` offsets byte_len {byte_len} invalid"),
+            });
+        }
+        let offsets = r
+            .read_exact(byte_len, "MDMP offsets")?
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|v| [0, 2, 4].map(|at| f32::from(i16::from_le_bytes([v[at], v[at + 1]])) * scale))
+            .collect();
+        let opacity_len = r.read_u32("MDMP opacity byte_len")? as usize;
+        let _opacity = r.read_exact(opacity_len, "MDMP opacity")?;
+        targets.push(MdlMorphTarget { name, offsets });
+    }
+    Ok(MdlMorphs { hash, targets })
 }
 
 /// Input descriptor for [`build_synthetic_puppet_mdl`] animation clips.
@@ -1551,5 +1656,39 @@ mod tests {
         assert_eq!(ids(&mdla6_section(&clips, 0)), (true, vec![5, 6, 7]));
         // A damaged last clip leaves the others usable.
         assert_eq!(ids(&mdla6_section(&clips, 60)), (false, vec![5, 6]));
+    }
+
+    #[test]
+    fn reads_morph_targets_and_the_vertices_that_use_them() {
+        let mut out = b"MDMP0001\0".to_vec();
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x4323_062au32.to_le_bytes());
+        out.extend_from_slice(&127u32.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(b"Blink\0");
+        out.extend_from_slice(&12u32.to_le_bytes());
+        for v in [0i16, 0, 0, i16::MAX, -i16::MAX, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0xff, 0x7f, 0xff, 0x7f]);
+        let mut reader = BinReader::new(&out);
+        let morphs = parse_mdmp_section(&mut reader).expect("parse MDMP");
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(morphs.hash, 0x4323_062a);
+        assert_eq!(morphs.targets[0].name, "Blink");
+        assert_eq!(morphs.targets[0].offsets, [[0.0; 3], [127.0, -127.0, 0.0]]);
+
+        // Entries are counted from 1; 0 marks a vertex that no target moves.
+        let vertices: Vec<u8> = [[5.0, 6.0, 0.0, 0.0], [7.0, 8.0, 0.0, 2.0f32]]
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            unpack_morph_slots(&vertices, MDL_VFLAG_POSITION4, 16),
+            [(1, 1)]
+        );
     }
 }

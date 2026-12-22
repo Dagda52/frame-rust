@@ -612,6 +612,44 @@ struct SceneVertex {
     uv4: [f32; 4],
 }
 
+/// Copy of a puppet mesh whose vertices follow the morph targets of its clips.
+struct PuppetMorphMesh {
+    /// `(vertex, slot in the morph targets)`.
+    slots: Vec<(u32, u32)>,
+    /// Position of every vertex without morphs.
+    rest: Vec<[f32; 3]>,
+    vertices: RefCell<Vec<SceneVertex>>,
+    /// Weights the vertex buffer was last written with.
+    weights: RefCell<Vec<f32>>,
+}
+
+impl PuppetMorphMesh {
+    /// Moves the mesh to its shape at `time_sec`, before its bones do.
+    fn pose(
+        &self,
+        gpu: &GpuContext,
+        vertex_buffer: &wgpu::Buffer,
+        rig: &PuppetRig,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) {
+        let mut weights = Vec::new();
+        rig.evaluate_morph_weights(time_sec, blend_overrides, &mut weights);
+        if *self.weights.borrow() == weights {
+            return;
+        }
+        let mut vertices = self.vertices.borrow_mut();
+        for &(vertex, slot) in &self.slots {
+            let vertex = vertex as usize;
+            let offset = rig.morph_offset(&weights, slot);
+            vertices[vertex].pos = std::array::from_fn(|i| self.rest[vertex][i] + offset[i]);
+        }
+        gpu.queue()
+            .write_buffer(vertex_buffer, 0, SceneVertex::slice_as_bytes(&vertices));
+        self.weights.replace(weights);
+    }
+}
+
 impl SceneVertex {
     fn build_attributes(attr_locations: &BTreeMap<String, u32>) -> Vec<wgpu::VertexAttribute> {
         let mut attrs = Vec::with_capacity(attr_locations.len().max(2));
@@ -1548,6 +1586,7 @@ struct PreparedLayer {
     puppet_ib: Option<wgpu::Buffer>,
     puppet_index_count: u32,
     puppet_rig: Option<PuppetRig>,
+    puppet_morph: Option<PuppetMorphMesh>,
     /// Optional secondary `.mdl` puppet channelmap overlays (`puppettexturechannels`)
     /// rendered in texture space onto `ping_a` right after the base atlas pass.
     secondary_puppets: Vec<PreparedPuppetChannelmap>,
@@ -3091,6 +3130,7 @@ impl SceneRenderer {
                                     puppet_ib: None,
                                     puppet_index_count: 0,
                                     puppet_rig: None,
+                                    puppet_morph: None,
                                     secondary_puppets: Vec::new(),
                                     spritesheet: None,
                                     text_source: Some((renderer, RefCell::new(None))),
@@ -3911,6 +3951,7 @@ impl SceneRenderer {
             let mut puppet_ib: Option<wgpu::Buffer> = None;
             let mut puppet_index_count: u32 = 0;
             let mut puppet_rig: Option<PuppetRig> = None;
+            let mut puppet_morph: Option<PuppetMorphMesh> = None;
             let mut secondary_puppets: Vec<PreparedPuppetChannelmap> = Vec::new();
 
             if let Some((submesh, extra_submeshes, rig)) = loaded_puppet {
@@ -4173,6 +4214,12 @@ impl SceneRenderer {
                 let _ = base_puppet_tex0;
 
                 puppet_vb = Some(pvb);
+                puppet_morph = (!submesh.morph_slots.is_empty()).then(|| PuppetMorphMesh {
+                    slots: submesh.morph_slots.clone(),
+                    rest: submesh.vertices.iter().map(|v| v.position).collect(),
+                    vertices: RefCell::new(pverts),
+                    weights: RefCell::default(),
+                });
                 puppet_ib = Some(pib);
                 puppet_index_count = submesh.indices.len() as u32;
                 puppet_rig = rig;
@@ -4309,6 +4356,7 @@ impl SceneRenderer {
                 puppet_ib,
                 puppet_index_count,
                 puppet_rig,
+                puppet_morph,
                 secondary_puppets,
                 spritesheet: spritesheet_anim,
                 text_source: None,
@@ -7242,6 +7290,9 @@ impl SceneRenderer {
             };
 
             if let Some(rig) = &layer.puppet_rig {
+                if let (Some(morph), Some(vb)) = (&layer.puppet_morph, &layer.puppet_vb) {
+                    morph.pose(gpu, vb, rig, time_sec, &puppet_blend_overrides);
+                }
                 let mut bone_alphas_buf = Vec::new();
                 if rig.has_bone_alpha() {
                     rig.evaluate_bone_alphas(
