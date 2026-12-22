@@ -2754,8 +2754,8 @@
     for (const m of state.monitors) {
       minX = Math.min(minX, m.x);
       minY = Math.min(minY, m.y);
-      maxX = Math.max(maxX, m.x + m.width);
-      maxY = Math.max(maxY, m.y + m.height);
+      maxX = Math.max(maxX, m.x + m.mapWidth);
+      maxY = Math.max(maxY, m.y + m.mapHeight);
     }
     const spanW = Math.max(1, maxX - minX);
     const spanH = Math.max(1, maxY - minY);
@@ -2772,10 +2772,14 @@
 
       const rect = document.createElement("div");
       rect.className = "monitor-rect" + (m.isPrimary ? " is-primary" : "");
-      rect.style.left = `${Math.round(offsetX + (m.x - minX) * scale)}px`;
-      rect.style.top = `${Math.round(offsetY + (m.y - minY) * scale)}px`;
-      rect.style.width = `${Math.max(100, Math.round(m.width * scale))}px`;
-      rect.style.height = `${Math.max(66, Math.round(m.height * scale))}px`;
+      // Both edges are rounded, not the size, so that neighbouring monitors stay edge to edge.
+      // No minimum size: a tile wider than its monitor would cover the next one.
+      const left = Math.round(offsetX + (m.x - minX) * scale);
+      const top = Math.round(offsetY + (m.y - minY) * scale);
+      rect.style.left = `${left}px`;
+      rect.style.top = `${top}px`;
+      rect.style.width = `${Math.round(offsetX + (m.x + m.mapWidth - minX) * scale) - left}px`;
+      rect.style.height = `${Math.round(offsetY + (m.y + m.mapHeight - minY) * scale) - top}px`;
 
       if (wp && (wp.previewThumbUrl || wp.previewUrl)) {
         const img = document.createElement("img");
@@ -2790,6 +2794,15 @@
         <div class="monitor-rect-res">${m.width}×${m.height} · ${m.dpiPercent}%</div>`;
       rect.appendChild(info);
 
+      rect.tabIndex = 0;
+      rect.setAttribute("role", "button");
+      rect.title = t("displays.tileTooltip", "Choose the wallpaper for this display");
+      rect.setAttribute("aria-label", `${info.textContent.replace(/\s+/g, " ").trim()}. ${rect.title}`);
+      rect.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        rect.click();
+      });
       rect.addEventListener("click", () => {
         state.inspectorMonitorOverridden = true;
         switchView("installed");
@@ -3751,6 +3764,14 @@
 
     document.getElementById("btn-refresh").addEventListener("click", () => post({ cmd: "refreshLibrary" }));
     document.getElementById("btn-refresh-displays").addEventListener("click", () => post({ cmd: "refreshLibrary" }));
+    document.getElementById("btn-arrange-displays").addEventListener("click", () => post({ cmd: "openDisplaySettings" }));
+    // Linux reports monitor changes itself; elsewhere re-read them on the way back from Settings.
+    window.addEventListener("focus", () => {
+      if (document.documentElement.dataset.platform !== "linux"
+        && document.getElementById("view-displays").classList.contains("is-active")) {
+        post({ cmd: "bootstrap" });
+      }
+    });
     document.getElementById("btn-pause").addEventListener("click", () => post({ cmd: "togglePause" }));
     document.getElementById("btn-mute").addEventListener("click", () => post({ cmd: "toggleMute" }));
     document.getElementById("btn-reload").addEventListener("click", () => post({ cmd: "reloadWallpaper" }));

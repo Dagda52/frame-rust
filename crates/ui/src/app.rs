@@ -47,6 +47,7 @@ use crate::sources::{
     fetch_external_source_page,
 };
 use crate::supervisor::WallpaperSupervisor;
+use crate::supervisor::connected_monitors;
 use crate::updater::{
     CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
@@ -545,6 +546,9 @@ pub struct UiApp {
     /// When to match the workers to the monitors again after they changed.
     #[cfg(target_os = "linux")]
     monitors_due: Option<Instant>,
+    /// Whether the display map already shows that change while the wallpapers are paused.
+    #[cfg(target_os = "linux")]
+    monitors_shown: bool,
     pending_auto_resume: Option<(u8, Instant)>,
     auto_resume_retries_used: u8,
     running: bool,
@@ -733,6 +737,8 @@ impl UiApp {
             assignments: Default::default(),
             #[cfg(target_os = "linux")]
             monitors_due: None,
+            #[cfg(target_os = "linux")]
+            monitors_shown: false,
             pending_auto_resume: None,
             auto_resume_retries_used: 0,
             running: true,
@@ -933,13 +939,7 @@ impl UiApp {
                         let toast = if outcome.apply {
                             self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
-                            if target_mon == "default" {
-                                self.settings.monitors.clear();
-                            } else {
-                                self.settings.monitors.remove("default");
-                            }
-                            self.settings
-                                .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                            self.assign_wallpaper(&target_mon, dir.clone());
                             let _ = self.settings.save(&self.config_path);
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
@@ -1036,13 +1036,7 @@ impl UiApp {
                         if outcome.apply {
                             self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
-                            if target_mon == "default" {
-                                self.settings.monitors.clear();
-                            } else {
-                                self.settings.monitors.remove("default");
-                            }
-                            self.settings
-                                .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                            self.assign_wallpaper(&target_mon, dir.clone());
                             let _ = self.settings.save(&self.config_path);
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
@@ -1448,25 +1442,27 @@ impl UiApp {
         if crate::linux::monitors::take_change() {
             // The outputs settle shortly after the signal.
             self.monitors_due = Some(Instant::now() + Duration::from_millis(500));
+            self.monitors_shown = false;
         }
-        if self.monitors_due.is_none_or(|due| Instant::now() < due) || self.supervisor.is_paused() {
+        if self.monitors_due.is_none_or(|due| Instant::now() < due) {
+            return;
+        }
+        if self.supervisor.is_paused() {
+            // The workers follow after the pause; the display map updates now.
+            if !std::mem::replace(&mut self.monitors_shown, true) {
+                self.push_state_to_ui(None);
+            }
             return;
         }
         self.monitors_due = None;
         if let Some(running) = self.supervisor.worker_keys()
             && !self.assignments.waiting
         {
-            let assignments = self
-                .settings
-                .monitors
-                .iter()
-                .filter(|(_, a)| a.wallpaper_path.exists())
-                .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
-                .collect();
+            let connected = connected_monitors();
             let desired = crate::linux::monitors::desired_workers(
-                &assignments,
+                &self.settings.worker_assignments(&connected),
                 self.settings.resolved_default_monitor(),
-                &crate::linux::monitors::connected(),
+                &connected,
             );
             for (key, path) in desired.iter().filter(|(k, _)| !running.contains(k)) {
                 let title = self.find_title_for_path(path);
@@ -1482,28 +1478,22 @@ impl UiApp {
                     self.supervisor.stop_monitor(&key);
                 }
             }
+            self.supervisor.restore_audio(&self.settings);
             self.sync_tray_tooltip();
         }
         self.push_state_to_ui(None);
     }
 
     fn try_auto_resume(&mut self) -> bool {
-        let assignments: Vec<(String, PathBuf)> = self
-            .settings
-            .monitors
-            .iter()
-            .filter(|(_, a)| a.wallpaper_path.exists())
-            .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
-            .collect();
+        let assignments = self.settings.worker_assignments(&connected_monitors());
         if assignments.is_empty() {
             return false;
         }
         let mut all_ok = true;
-        if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
-            let target_mon = self.settings.resolved_default_monitor().to_string();
+        if let Some(default_path) = assignments.get("default") {
             let title = self.find_title_for_path(default_path);
             if let Err(err) = self.supervisor.apply_on_monitor(
-                &target_mon,
+                "default",
                 default_path.clone(),
                 title,
                 &self.settings,
@@ -1748,13 +1738,7 @@ impl UiApp {
                     .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
                 let mut save_res = Ok(());
                 if save_default.unwrap_or(true) {
-                    if target_mon == "default" {
-                        self.settings.monitors.clear();
-                    } else {
-                        self.settings.monitors.remove("default");
-                    }
-                    self.settings
-                        .set_monitor_wallpaper(target_mon.clone(), wp_path.clone());
+                    self.assign_wallpaper(&target_mon, wp_path.clone());
                     save_res = self.settings.save(&self.config_path);
                 }
                 let res = self.supervisor.apply_on_monitor(
@@ -1954,9 +1938,7 @@ impl UiApp {
                 if self.settings.display_mode == "span" || self.settings.display_mode == "clone" {
                     if let Some(active) = self.supervisor.active_path().map(PathBuf::from) {
                         let title = self.find_title_for_path(&active);
-                        self.settings.monitors.clear();
-                        self.settings
-                            .set_monitor_wallpaper("default", active.clone());
+                        self.assign_wallpaper("default", active.clone());
                         if let Err(e) = self.supervisor.apply(active, title, &self.settings) {
                             reload_err = Some(e);
                         }
@@ -1993,7 +1975,9 @@ impl UiApp {
                 self.settings.sanitize();
                 let new_default = self.settings.resolved_default_monitor().to_string();
                 let mut reload_err = None;
+                // Leaving "All Displays" only changes where the next wallpaper goes.
                 if prev_default != new_default
+                    && prev_default != "default"
                     && self.settings.display_mode == "per_monitor"
                     && let Some(active) = self
                         .settings
@@ -2003,15 +1987,11 @@ impl UiApp {
                         .filter(|p| p.exists())
                 {
                     let title = self.find_title_for_path(&active);
-                    if new_default == "default" {
-                        self.settings.monitors.clear();
-                    } else {
+                    if new_default != "default" {
                         self.settings.monitors.remove(&prev_default);
-                        self.settings.monitors.remove("default");
                     }
-                    self.settings
-                        .set_monitor_wallpaper(new_default.clone(), active.clone());
-                    if prev_default != "default" && new_default != "default" {
+                    self.assign_wallpaper(&new_default, active.clone());
+                    if new_default != "default" {
                         self.supervisor.stop_monitor(&prev_default);
                     }
                     if let Err(e) = self.supervisor.apply_on_monitor(
@@ -2134,6 +2114,9 @@ impl UiApp {
                             self.settings
                                 .monitors
                                 .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
+                            self.settings
+                                .other_monitors
+                                .take_if(|m| normalize_wallpaper_key(&m.wallpaper_path) == norm);
                             let _ = self.settings.save(&self.config_path);
                             self.rescan_library();
                             self.push_state_to_ui(Some(UiToast {
@@ -2349,6 +2332,7 @@ impl UiApp {
                     self.settings.sanitize();
                     let new_default = self.settings.resolved_default_monitor().to_string();
                     if prev_default != new_default
+                        && prev_default != "default"
                         && self.settings.display_mode == "per_monitor"
                         && let Some(active) = self
                             .settings
@@ -2357,14 +2341,10 @@ impl UiApp {
                             .map(|a| a.wallpaper_path.clone())
                             .filter(|p| p.exists())
                     {
-                        if new_default == "default" {
-                            self.settings.monitors.clear();
-                        } else {
+                        if new_default != "default" {
                             self.settings.monitors.remove(&prev_default);
-                            self.settings.monitors.remove("default");
                         }
-                        self.settings
-                            .set_monitor_wallpaper(new_default.clone(), active.clone());
+                        self.assign_wallpaper(&new_default, active.clone());
                         rescoped_monitor = Some((prev_default, new_default, active));
                     }
                 }
@@ -2432,7 +2412,7 @@ impl UiApp {
                 }
                 let reload_res = if let Some((prev_mon, new_mon, active)) = rescoped_monitor {
                     let title = self.find_title_for_path(&active);
-                    if prev_mon != "default" && new_mon != "default" {
+                    if new_mon != "default" {
                         self.supervisor.stop_monitor(&prev_mon);
                     }
                     self.supervisor
@@ -2976,7 +2956,7 @@ impl UiApp {
                 Ok((dir, title)) => {
                     self.rescan_library();
                     let toast = if apply {
-                        self.settings.set_monitor_wallpaper("default", dir.clone());
+                        self.assign_wallpaper("default", dir.clone());
                         let _ = self.settings.save(&self.config_path);
                         match self
                             .supervisor
@@ -3087,6 +3067,27 @@ impl UiApp {
                     }));
                 }
             }
+            UiRequest::OpenDisplaySettings => {
+                #[cfg(windows)]
+                let res = Command::new("explorer.exe")
+                    .arg("ms-settings:display")
+                    .spawn()
+                    .map(drop)
+                    .map_err(|e| e.to_string());
+                #[cfg(target_os = "linux")]
+                let res = crate::linux::open::open_display_settings();
+                if let Err(err) = res {
+                    tracing::warn!("could not open the display settings: {err}");
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: self.tr_ui_fmt(
+                            "toast.displaySettingsFailed",
+                            "Could not open the display settings: {error}",
+                            &[("error", err.as_str())],
+                        ),
+                    }));
+                }
+            }
             UiRequest::OpenLogsFolder => {
                 let dir = crate::logs_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -3142,6 +3143,12 @@ impl UiApp {
         }
     }
 
+    /// Saves `path` as the wallpaper of `monitor_key`, keeping what the other monitors show.
+    fn assign_wallpaper(&mut self, monitor_key: &str, path: PathBuf) {
+        self.settings
+            .assign_wallpaper(monitor_key, path, &connected_monitors());
+    }
+
     /// Moves every rotating display on to its next wallpaper (see [`rotation_targets`]).
     fn advance_playlist(&mut self) {
         let pool: Vec<(String, PathBuf, String)> = {
@@ -3172,8 +3179,7 @@ impl UiApp {
         for target in rotation_targets(&self.settings, connected.as_ref()) {
             let current = self
                 .settings
-                .monitors
-                .get(&target)
+                .assignment_for_monitor(&target)
                 .map(|a| a.wallpaper_path.as_path())
                 .or_else(|| self.supervisor.active_path())
                 .map(normalize_wallpaper_key)
@@ -3202,13 +3208,7 @@ impl UiApp {
         self.rotation_since = Instant::now();
 
         for (target, idx) in &picks {
-            if target == "default" {
-                self.settings.monitors.clear();
-            } else {
-                self.settings.monitors.remove("default");
-            }
-            self.settings
-                .set_monitor_wallpaper(target.clone(), pool[*idx].1.clone());
+            self.assign_wallpaper(target, pool[*idx].1.clone());
         }
         let _ = self.settings.save(&self.config_path);
 
@@ -3271,11 +3271,15 @@ fn rotation_targets(settings: &AppSettings, connected: Option<&BTreeSet<String>>
     if default_mon != "default" || !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
         return vec![default_mon.to_string()];
     }
-    let assigned: Vec<&String> = settings
+    let mut assigned: BTreeSet<&String> = settings
         .monitors
         .keys()
         .filter(|k| *k != "default")
         .collect();
+    // Monitors without an entry of their own that still show the former all-displays wallpaper.
+    if settings.other_monitors.is_some() && !settings.monitors.contains_key("default") {
+        assigned.extend(connected.into_iter().flatten());
+    }
     if assigned.is_empty() {
         return vec!["default".to_string()];
     }
@@ -3383,6 +3387,14 @@ mod tests {
             let s = settings(mode, default_monitor, &assigned);
             assert_eq!(rotation_targets(&s, None), [expected]);
         }
+    }
+
+    #[test]
+    fn rotation_includes_a_monitor_that_shows_the_former_all_displays_wallpaper() {
+        let mut s = settings("per_monitor", "default", &[D1]);
+        s.other_monitors = s.monitors.get(D1).cloned();
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
     }
 
     #[test]
