@@ -2831,9 +2831,10 @@
     if (!wp) return;
     const meta = wallpaperDeleteActionMeta(wp);
     if (meta.action === "deleteFromDisk") {
-      if (window.confirm(t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }))) {
-        post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
-      }
+      confirmDelete(
+        t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }),
+        () => post({ cmd: "deleteDownloadedWallpaper", path: wp.path })
+      );
     } else if (meta.action === "removeImported") {
       post({ cmd: "removeImported", path: wp.path });
     } else {
@@ -4285,10 +4286,7 @@
       } else if (action === "hideFromLibrary") {
         post({ cmd: "hideWallpaper", path: wp.path });
       } else if (action === "deleteFromDisk") {
-        confirmDelete(
-          t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }),
-          () => post({ cmd: "deleteDownloadedWallpaper", path: wp.path })
-        );
+        triggerWallpaperDeleteOrRemove(wp);
       } else if (action === "togglePlaylist") {
         const pid = btn.dataset.playlistId;
         if (pid) toggleWallpaperInPlaylist(pid, wp);
