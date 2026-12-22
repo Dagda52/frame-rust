@@ -862,7 +862,7 @@ fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), Stri
 fn linux_video_backend_label(backend: MpvRenderBackend) -> &'static str {
     match backend {
         MpvRenderBackend::SoftwareFallback => "libmpv/EGL (hwdec=no)",
-        _ => "libmpv/EGL (hwdec=auto-safe)",
+        _ => "libmpv/EGL (hardware decoding)",
     }
 }
 
@@ -1715,7 +1715,7 @@ mod tests {
         ] {
             assert_eq!(
                 linux_video_backend_label(backend),
-                "libmpv/EGL (hwdec=auto-safe)"
+                "libmpv/EGL (hardware decoding)"
             );
         }
         assert_eq!(
