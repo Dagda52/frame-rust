@@ -46,7 +46,9 @@ GNOME needs a small extension, installed with the package, to keep the wallpaper
 windows. It is switched off until you turn it on.
 
 1. Press **Super**, type `frame-rust` and open it.
-2. If a message says **The frame-rust GNOME extension is turned off**, press **Enable**.
+2. After the first install the extension is installed but still off. The app shows the notice
+   **The frame-rust GNOME extension is turned off.** Press **Enable** in that notice. Wallpapers
+   do not show until you do.
 3. The **Initial Setup** window opens. It has three steps:
    - **Quality**: a preset from Low to Ultra. High (30 frames per second) is the default.
    - **Power**: when to pause, what closing the window does, and **Start at login**.
@@ -149,6 +151,8 @@ changes often, and an old `yt-dlp` can fail. This tab has had little testing on 
 
 - Choosing **one display** leaves the other displays as they were.
 - Choosing **All Displays** replaces every per-display choice.
+- Known limit: if **Default display** on the Displays page is set to one display, **All
+  Displays** covers only that display. See [Displays page](#displays-page).
 
 The panel also has, depending on the wallpaper: **Wallpaper Audio** and **Volume**,
 **Alignment**, **Playback Speed**, **Playlist**, and the wallpaper's own **Properties**. Press
@@ -168,6 +172,10 @@ and Free Catalog wallpapers and removes the files for good.
 - **Arrange displays…** opens the GNOME display settings. Move, rotate or scale your displays
   there; frame-rust follows.
 - **Refresh** reads the display list again.
+
+Known limit: while **Default display** is set to one display, **All Displays** and **Clone** put
+the wallpaper on that display only. To cover every display, set **Default display** to **All
+Displays** first, then apply the wallpaper.
 
 Stretching one wallpaper across several displays is not supported on Linux.
 
