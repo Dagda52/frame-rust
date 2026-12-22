@@ -33,10 +33,17 @@ pub(crate) enum Vendor {
 impl Vendor {
     /// Parses a sysfs `vendor` file (`0x8086\n`).
     fn from_sysfs(text: &str) -> Self {
-        match text.trim() {
-            "0x8086" => Self::Intel,
-            "0x1002" => Self::Amd,
-            "0x10de" => Self::Nvidia,
+        let id = text.trim().strip_prefix("0x");
+        id.and_then(|id| u32::from_str_radix(id, 16).ok())
+            .map_or(Self::Other, Self::from_pci)
+    }
+
+    /// The vendor with this PCI id.
+    const fn from_pci(id: u32) -> Self {
+        match id {
+            0x8086 => Self::Intel,
+            0x1002 => Self::Amd,
+            0x10de => Self::Nvidia,
             _ => Self::Other,
         }
     }
@@ -141,9 +148,21 @@ pub(crate) fn for_window(render_node: Option<PathBuf>) -> (Option<Gpu>, Decoders
     (gpu, decoders)
 }
 
-/// The decoders for frames decoded without a window.
-pub(crate) fn for_software_frames() -> (Option<Gpu>, Decoders) {
-    for_window(None)
+/// The first GPU of the vendor with PCI id `id`, when it is a known one.
+fn of_vendor(gpus: &[Gpu], id: u32) -> Option<&Gpu> {
+    let vendor = Vendor::from_pci(id);
+    gpus.iter()
+        .find(|gpu| vendor != Vendor::Other && gpu.vendor == vendor)
+}
+
+/// The decoders for frames decoded without a window, to be drawn by the GPU with PCI vendor
+/// `render_vendor`.
+pub(crate) fn for_software_frames(render_vendor: Option<u32>) -> (Option<Gpu>, Decoders) {
+    let gpus = gpus();
+    let node = render_vendor
+        .and_then(|id| of_vendor(&gpus, id))
+        .map(|gpu| gpu.node.clone());
+    for_window(node)
 }
 
 /// The warning for a video that ends up decoded on the CPU, naming the packages that would help.
@@ -235,6 +254,17 @@ mod tests {
             decoders.vaapi_device.as_deref(),
             Some(render.node.as_path())
         );
+    }
+
+    #[test]
+    fn frames_are_decoded_on_the_gpu_that_draws_them() {
+        let gpus = [
+            gpu("/dev/dri/renderD128", Vendor::Intel),
+            gpu("/dev/dri/renderD129", Vendor::Amd),
+        ];
+        assert_eq!(of_vendor(&gpus, 0x1002), Some(&gpus[1]));
+        assert_eq!(of_vendor(&gpus, 0x10de), None);
+        assert_eq!(of_vendor(&gpus, 0), None);
     }
 
     #[test]
