@@ -2,7 +2,7 @@
   "use strict";
 
   const DEFAULT_LANGUAGE = "en";
-  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr"]);
+  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr", "es"]);
   const i18n = {
     language: DEFAULT_LANGUAGE,
     requested: DEFAULT_LANGUAGE,
@@ -171,6 +171,9 @@
     }
     if (typeof window.__frameYouTubeLanguageChanged === "function") {
       window.__frameYouTubeLanguageChanged();
+    }
+    if (typeof window.__frameMusicLanguageChanged === "function") {
+      window.__frameMusicLanguageChanged();
     }
   }
 
@@ -4295,7 +4298,7 @@
     netMon.dlLastSeenAt = Date.now();
     const note = document.getElementById("net-dl-note");
     if (note) {
-      const parts = [label || "Downloading"];
+      const parts = [label || t("common.downloading", "Downloading")];
       if (cur > 0) parts.push(formatNetBytes(cur));
       if (speedText) parts.push(speedText);
       note.textContent = parts.join(" · ");
@@ -4369,9 +4372,9 @@
       const resTag = tel && tel.height ? ` ${tel.height}p` : "";
       pillText.textContent = `↓ ${formatNetRate(curBps)}${resTag} · ${formatNetBytes(totalSession)}`;
     } else if (totalSession > 0) {
-      pillText.textContent = `Net: ${formatNetBytes(totalSession)}`;
+      pillText.textContent = t("network.totalPill", "Net: {size}", { size: formatNetBytes(totalSession) });
     } else {
-      pillText.textContent = "Net: Idle";
+      pillText.textContent = t("network.idlePill", "Net: Idle");
     }
 
     if (!netMon.open) return;
@@ -4382,18 +4385,18 @@
     document.getElementById("net-peak-mbps").textContent = formatNetMbps(netMon.peakBps);
     document.getElementById("net-stream-total").textContent = tel ? formatNetBytes(tel.sessionBytes) : "0 MB";
     document.getElementById("net-stream-time").textContent = tel
-      ? `${tel.paused ? "Paused · " : tel.isLive ? "LIVE · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
-      : "Idle";
+      ? `${tel.paused ? t("status.paused", "Paused") + " · " : tel.isLive ? t("yt.live", "LIVE") + " · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
+      : t("status.idle", "Idle");
     document.getElementById("net-session-total").textContent = formatNetBytes(totalSession);
     document.getElementById("net-dl-sub").textContent = netMon.dlSessionBytes > 0
-      ? `Downloads: ${formatNetBytes(netMon.dlSessionBytes)}`
-      : "Stream + downloads";
+      ? t("network.downloads", "Downloads: {size}", { size: formatNetBytes(netMon.dlSessionBytes) })
+      : t("network.streamDownloads", "Stream + downloads");
 
     const details = document.getElementById("net-stream-details");
     if (tel) {
       details.hidden = false;
       const resEl = document.getElementById("net-badge-res");
-      resEl.textContent = tel.width && tel.height ? `${tel.width}×${tel.height}` : "Buffering…";
+      resEl.textContent = tel.width && tel.height ? `${tel.width}×${tel.height}` : t("network.buffering", "Buffering…");
       resEl.classList.toggle("is-accent", Boolean(tel.height && tel.height >= 1440));
 
       const fpsEl = document.getElementById("net-badge-fps");
@@ -4422,14 +4425,14 @@
 
       const hwEl = document.getElementById("net-badge-hwdec");
       if (tel.hwdec) {
-        hwEl.textContent = tel.hwdec === "no" ? "SW decode" : tel.hwdec;
+        hwEl.textContent = tel.hwdec === "no" ? t("network.softwareDecode", "SW decode") : tel.hwdec;
         hwEl.hidden = false;
       } else {
         hwEl.hidden = true;
       }
 
       const bufSecs = Math.max(0, Number(tel.bufferSecs) || 0);
-      document.getElementById("net-buf-label").textContent = `Buffer: ${bufSecs.toFixed(1)}s`;
+      document.getElementById("net-buf-label").textContent = t("network.buffer", "Buffer: {seconds}s", { seconds: bufSecs.toFixed(1) });
       const brTotal = (Number(tel.videoBitrateBps) || 0) + (Number(tel.audioBitrateBps) || 0);
       document.getElementById("net-bitrate-label").textContent = brTotal > 0
         ? `${(brTotal / 1_000_000).toFixed(1)} Mbps`
@@ -4438,7 +4441,7 @@
       document.getElementById("net-buf-fill").style.width = `${fillPct.toFixed(1)}%`;
 
       const footBits = [`yt-${tel.videoId}`];
-      if (tel.droppedFrames > 0) footBits.push(`${tel.droppedFrames} dropped`);
+      if (tel.droppedFrames > 0) footBits.push(t("network.dropped", "{count} dropped", { count: tel.droppedFrames }));
       document.getElementById("net-meta-foot").textContent = footBits.join(" · ");
     } else {
       details.hidden = true;

@@ -328,7 +328,7 @@ impl MusicWallpaperConfig {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, or `"tr"`).
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, or `"es"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -843,6 +843,7 @@ impl AppSettings {
             "auto" => "auto".to_string(),
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
+            value if value.split(['-', '_']).next() == Some("es") => "es".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);
@@ -1182,6 +1183,18 @@ mod tests {
         let tr_roundtrip: AppSettings =
             serde_json::from_str(&tr_cfg.to_pretty_json().unwrap()).unwrap();
         assert_eq!(tr_roundtrip.language, "tr");
+
+        for language in ["es", "es-ES", "es_CO", "es-MX"] {
+            let mut spanish = AppSettings {
+                language: language.to_string(),
+                ..AppSettings::default()
+            };
+            spanish.sanitize();
+            assert_eq!(spanish.language, "es");
+            let roundtrip: AppSettings =
+                serde_json::from_str(&spanish.to_pretty_json().unwrap()).unwrap();
+            assert_eq!(roundtrip.language, "es");
+        }
 
         let mut invalid = AppSettings {
             language: "français".to_string(),
