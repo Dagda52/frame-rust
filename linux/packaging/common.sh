@@ -31,7 +31,14 @@ build_binaries() {
     [[ -n "${FRAME_TOOLS_BIN:-}" ]] || packages+=(-p frame-tools)
     [[ -n "${FRAME_UI_BIN:-}" ]] || packages+=(-p frame-ui)
     if ((${#packages[@]})); then
-        (cd "$REPO_DIR" && cargo build --locked "${flags[@]}" "${packages[@]}")
+        # Panic messages name source files: keep the builder's home and checkout folders out.
+        local cargo_home="${CARGO_HOME:-$HOME/.cargo}" rust="${RUSTFLAGS:-}" c="" map
+        for map in "$cargo_home=/cargo" "$REPO_DIR=/frame-rust" "$TARGET_DIR=/target"; do
+            rust+=" --remap-path-prefix=$map"
+            c+=" -ffile-prefix-map=$map"
+        done
+        (cd "$REPO_DIR" && RUSTFLAGS="$rust" CFLAGS="${CFLAGS:-}$c" CXXFLAGS="${CXXFLAGS:-}$c" \
+            cargo build --locked "${flags[@]}" "${packages[@]}")
     fi
     TOOLS_BIN="${FRAME_TOOLS_BIN:-$out/frame-tools}"
     UI_BIN="${FRAME_UI_BIN:-$out/frame-ui}"
@@ -80,6 +87,9 @@ install_tree() {
         for bin in "$lib/frame-rust" "$lib/frame-tools"; do
             [[ "$(head -c4 "$bin" | tail -c3)" == ELF ]] && strip --strip-unneeded "$bin"
         done
+    fi
+    if grep -aqF "$HOME/" "$lib/frame-rust" "$lib/frame-tools"; then
+        echo "packaging: the programs contain paths below $HOME" >&2
     fi
     mkdir -p "$usr/bin"
     ln -s ../lib/frame-rust/frame-rust "$usr/bin/frame-rust"
