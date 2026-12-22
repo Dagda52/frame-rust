@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::texture::{GpuTexture, normalize_texture_cache_key};
+use crate::timeline::TimelineTrack;
 use crate::we_shader::{ReflectedUniform, translate_we_shader_pair};
 
 /// Instanced WGSL shader rendering rotated `sprite` billboards and velocity-stretched `spritetrail` quads.
@@ -346,8 +347,9 @@ pub struct ParticleFrameContext {
     pub view_up: [f32; 3],
     /// Camera forward axis in world space.
     pub view_forward: [f32; 3],
-    /// Cursor position in scene world space (for cursor-locked particle control points).
-    pub cursor_world: [f32; 3],
+    /// Cursor position in scene world space (for cursor-locked particle control points), or
+    /// `None` while the cursor is on another monitor.
+    pub cursor_world: Option<[f32; 3]>,
 }
 
 /// Per-corner vertex for custom translated WE particle shaders (`shaders/particle.{vert,frag}` etc.).
@@ -1045,6 +1047,12 @@ pub struct ParticleLayer {
     seq_multiplier: f32,
     random_frame: bool,
     emitters: Vec<EmitterKind>,
+    /// Control point each emitter spawns around (`0` = system origin), parallel to `emitters`.
+    emitter_cps: Vec<u32>,
+    /// `(speedmin, speedmax)` away from the emitter center, parallel to `emitters`.
+    emitter_speeds: Vec<(f32, f32)>,
+    /// Control point rotations from `instanceoverride.controlpointangle<N>`: `(id, base, track)`.
+    cp_angles: Vec<(u32, [f32; 3], Option<TimelineTrack>)>,
     initializers: Vec<ParticleEntry>,
     operators: Vec<ParticleEntry>,
     /// Pre-parsed control points `(id, lock_to_pointer, offset)` so the per-particle inner loop
@@ -1292,6 +1300,22 @@ impl ParticleLayer {
             * ov.lifetime.max(0.05);
 
         let emitters = parse_emitters(&def.emitter);
+        let emitter_cps = def
+            .emitter
+            .iter()
+            .map(|e| e.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32)
+            .collect();
+        let emitter_speeds = def
+            .emitter
+            .iter()
+            .map(|e| {
+                (
+                    e.get_f32("speedmin").unwrap_or(0.0),
+                    e.get_f32("speedmax").unwrap_or(0.0),
+                )
+            })
+            .collect();
+        let cp_angles = parse_control_point_angles(instance_override);
         if emitters.is_empty() {
             return None;
         }
@@ -1653,6 +1677,9 @@ impl ParticleLayer {
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("randomframe")),
             emitters,
+            emitter_cps,
+            emitter_speeds,
+            cp_angles,
             initializers: def.initializer,
             operators: def.operator,
             resolved_cps: def
@@ -1725,10 +1752,10 @@ impl ParticleLayer {
             def.starttime.unwrap_or(0.0).clamp(0.0, 60.0)
         };
         if prewarm > 0.0 {
-            layer.advance_by(prewarm, [0.0; 3]);
+            layer.advance_by(prewarm, None);
         } else {
             // Trigger instantaneous bursts at t=0 without advancing positions.
-            layer.step_once(0.0, [0.0; 3]);
+            layer.step_once(0.0, None);
         }
 
         Some((layer, uploaded_bc))
@@ -1831,6 +1858,9 @@ impl ParticleLayer {
             seq_multiplier: self.seq_multiplier,
             random_frame: self.random_frame,
             emitters: self.emitters.clone(),
+            emitter_cps: self.emitter_cps.clone(),
+            emitter_speeds: self.emitter_speeds.clone(),
+            cp_angles: self.cp_angles.clone(),
             initializers: self.initializers.clone(),
             operators: self.operators.clone(),
             resolved_cps: self.resolved_cps.clone(),
@@ -1885,7 +1915,7 @@ impl ParticleLayer {
                 })
                 .collect(),
         };
-        inst.step_once(0.0, [0.0; 3]);
+        inst.step_once(0.0, None);
         inst
     }
 
@@ -1953,11 +1983,14 @@ impl ParticleLayer {
         };
 
         if dt_total > 0.0 {
-            let cursor_local = [
-                (frame.cursor_world[0] - self.origin[0]) / self.scale[0].abs().max(1e-3),
-                (frame.cursor_world[1] - self.origin[1]) / self.scale[1].abs().max(1e-3),
-                (frame.cursor_world[2] - self.origin[2]) / self.scale[2].abs().max(1e-3),
-            ];
+            // Particle positions live in the layer's local space, so undo its full transform
+            // (origin, rotation, scale and any parent) rather than just origin and scale.
+            let cursor_local = frame.cursor_world.map(|c| {
+                let inv = crate::puppet::invert_mat4(&frame.model);
+                std::array::from_fn(|i| {
+                    inv[i] * c[0] + inv[4 + i] * c[1] + inv[8 + i] * c[2] + inv[12 + i]
+                })
+            });
             self.advance_by(dt_total, cursor_local);
         }
 
@@ -2294,7 +2327,7 @@ impl ParticleLayer {
         }
     }
 
-    fn advance_by(&self, mut total_dt: f32, cursor_local: [f32; 3]) {
+    fn advance_by(&self, mut total_dt: f32, cursor_local: Option<[f32; 3]>) {
         let max_step = if total_dt > 10.0 {
             1.0 / 15.0
         } else {
@@ -2307,23 +2340,51 @@ impl ParticleLayer {
         }
     }
 
-    fn resolve_control_point(&self, cp_id: u32, cursor_local: [f32; 3]) -> [f32; 3] {
+    /// Position of a control point in local space. `None` when it is locked to a pointer that is
+    /// currently not over this wallpaper.
+    fn resolve_control_point(
+        &self,
+        cp_id: u32,
+        cursor_local: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
         if let Some(&(_, lock_to_pointer, off)) =
             self.resolved_cps.iter().find(|&&(id, _, _)| id == cp_id)
         {
             if lock_to_pointer {
-                return [
-                    cursor_local[0] + off[0],
-                    cursor_local[1] + off[1],
-                    cursor_local[2] + off[2],
-                ];
+                return cursor_local.map(|c| [c[0] + off[0], c[1] + off[1], c[2] + off[2]]);
             }
-            return off;
+            return Some(off);
         }
-        [0.0; 3]
+        Some([0.0; 3])
     }
 
-    fn step_once(&self, dt: f32, cursor_local: [f32; 3]) {
+    /// Rotates `v` by the (possibly animated) angles of a control point.
+    fn control_point_rotate(&self, cp_id: u32, time_sec: f32, v: [f32; 3]) -> [f32; 3] {
+        let Some((_, base, track)) = self.cp_angles.iter().find(|(id, _, _)| *id == cp_id) else {
+            return v;
+        };
+        let angles = track
+            .as_ref()
+            .map_or(*base, |t| t.eval_vec3(time_sec, *base));
+        let m = mat4_trs([0.0; 3], angles, [1.0; 3]);
+        std::array::from_fn(|i| m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2])
+    }
+
+    /// Where an emitter attached to `cp_id` spawns, relative to its own `origin`. Control point 0
+    /// is the system origin (its offset is ignored) unless it is locked to the pointer, which makes
+    /// the whole system follow the cursor (WE's `examplecursorfollow` and mouse trails).
+    fn emitter_anchor(&self, cp_id: u32, cursor_local: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        let locked = self
+            .resolved_cps
+            .iter()
+            .any(|&(id, lock, _)| id == cp_id && lock);
+        if cp_id == 0 && !locked {
+            return Some([0.0; 3]);
+        }
+        self.resolve_control_point(cp_id, cursor_local)
+    }
+
+    fn step_once(&self, dt: f32, cursor_local: Option<[f32; 3]>) {
         if self.max_count == 0 {
             return;
         }
@@ -2361,6 +2422,9 @@ impl ParticleLayer {
                     (eff_rate, if do_burst { *instantaneous } else { 0 })
                 }
             };
+            let Some(anchor) = self.emitter_anchor(self.emitter_cps[idx], cursor_local) else {
+                continue;
+            };
             st.emit_accum[idx] += rate * dt;
             let to_spawn = (st.emit_accum[idx].floor() as u32).saturating_add(burst);
             st.emit_accum[idx] -= st.emit_accum[idx].floor();
@@ -2369,7 +2433,25 @@ impl ParticleLayer {
                 if st.particles.len() >= self.max_count {
                     break;
                 }
-                let p = self.spawn_particle(emitter, &mut st.rng, sim_time);
+                let mut p = self.spawn_particle(emitter, &mut st.rng, sim_time);
+                let (speed_min, speed_max) = self.emitter_speeds[idx];
+                if speed_max > 0.0 {
+                    // New particles leave the emitter center in a straight line.
+                    let (EmitterKind::SphereRandom { origin, .. }
+                    | EmitterKind::BoxRandom { origin, .. }) = emitter;
+                    let mut away: [f32; 3] = std::array::from_fn(|i| p.pos[i] - origin[i]);
+                    if length3(away) < 1e-3 {
+                        let theta = st.rng.range(0.0, TAU);
+                        away = [theta.cos(), theta.sin(), 0.0];
+                    }
+                    let speed = st.rng.range(speed_min.min(speed_max), speed_max) / length3(away);
+                    for (vel, dir) in p.vel.iter_mut().zip(away) {
+                        *vel += dir * speed;
+                    }
+                }
+                for (pos, offset) in p.pos.iter_mut().zip(anchor) {
+                    *pos += offset;
+                }
                 st.particles.push(p);
             }
         }
@@ -2422,6 +2504,14 @@ impl ParticleLayer {
                         let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
                         p.size *= v0 + (v1 - v0) * k;
                     }
+                    "alphachange" => {
+                        let t0 = op.get_f32("starttime").unwrap_or(0.0);
+                        let t1 = op.get_f32("endtime").unwrap_or(1.0).max(t0 + 1e-4);
+                        let v0 = op.get_f32("startvalue").unwrap_or(1.0);
+                        let v1 = op.get_f32("endvalue").unwrap_or(0.0);
+                        let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                        p.alpha *= v0 + (v1 - v0) * k;
+                    }
                     "colorchange" => {
                         let t0 = op.get_f32("starttime").unwrap_or(0.0);
                         let t1 = op.get_f32("endtime").unwrap_or(1.0).max(t0 + 1e-4);
@@ -2472,18 +2562,89 @@ impl ParticleLayer {
                         p.vel[0] += nx * speed * motion_dt;
                         p.vel[1] += ny * speed * motion_dt;
                     }
-                    "vortex" => {
-                        let off = op.get_vec3("offset").unwrap_or([0.0; 3]);
-                        let speed = op.get_f32("speedinner").unwrap_or(50.0);
-                        let dx = p.pos[0] - off[0];
-                        let dy = p.pos[1] - off[1];
-                        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-                        p.vel[0] += (-dy / dist) * speed * motion_dt;
-                        p.vel[1] += (dx / dist) * speed * motion_dt;
+                    "vortex" | "vortex_v2" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let Some(center) = self.emitter_anchor(cp_id, cursor_local) else {
+                            continue;
+                        };
+                        let offset = op.get_vec3("offset").unwrap_or([0.0; 3]);
+                        let axis = self.control_point_rotate(
+                            cp_id,
+                            sim_time,
+                            op.get_vec3("axis").unwrap_or([0.0, 0.0, 1.0]),
+                        );
+                        let axis_len = length3(axis);
+                        if axis_len < 1e-4 {
+                            continue;
+                        }
+                        let axis = axis.map(|c| c / axis_len);
+                        let flags = op.get_f32("flags").unwrap_or(0.0) as u32;
+                        let to_particle: [f32; 3] =
+                            std::array::from_fn(|i| p.pos[i] - center[i] - offset[i]);
+                        let along = dot3(to_particle, axis);
+                        let radial: [f32; 3] =
+                            std::array::from_fn(|i| to_particle[i] - axis[i] * along);
+                        // Flag 1 ("infinite axis") measures from the axis instead of the center.
+                        let distance = length3(if flags & 1 != 0 { radial } else { to_particle });
+
+                        let inner = op.get_f32("speedinner").unwrap_or(50.0);
+                        let bounds = (op.get_f32("distanceinner"), op.get_f32("distanceouter"));
+                        let speed = match (op.get_f32("speedouter"), bounds) {
+                            (Some(outer), (near, Some(far))) => {
+                                let near = near.unwrap_or(0.0);
+                                let t =
+                                    ((distance - near) / (far - near).max(1e-3)).clamp(0.0, 1.0);
+                                inner + (outer - inner) * t * t * (3.0 - 2.0 * t)
+                            }
+                            _ => inner,
+                        };
+                        let tangent = cross3(axis, radial);
+                        let radius = length3(radial).max(1.0);
+                        for i in 0..3 {
+                            p.vel[i] += tangent[i] / radius * speed * motion_dt;
+                        }
+
+                        // Flag 2 ("maintain distance to center"): turn the motion into an orbit.
+                        let reach = length3(to_particle);
+                        if flags & 2 != 0 && reach > 1e-3 {
+                            let outward = to_particle.map(|c| c / reach);
+                            let escaping = dot3(p.vel, outward);
+                            for i in 0..3 {
+                                p.vel[i] -= outward[i] * escaping;
+                            }
+                            let pull = dot3(p.vel, p.vel) / reach * motion_dt;
+                            for i in 0..3 {
+                                p.vel[i] -= outward[i] * pull;
+                            }
+                        }
+                    }
+                    "maintaindistancetocontrolpoint" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let Some(center) = self.emitter_anchor(cp_id, cursor_local) else {
+                            continue;
+                        };
+                        let target = op.get_f32("distance").unwrap_or(256.0).max(0.0);
+                        // `0` keeps the exact distance; higher values drift toward it faster.
+                        let strength = op.get_f32("variablestrength").unwrap_or(0.0).max(0.0);
+                        let k = if strength > 0.0 {
+                            1.0 - (-strength * motion_dt).exp()
+                        } else {
+                            1.0
+                        };
+                        let to_particle: [f32; 3] = std::array::from_fn(|i| p.pos[i] - center[i]);
+                        let reach = length3(to_particle);
+                        if reach > 1e-3 {
+                            let scale = 1.0 + (target / reach - 1.0) * k;
+                            for i in 0..3 {
+                                p.pos[i] = center[i] + to_particle[i] * scale;
+                            }
+                        }
                     }
                     "controlpointattract" => {
                         let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
-                        let cp_pos = self.resolve_control_point(cp_id, cursor_local);
+                        let Some(cp_pos) = self.resolve_control_point(cp_id, cursor_local) else {
+                            continue;
+                        };
                         let extra_orig = op.get_vec3("origin").unwrap_or([0.0; 3]);
                         let target = [
                             cp_pos[0] + extra_orig[0],
@@ -2555,7 +2716,9 @@ impl ParticleLayer {
                     }
                     "maintaindistance" => {
                         let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
-                        let target = self.resolve_control_point(cp_id, cursor_local);
+                        let Some(target) = self.resolve_control_point(cp_id, cursor_local) else {
+                            continue;
+                        };
                         let min_d = op.get_f32("distancemin").unwrap_or(0.0).max(0.0);
                         let max_d = op.get_f32("distancemax").unwrap_or(512.0).max(min_d);
                         let dx = p.pos[0] - target[0];
@@ -2918,6 +3081,45 @@ fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
         }
     }
     out
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn length3(v: [f32; 3]) -> f32 {
+    dot3(v, v).sqrt()
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Reads `controlpointangle0..7` from a scene object's `instanceoverride`.
+fn parse_control_point_angles(
+    instance_override: Option<&serde_json::Value>,
+) -> Vec<(u32, [f32; 3], Option<TimelineTrack>)> {
+    let Some(map) = instance_override.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    (0..8u32)
+        .filter_map(|id| {
+            let raw = map.get(&format!("controlpointangle{id}"))?;
+            let base = raw
+                .get("value")
+                .unwrap_or(raw)
+                .as_str()
+                .and_then(parse_vec3_str)?;
+            let track = raw
+                .get("animation")
+                .and_then(TimelineTrack::from_animation_json);
+            Some((id, base, track))
+        })
+        .collect()
 }
 
 fn mat4_trs(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
