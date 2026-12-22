@@ -142,22 +142,6 @@ already there stays.
 frame-rust looks for Steam in the usual normal and Flatpak folders. If Wallpaper Engine is not
 found, set **Settings**, **Library & System**, **Wallpaper Engine assets folder**.
 
-### Workshop downloads without the Steam client
-
-If Wallpaper Engine is not installed in Steam, Discover can download Workshop items with Valve's
-separate program [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD). Your account has
-to own Wallpaper Engine.
-
-1. Install SteamCMD so that `steamcmd` or `steamcmd.sh` is on your `PATH`, or unpack it to
-   `~/steamcmd`.
-2. Open **Discover**, **Steam Workshop**, click an item and press **Sign in to Steam**. A terminal
-   window opens. Type your account name, and your password and Steam Guard code when SteamCMD asks.
-   frame-rust does not see them; it only keeps the account name.
-3. Press **Download** on an item.
-
-The items go to Steam's Workshop folder (`steamapps/workshop/content/431960`), which has to exist.
-This was tested with a stand-in program only, never with a real Steam account.
-
 ### YouTube
 
 The **YouTube** tab downloads or streams a video with the separate program `yt-dlp`. YouTube

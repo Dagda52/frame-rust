@@ -476,7 +476,6 @@
     toastTimer: null,
     appVersion: "1.0.0",
     weInstalled: false,
-    steamcmd: "missing",
     isPortableInstall: false,
     catalog: [],
     catalogSelectedId: null,
@@ -684,7 +683,6 @@
     state.configPath = snapshot.configPath || state.configPath;
     state.appVersion = snapshot.appVersion || state.appVersion;
     state.weInstalled = Boolean(snapshot.weInstalled);
-    state.steamcmd = snapshot.steamcmd || "missing";
     state.isPortableInstall = Boolean(snapshot.isPortableInstall);
     state.catalog = snapshot.catalog || [];
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
@@ -903,8 +901,6 @@
     renderTryBar();
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalDownloadProgress(state.discoverSource);
-    } else if (state.discoverSource === "workshop") {
-      renderWorkshopInspector();
     }
   };
 
@@ -921,8 +917,6 @@
     }
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalSource(state.discoverSource);
-    } else if (state.discoverSource === "workshop") {
-      renderWorkshopInspector();
     }
   };
 
@@ -1527,12 +1521,7 @@
     banner.hidden = !shouldShow;
     if (!shouldShow) return;
 
-    if (state.steamcmd !== "missing") {
-      text.innerHTML = t(
-        "discover.guide.steamcmd",
-        "<strong>Workshop downloads go straight to your library.</strong> Pick a wallpaper below and click <strong>Download</strong>; when it finishes it appears in <strong>Installed</strong>. You can also browse our 100% free built-in sources:"
-      );
-    } else if (state.weInstalled) {
+    if (state.weInstalled) {
       text.innerHTML = t(
         "discover.guide.weDetected",
         "<strong>Wallpaper Engine detected on Steam.</strong> Click <strong>Subscribe in Steam</strong> on any item below and Steam will download it — frame-rust watches your Workshop folder and adds it to <strong>Installed</strong> automatically. You can also browse our 100% free built-in sources without Steam:"
@@ -1813,13 +1802,6 @@
   }
 
   function externalStageText(prog, item) {
-    if (state.discoverSource === "workshop") {
-      return prog.stage === "connecting"
-        ? t("workshop.stage.connecting", "Connecting to Steam…")
-        : prog.stage === "saving"
-          ? t("workshop.stage.saving", "Adding to your library…")
-          : t("download.stage.downloading", "Downloading wallpaper…");
-    }
     switch (prog && prog.stage) {
       case "connecting":
         return item && item.source === "nasa"
@@ -1837,7 +1819,7 @@
   function renderExternalDownloadProgress(src) {
     const box = document.getElementById("ws-dl-progress");
     if (!box) return;
-    const ext = src === "workshop" ? state.workshop : state.external[src];
+    const ext = state.external[src];
     const item = ext && ext.items.find((i) => i.id === ext.selectedId);
     const active = Boolean(item && state.downloadingExternalIds.has(item.id));
     box.hidden = !active;
@@ -1860,9 +1842,7 @@
     fill.style.width = `${pct}%`;
 
     const downloadedSize = formatBytes(prog.downloadedBytes);
-    const bytesText = src === "workshop"
-      ? formatBytes(item.fileSizeBytes)
-      : prog.stage === "saving"
+    const bytesText = prog.stage === "saving"
       ? t("download.writing", "Writing project metadata & launching…")
       : prog.totalBytes > 0
         ? `${downloadedSize} / ${formatBytes(prog.totalBytes)}`
@@ -2757,25 +2737,16 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
-    renderExternalDownloadProgress("workshop");
+    const dlProg = document.getElementById("ws-dl-progress");
+    if (dlProg) dlProg.hidden = true;
     renderDiscoverTryButton();
-    const isDownloading = state.downloadingExternalIds.has(item.id);
-    subBtn.disabled = isDownloading;
+    subBtn.disabled = false;
     browserBtn.hidden = false;
     browserBtn.textContent = t("workshop.browser", "Browser");
-    if (dlBtn) dlBtn.hidden = !state.weInstalled || state.steamcmd !== "missing";
-    if (isDownloading) {
-      subBtn.textContent = t("common.downloading", "Downloading…");
-      hint.textContent = t("workshop.hintDownloading", "You can keep browsing while it downloads.");
-    } else if (item.installed) {
+    if (dlBtn) dlBtn.hidden = !state.weInstalled;
+    if (item.installed) {
       subBtn.textContent = t("workshop.applyInstalled", "Apply Installed Wallpaper");
       hint.textContent = t("workshop.hintInstalled", "Already downloaded in your local Steam Workshop library.");
-    } else if (state.steamcmd === "ready") {
-      subBtn.textContent = t("workshop.download", "Download");
-      hint.textContent = t("workshop.hintDownload", "Downloads from Steam straight to your library.");
-    } else if (state.steamcmd === "login") {
-      subBtn.textContent = t("workshop.signIn", "Sign in to Steam");
-      hint.textContent = t("workshop.hintSignIn", "Opens Valve's SteamCMD window. Your password stays there.");
     } else if (!state.weInstalled) {
       subBtn.textContent = t("workshop.openInSteam", "Open in Steam");
       hint.textContent = t("workshop.hintNeedWe", "Requires Wallpaper Engine on Steam to subscribe. Use the other tabs for free downloads.");
@@ -2786,7 +2757,7 @@
   }
 
   function triggerWorkshopPrimaryAction(item) {
-    if (!item || state.downloadingExternalIds.has(item.id)) return;
+    if (!item) return;
     if (item.installed) {
       const local = state.library.find((w) => w.id === item.id);
       if (local) {
@@ -2799,17 +2770,6 @@
         });
         return;
       }
-    }
-    if (state.steamcmd === "ready") {
-      state.downloadingExternalIds.add(item.id);
-      state.externalDownloadProgress.set(item.id, { id: item.id, stage: "connecting" });
-      renderWorkshopInspector();
-      post({ cmd: "downloadWorkshopItem", id: item.id, title: item.title, size: item.fileSizeBytes || 0 });
-      return;
-    }
-    if (state.steamcmd === "login") {
-      post({ cmd: "openSteamcmdLogin" });
-      return;
     }
     post({ cmd: "openSteamWorkshop", id: item.id });
   }
