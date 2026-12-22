@@ -176,13 +176,16 @@ changes often, and an old `yt-dlp` can fail. This tab has had little testing on 
   display, whatever **Default display** is set to.
 
 The panel also has, depending on the wallpaper: **Wallpaper Audio** and **Volume**,
-**Alignment**, **Playback Speed**, **Playlist**, and the wallpaper's own **Properties**. A changed
+**Alignment**, **Playback Speed**, **Color & Tone** (saturation, hue, brightness, contrast and gamma
+for scene, video and web wallpapers), **Playlist**, and the wallpaper's own **Properties**. A changed
 property is saved and shown at once; **Reset** brings the original values back.
 
 Right-click a wallpaper to add it to **Favorites** or a playlist, open its folder, or remove it.
 **Remove from Library** only forgets an imported item. **Delete from Disk** appears for downloaded
 and Free Catalog wallpapers, and for Workshop wallpapers in a copy outside Steam. It removes the
-files for good. Wallpapers in a real Steam library are left to Steam.
+files for good. Wallpapers in a real Steam library are left to Steam: **Hide from Library** takes
+them and items from linked folders out of the list, and **Settings**, **Hidden wallpapers**,
+**Restore All** brings them back. The bin button in the panel does whichever of the three fits.
 
 ## Try on desktop
 
@@ -280,6 +283,10 @@ Open **Settings**, **Playlists & Hotkeys**.
 
 With no active playlist, rotation uses the whole library, or only favorites if **Favorites only
 when no playlist is active** is on. **Shuffle order** is on by default.
+
+Under **Per-display playlists**, or on the **Displays** page, each display can have its own playlist
+and interval, or none (**Off (Manual)**). **Next** moves only that display on. Once a display has its
+own playlist, every display shows its own wallpaper; this has no effect in **Clone** mode.
 
 ## Keyboard shortcuts
 
