@@ -2,7 +2,7 @@
 # Stands in for SteamCMD in tests; it never talks to Steam. Point FRAME_RUST_STEAMCMD at it.
 # What a download does follows FAKE_STEAMCMD_MODE, or else the item id.
 # Signing in succeeds for every account name except `wrong`.
-dir= account= id=
+dir='' account='' id=''
 while [ $# -gt 0 ]; do
     case $1 in
         +force_install_dir) dir=$2; shift 2 ;;

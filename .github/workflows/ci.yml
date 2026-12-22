@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -71,3 +74,42 @@ jobs:
         run: |
           unset DISPLAY WAYLAND_DISPLAY
           cargo run --locked --package xtask -- ci
+
+      - name: Check the shell scripts
+        run: shellcheck -x -P SCRIPTDIR linux/scripts/*.sh linux/packaging/*.sh
+
+      - name: Run the D-Bus tests against mock services
+        run: |
+          sudo apt-get install -y python3-gi gir1.2-glib-2.0
+          env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- linux/scripts/run-dbus-tests.sh
+
+  linux-package:
+    name: Linux .deb build + install test
+    # Built on the oldest supported release, so the .deb also installs on newer ones.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: linux/scripts/ci-build-deps.sh
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the .deb
+        run: linux/packaging/build-deb.sh --out dist
+
+      - name: Install, check and remove the .deb on Ubuntu 24.04 and 26.04
+        run: linux/packaging/test-deb-in-containers.sh dist/*.deb
+
+      - name: Upload the .deb for reviewers
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-deb
+          path: dist/*.deb
+          retention-days: 7
+          if-no-files-found: error
