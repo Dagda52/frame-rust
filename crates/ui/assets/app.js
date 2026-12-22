@@ -637,6 +637,7 @@
   const SETUP_TEXT = {
     notInstalled: ["setup.notInstalled", "Wallpapers need the frame-rust GNOME extension. Install the frame-rust package (or the extension files), then log out and back in."],
     needsRelogin: ["setup.needsRelogin", "Log out and back in to finish setup."],
+    outdated: ["setup.outdated", "frame-rust was updated. Log out and back in to load its new GNOME extension. Until then, windows and the lock screen do not pause wallpapers."],
     disabled: ["setup.disabled", "The frame-rust GNOME extension is turned off."],
     allDisabled: ["setup.allDisabled", "All GNOME extensions are switched off. Turn them on in the Extensions app to show wallpapers."],
     unsupported: ["setup.unsupported", "The frame-rust GNOME extension does not support this GNOME version."],

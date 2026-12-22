@@ -22,6 +22,8 @@ const SERVICE: &str = "io.github.frame_rust.Wallpaper";
 const SERVICE_PATH: &str = "/io/github/frame_rust/Wallpaper";
 const SERVICE_INTERFACE: &str = "io.github.frame_rust.Wallpaper1";
 const PROTOCOL_VERSION: u32 = 1;
+/// `StateVersion` of the extension that belongs to this build (`STATE_VERSION` in `extension.js`).
+const STATE_VERSION: u32 = 2;
 const POLL: Duration = Duration::from_secs(2);
 /// How long after an assignment change a worker failure still counts as that change's fault.
 const ROLLBACK_WINDOW: Duration = Duration::from_secs(30);
@@ -32,6 +34,10 @@ const ROLLBACK_WINDOW: Duration = Duration::from_secs(30);
 pub(crate) enum SetupState {
     /// Nothing; no notice is shown.
     Ready,
+    /// Wallpapers work, but the running shell still has the extension of another frame-rust
+    /// version (packages are upgraded without logging out), so windows and the lock screen do
+    /// not pause them.
+    Outdated,
     /// Enabled but not yet serving; no notice, and not ready for a wallpaper either.
     Starting,
     /// The extension files are not installed.
@@ -48,6 +54,14 @@ pub(crate) enum SetupState {
     Error,
 }
 
+impl SetupState {
+    /// Whether the extension can show a wallpaper.
+    #[must_use]
+    pub(crate) const fn shows_wallpapers(self) -> bool {
+        matches!(self, Self::Ready | Self::Outdated)
+    }
+}
+
 /// State pushed to `window.__frameReceiveSetup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +76,8 @@ pub(crate) struct SetupNotice {
 struct Probe {
     /// `Version` of the running extension service, if its name is owned.
     service_version: Option<u32>,
+    /// The service answered with another `StateVersion`, or has none.
+    other_state_version: bool,
     /// `state` of `GetExtensionInfo`; `None` when the shell does not know the extension.
     state: Option<u32>,
     /// `enabled` of `GetExtensionInfo`.
@@ -75,7 +91,7 @@ struct Probe {
 #[must_use]
 pub(crate) const fn failure_text(state: SetupState) -> Option<(&'static str, &'static str)> {
     Some(match state {
-        SetupState::Ready => return None,
+        SetupState::Ready | SetupState::Outdated => return None,
         SetupState::Starting => (
             "setup.failStarting",
             "The frame-rust GNOME extension is still starting. The wallpaper will show when it is ready.",
@@ -109,6 +125,7 @@ pub(crate) const fn failure_text(state: SetupState) -> Option<(&'static str, &'s
 
 fn classify(probe: &Probe) -> SetupState {
     match probe.service_version {
+        Some(PROTOCOL_VERSION) if probe.other_state_version => return SetupState::Outdated,
         Some(PROTOCOL_VERSION) => return SetupState::Ready,
         Some(_) => return SetupState::NeedsRelogin,
         None => {}
@@ -180,8 +197,20 @@ fn probe(connection: &Connection) -> Option<SetupState> {
     )
     .ok()
     .and_then(|v| u32::try_from(v).ok());
+    let other_state_version = match property(
+        connection,
+        SERVICE,
+        SERVICE_PATH,
+        SERVICE_INTERFACE,
+        "StateVersion",
+    ) {
+        Ok(version) => u32::try_from(version).ok() != Some(STATE_VERSION),
+        // The first extension has no such property. A shell too busy to answer says nothing.
+        Err(error) => matches!(error, zbus::Error::MethodError(..)),
+    };
     Some(classify(&Probe {
         service_version,
+        other_state_version,
         state: info
             .get("state")
             .and_then(|v| v.downcast_ref::<f64>().ok())
@@ -248,7 +277,7 @@ fn watch(shared: &Mutex<Shared>, enable_rx: &Receiver<()>) {
         if let Some(connection) = &connection {
             state = probe(connection).unwrap_or(state);
         }
-        enable_failed &= state != SetupState::Ready;
+        enable_failed &= !state.shows_wallpapers();
         publish(
             shared,
             SetupNotice {
@@ -369,6 +398,7 @@ mod tests {
         let probe = |state, enabled, user, installed| {
             classify(&Probe {
                 service_version: None,
+                other_state_version: false,
                 state,
                 enabled,
                 user_extensions_enabled: user,
@@ -400,6 +430,27 @@ mod tests {
         };
         assert_eq!(running(1), SetupState::Ready);
         assert_eq!(running(0), SetupState::NeedsRelogin);
+    }
+
+    #[test]
+    fn an_extension_of_another_version_shows_wallpapers_and_asks_for_a_new_login() {
+        let state = classify(&Probe {
+            service_version: Some(PROTOCOL_VERSION),
+            other_state_version: true,
+            ..Probe::default()
+        });
+        assert_eq!(state, SetupState::Outdated);
+        assert!(state.shows_wallpapers());
+        assert_eq!(failure_text(state), None);
+        for language in ["tr", "zh-CN"] {
+            assert!(crate::i18n::tr(language, "setup.outdated").is_some());
+        }
+        assert!(include_str!("../../assets/app.js").contains("outdated: [\"setup.outdated\""));
+        let extension = include_str!(
+            "../../../../linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io/extension.js"
+        );
+        assert!(extension.contains(&format!("const STATE_VERSION = {STATE_VERSION};")));
+        assert!(extension.contains(&format!("const PROTOCOL_VERSION = {PROTOCOL_VERSION};")));
     }
 
     #[test]
