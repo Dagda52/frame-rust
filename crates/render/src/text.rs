@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
@@ -774,6 +774,75 @@ fn build_text_gpu_resources(
     }
 }
 
+fn cjk_fallback_font() -> Option<&'static Font> {
+    static FALLBACK: OnceLock<Option<Font>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            #[cfg(not(target_os = "linux"))]
+            let bytes = load_system_font_candidates(&[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyh.ttf",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\malgun.ttf",
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ])?;
+            #[cfg(target_os = "linux")]
+            let bytes = load_system_font_candidates(&[
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansSC-Regular.otf",
+                "DejaVuSans.ttf",
+            ])?;
+            Font::from_bytes(
+                bytes,
+                FontSettings {
+                    collection_index: 0,
+                    scale: 96.0,
+                    ..FontSettings::default()
+                },
+            )
+            .ok()
+        })
+        .as_ref()
+}
+
+/// Appends `text` to `layout`, switching to `fonts[1]` (system CJK/Unicode fallback) for any
+/// printable character missing from the primary font `fonts[0]` (#93).
+fn append_text_with_fallback(layout: &mut Layout, fonts: &[&Font], text: &str, px_size: f32) {
+    if fonts.len() < 2 {
+        layout.append(fonts, &TextStyle::new(text, px_size, 0));
+        return;
+    }
+    let primary = fonts[0];
+    let fallback = fonts[1];
+    let mut run_start = 0usize;
+    let mut run_font_idx = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let want_idx = if ch.is_whitespace() || primary.lookup_glyph_index(ch) != 0 {
+            0
+        } else if fallback.lookup_glyph_index(ch) != 0 {
+            1
+        } else {
+            0
+        };
+        if byte_idx > run_start && want_idx != run_font_idx {
+            layout.append(
+                fonts,
+                &TextStyle::new(&text[run_start..byte_idx], px_size, run_font_idx),
+            );
+            run_start = byte_idx;
+        }
+        run_font_idx = want_idx;
+    }
+    if run_start < text.len() {
+        layout.append(
+            fonts,
+            &TextStyle::new(&text[run_start..], px_size, run_font_idx),
+        );
+    }
+}
+
 fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f32, f32) {
     let px_size = (cfg.point_size * WE_TEXT_PX_PER_PT).clamp(6.0, 1024.0);
     let settings = LayoutSettings {
@@ -787,10 +856,13 @@ fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f3
         wrap_style: WrapStyle::Word,
         wrap_hard_breaks: true,
     };
-    let fonts = [font];
+    let fonts_storage: Vec<&Font> = match cjk_fallback_font() {
+        Some(fb) => vec![font, fb],
+        None => vec![font],
+    };
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
-    layout.append(&fonts, &TextStyle::new(text, px_size, 0));
+    append_text_with_fallback(&mut layout, &fonts_storage, text, px_size);
     let mut max_x = 0.0f32;
     let mut max_y = layout.height();
     for g in layout.glyphs() {
@@ -863,10 +935,13 @@ pub fn rasterize_text_rgba(
         wrap_hard_breaks: true,
     };
 
-    let fonts = [font];
+    let fonts: Vec<&Font> = match cjk_fallback_font() {
+        Some(fb) => vec![font, fb],
+        None => vec![font],
+    };
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
-    layout.append(&fonts, &TextStyle::new(text, px_size, 0));
+    append_text_with_fallback(&mut layout, &fonts, text, px_size);
 
     // Enforce `limitrows` / `maxrows` (and optional `"..."` ellipsis) on wrapped visual lines.
     if let Some(max_r) = cfg.max_rows
@@ -889,14 +964,15 @@ pub fn rasterize_text_rgba(
             trimmed.push_str("...");
         }
         layout.reset(&settings);
-        layout.append(&fonts, &TextStyle::new(&trimmed, px_size, 0));
+        append_text_with_fallback(&mut layout, &fonts, &trimmed, px_size);
     }
 
     for glyph in layout.glyphs() {
         if glyph.width == 0 || glyph.height == 0 {
             continue;
         }
-        let (metrics, bitmap) = font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
+        let raster_font = fonts.get(glyph.font_index).copied().unwrap_or(font);
+        let (metrics, bitmap) = raster_font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
         let gx = glyph.x.round() as i32;
         let gy = glyph.y.round() as i32;
 
@@ -1044,4 +1120,45 @@ fn system_font_lookup_accepts_windows_style_virtual_path() {
     let bytes = read_system_font(&[&dir], r"fonts\Custom Font.ttf");
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(bytes, Some(b"requested".to_vec()));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cjk_date_text_rasterizes_glyphs_via_system_fallback_even_with_latin_primary_font() {
+    let Some(latin_bytes) = load_system_font_candidates(&[
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ]) else {
+        return;
+    };
+    let font = Font::from_bytes(latin_bytes, FontSettings::default()).expect("latin font");
+    // Only assert CJK fallback pixels when a CJK system font is installed on the host.
+    if cjk_fallback_font().is_none() {
+        return;
+    }
+    let cfg = TextLayerConfig {
+        initial_text: String::new(),
+        box_size: [512.0, 128.0],
+        padding: 0.0,
+        point_size: 16.0,
+        align_h: TextAlignH::Left,
+        align_v: TextAlignV::Top,
+        max_width: None,
+        max_rows: None,
+        use_ellipsis: false,
+        opaque_background: false,
+        bg_color: [0.0; 3],
+    };
+    let mut rgba = vec![0u8; 512 * 128 * 4];
+    rasterize_text_rgba(&font, &cfg, "2026年12月22日 星期二", 512, 128, &mut rgba);
+    let non_zero_alpha = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 20)
+        .count();
+    assert!(
+        non_zero_alpha > 200,
+        "expected CJK fallback glyphs to paint visible pixels, got {non_zero_alpha}"
+    );
 }

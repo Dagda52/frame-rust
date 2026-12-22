@@ -90,6 +90,10 @@ pub struct ColorAdjustments {
     pub contrast: f32,
     /// Gamma exponent (`0.25..=2.5`, default `1.0`).
     pub gamma: f32,
+    /// Mirror output horizontally (#93).
+    pub flip_x: bool,
+    /// Mirror output vertically (#93).
+    pub flip_y: bool,
 }
 
 impl Default for ColorAdjustments {
@@ -100,6 +104,8 @@ impl Default for ColorAdjustments {
             brightness: 1.0,
             contrast: 1.0,
             gamma: 1.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -114,12 +120,18 @@ impl ColorAdjustments {
             brightness: d.brightness.clamp(0.0, 2.0),
             contrast: d.contrast.clamp(0.0, 2.0),
             gamma: d.gamma.clamp(0.25, 2.5),
+            flip_x: d.flip_x,
+            flip_y: d.flip_y,
         }
     }
 
-    /// Returns `true` when all parameters are neutral (zero-cost bypass).
+    /// Returns `true` when all parameters and flip flags are neutral (zero-cost bypass).
     #[must_use]
     pub fn is_identity(&self) -> bool {
+        !self.flip_x && !self.flip_y && self.is_color_identity()
+    }
+
+    fn is_color_identity(&self) -> bool {
         (self.saturation - 1.0).abs() <= 1e-3
             && self.hue_deg.abs() <= 0.1
             && (self.brightness - 1.0).abs() <= 1e-3
@@ -134,9 +146,9 @@ impl ColorAdjustments {
             self.saturation.clamp(0.0, 2.0),
             self.hue_deg.clamp(-180.0, 180.0).to_radians(),
             self.gamma.clamp(0.25, 2.5),
-            if self.is_identity() { 0.0 } else { 1.0 },
-            0.0,
-            0.0,
+            if self.is_color_identity() { 0.0 } else { 1.0 },
+            if self.flip_x { 1.0 } else { 0.0 },
+            if self.flip_y { 1.0 } else { 0.0 },
         ]
     }
 }
@@ -528,7 +540,7 @@ const SCENE_BLIT_WGSL: &str = r#"
 struct BlitColorUniform {
     // x = brightness, y = contrast, z = saturation, w = hue_rad
     bcsh: vec4<f32>,
-    // x = gamma, y = enabled (> 0.5), z/w = padding
+    // x = gamma, y = color_enabled (> 0.5), z = flip_x (> 0.5), w = flip_y (> 0.5)
     gp: vec4<f32>,
 };
 
@@ -578,7 +590,11 @@ fn apply_color_grade(rgb_in: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(src_tex, src_smp, in.uv);
+    let uv = vec2<f32>(
+        select(in.uv.x, 1.0 - in.uv.x, u_color.gp.z > 0.5),
+        select(in.uv.y, 1.0 - in.uv.y, u_color.gp.w > 0.5),
+    );
+    let c = textureSample(src_tex, src_smp, uv);
     return vec4<f32>(apply_color_grade(c.rgb), 1.0);
 }
 "#;
@@ -13329,6 +13345,78 @@ void main() {
             rgba[c] > 60 && rgba[c] < 95,
             "expected Rec.709 luma ~77, got {}",
             rgba[c]
+        );
+    }
+
+    #[test]
+    fn flip_x_mirrors_rendered_scene_horizontally_in_gpu_blit() {
+        let gpu = headless_gpu();
+        // Left half red (x < 32), right half blue (x >= 32) on a 64x64 scene.
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                if x < 2 {
+                    pixels[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    pixels[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let split_tex = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &pixels);
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [{
+                "name": "Split",
+                "image": "models/bg.json",
+                "origin": "32 32 0",
+                "size": "64 64"
+            }]
+        }"#;
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &split_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        let flip_quality = SceneQualityConfig {
+            color: ColorAdjustments {
+                flip_x: true,
+                ..ColorAdjustments::default()
+            },
+            ..SceneQualityConfig::default()
+        };
+        let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+            &gpu,
+            &assets,
+            Some((64, 64)),
+            flip_quality,
+        )
+        .expect("load flipped scene");
+        assert!(renderer.scene_blit.is_some());
+        let rgba = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        // With flip_x = true, left side (x = 8) must now be blue and right side (x = 56) red.
+        let left = color_at(&rgba, 8, 32);
+        let right = color_at(&rgba, 56, 32);
+        assert!(
+            left[2] > 200 && left[0] < 30,
+            "expected flipped left blue, got {left:?}"
+        );
+        assert!(
+            right[0] > 200 && right[2] < 30,
+            "expected flipped right red, got {right:?}"
         );
     }
 }

@@ -103,6 +103,12 @@ pub enum UiRequest {
         /// Gamma exponent (`0.25..=2.5`, default `1.0`).
         #[serde(default)]
         gamma: Option<f32>,
+        /// Mirror wallpaper horizontally (#93).
+        #[serde(default)]
+        flip_x: Option<bool>,
+        /// Mirror wallpaper vertically (#93).
+        #[serde(default)]
+        flip_y: Option<bool>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -578,6 +584,10 @@ pub struct UiWallpaperItem {
     pub contrast: f32,
     /// Per-wallpaper gamma exponent (`0.25..=2.5`, default `1.0`).
     pub gamma: f32,
+    /// Per-wallpaper horizontal mirror toggle (#93).
+    pub flip_x: bool,
+    /// Per-wallpaper vertical mirror toggle (#93).
+    pub flip_y: bool,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -1053,6 +1063,8 @@ fn imported_path_to_ui(
             brightness: disp.brightness,
             contrast: disp.contrast,
             gamma: disp.gamma,
+            flip_x: disp.flip_x,
+            flip_y: disp.flip_y,
         });
     }
 
@@ -1137,6 +1149,8 @@ fn imported_path_to_ui(
         brightness: disp.brightness,
         contrast: disp.contrast,
         gamma: disp.gamma,
+        flip_x: disp.flip_x,
+        flip_y: disp.flip_y,
     })
 }
 
@@ -1205,6 +1219,8 @@ fn wallpaper_entry_to_ui(
         brightness: disp.brightness,
         contrast: disp.contrast,
         gamma: disp.gamma,
+        flip_x: disp.flip_x,
+        flip_y: disp.flip_y,
     }
 }
 

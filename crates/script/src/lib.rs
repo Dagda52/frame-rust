@@ -1556,4 +1556,37 @@ export function update(value) {
         let muts2 = engine.take_layer_mutations();
         assert_eq!(muts2["firework"].tex_frame, Some(3));
     }
+
+    #[test]
+    fn locale_date_time_formatting_and_intl_datetimeformat_work_in_scenescript() {
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine");
+        let script = r#"
+export function update() {
+    const d = new Date(2026, 11, 22, 14, 5, 9);
+    const enDate = d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+    const zhDate = d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+    const time24 = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    const time12 = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const intlJa = new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' }).format(d);
+    return [enDate, zhDate, time24, time12, intlJa].join(' | ');
+}
+"#;
+        let info = ScriptLayerInfo::default();
+        let (handle, _) = engine
+            .compile_property(
+                "DateClock.text",
+                script,
+                None,
+                &props,
+                &ScriptValue::String(String::new()),
+                &info,
+            )
+            .expect("compile locale date script");
+        let out = engine.update_string(handle, "");
+        assert_eq!(
+            out,
+            "Tuesday, December 22, 2026 | 2026年十二月22日 星期二 | 14:05 | 2:05 PM | 2026/12/22 火"
+        );
+    }
 }

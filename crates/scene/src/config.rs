@@ -84,6 +84,12 @@ pub struct WallpaperDisplayOverride {
     /// Gamma exponent (`0.25..=2.5`, default `1.0`; higher values brighten midtones).
     #[serde(default = "default_one")]
     pub gamma: f32,
+    /// Mirror wallpaper horizontally (#93).
+    #[serde(default)]
+    pub flip_x: bool,
+    /// Mirror wallpaper vertically (#93).
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -96,6 +102,8 @@ impl Default for WallpaperDisplayOverride {
             brightness: 1.0,
             contrast: 1.0,
             gamma: 1.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -120,6 +128,18 @@ impl WallpaperDisplayOverride {
             || (self.brightness - 1.0).abs() > 1e-3
             || (self.contrast - 1.0).abs() > 1e-3
             || (self.gamma - 1.0).abs() > 1e-3
+    }
+
+    /// Builds a CSS `transform` string for Web/Media wallpapers when horizontal or vertical
+    /// flipping is enabled, or `None` when unflipped (#93).
+    #[must_use]
+    pub fn to_css_transform(&self) -> Option<String> {
+        match (self.flip_x, self.flip_y) {
+            (true, true) => Some("scale(-1, -1)".to_string()),
+            (true, false) => Some("scaleX(-1)".to_string()),
+            (false, true) => Some("scaleY(-1)".to_string()),
+            (false, false) => None,
+        }
     }
 
     /// Builds a hardware-accelerated CSS `filter` string for Web/Media wallpapers when

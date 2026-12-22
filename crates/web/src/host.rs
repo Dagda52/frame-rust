@@ -82,6 +82,8 @@ pub struct WebWallpaperConfig {
     pub dpi_scale: f32,
     /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
     pub css_filter: Option<String>,
+    /// Optional CSS `transform` string for per-wallpaper horizontal/vertical flip (#93).
+    pub css_transform: Option<String>,
 }
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
@@ -168,6 +170,14 @@ impl WebWallpaperView {
             let filter_json = serde_json::to_string(filter).unwrap_or_else(|_| "\"\"".into());
             preload_js.push_str(&format!(
                 "\n;(function(){{var f={filter_json};function applyFilter(){{if(document.documentElement)document.documentElement.style.filter=f;}}applyFilter();document.addEventListener('DOMContentLoaded',applyFilter,{{once:true}});}})();\n"
+            ));
+        }
+        if let Some(ref transform) = config.css_transform
+            && !transform.trim().is_empty()
+        {
+            let transform_json = serde_json::to_string(transform).unwrap_or_else(|_| "\"\"".into());
+            preload_js.push_str(&format!(
+                "\n;(function(){{var t={transform_json};function applyFlip(){{if(document.documentElement){{document.documentElement.style.transform=t;document.documentElement.style.transformOrigin='center center';}}}}applyFlip();document.addEventListener('DOMContentLoaded',applyFlip,{{once:true}});}})();\n"
             ));
         }
         let root_for_protocol = config.root_dir.clone();

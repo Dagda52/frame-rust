@@ -899,6 +899,7 @@ html, body {
 .prop-label { font-size: 12.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; }
 .prop-sub { font-size: 11px; color: var(--text-tertiary); }
 .wp-audio-card { display: flex; flex-direction: column; gap: 7px; }
+.wp-flip-checks { display: flex; align-items: center; gap: 12px; }
 .wp-audio-card .is-muted-row { opacity: 0.48; pointer-events: none; }
 .prop-slider-wrap { display: flex; align-items: center; gap: 10px; }
 .mono-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }

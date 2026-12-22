@@ -2331,6 +2331,7 @@
       const supportsDisplay =
         wp.wallpaperType === "Scene" ||
         wp.wallpaperType === "Video" ||
+        wp.wallpaperType === "Web" ||
         wp.wallpaperType === "Live2D" ||
         wp.wallpaperType === "Preset";
       card.hidden = !supportsDisplay;
@@ -2338,6 +2339,9 @@
         const alignSel = document.getElementById("wp-alignment");
         const speedInp = document.getElementById("wp-speed");
         const speedVal = document.getElementById("wp-speed-val");
+        const flipXInp = document.getElementById("wp-flip-x");
+        const flipYInp = document.getElementById("wp-flip-y");
+        const flipRow = document.getElementById("wp-flip-row");
         const align = wp.alignment || (wp.wallpaperType === "Live2D" ? "contain" : "cover");
         const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
@@ -2345,6 +2349,9 @@
         speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
         speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
         updateSliderFill(speedInp);
+        if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
+        if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
+        if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }
     }
 
@@ -3769,6 +3776,8 @@
     const wpBriInp = document.getElementById("wp-brightness");
     const wpConInp = document.getElementById("wp-contrast");
     const wpGamInp = document.getElementById("wp-gamma");
+    const wpFlipXInp = document.getElementById("wp-flip-x");
+    const wpFlipYInp = document.getElementById("wp-flip-y");
     function pushWallpaperDisplay() {
       const wp = selectedWallpaper();
       if (!wp) return;
@@ -3787,10 +3796,14 @@
         brightness: Number.isFinite(bri) ? bri : 1.0,
         contrast: Number.isFinite(con) ? con : 1.0,
         gamma: Number.isFinite(gam) ? gam : 1.0,
+        flip_x: Boolean(wpFlipXInp && wpFlipXInp.checked),
+        flip_y: Boolean(wpFlipYInp && wpFlipYInp.checked),
         apply_now: true,
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
+    if (wpFlipXInp) wpFlipXInp.addEventListener("change", pushWallpaperDisplay);
+    if (wpFlipYInp) wpFlipYInp.addEventListener("change", pushWallpaperDisplay);
     wpSpeedInp.addEventListener("input", () => {
       wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
       updateSliderFill(wpSpeedInp);
