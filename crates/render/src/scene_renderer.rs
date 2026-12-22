@@ -11575,6 +11575,27 @@ mod tests {
     }
 
     #[test]
+    fn text_with_a_point_size_that_is_not_a_number_is_drawn_at_the_default_size() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+        let draw = |size: &str| {
+            let scene = format!(
+                r#"{{"general":{{"orthogonalprojection":{{"width":64,"height":64}}}},
+                    "objects":[{{"id":1,"name":"T","text":"abc","pointsize":{size},
+                                 "origin":"32 32 0","size":"64 64"}}]}}"#
+            );
+            let pkg = build_synthetic_pkg("PKGV0002", &[("scene.json", scene.as_bytes())]);
+            let assets = SceneAssetSource::from_parts(PkgArchive::from_bytes(pkg).ok(), None, None);
+            SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("load text scene")
+                .render_to_rgba(&gpu, 64, 64, 0.0, None)
+                .expect("render offscreen RGBA")
+        };
+        assert_eq!(draw(r#""nan""#), draw("24"));
+    }
+
+    #[test]
     fn unnamed_object_before_a_parented_layer_keeps_the_parent_transform() {
         let cfg = GpuContextConfig::default();
         let instance = GpuContext::create_instance(cfg);
