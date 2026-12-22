@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
-    AppRule, AppSettings, ComboOption, LibraryScanResult, MusicWallpaperConfig, NamedPlaylist,
-    ProjectProperty, WallpaperLibraryEntry, WallpaperType, normalize_wallpaper_key,
+    AppRule, AppSettings, ComboOption, LibraryScanResult, MonitorPlaylistConfig,
+    MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperType,
+    normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,11 +131,36 @@ pub enum UiRequest {
     },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
+    /// Advance only a single display to the next wallpaper from its assigned playlist (#78).
+    NextWallpaperForMonitor {
+        /// Display device name (e.g. `\\.\DISPLAY1`) or `"default"`.
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+    },
+    /// Assign or clear a per-display playlist and/or rotation interval override (#78).
+    SetMonitorPlaylist {
+        /// Display device name (e.g. `\\.\DISPLAY1`).
+        #[serde(rename = "monitorKey", alias = "monitor_key")]
+        monitor_key: String,
+        /// Named playlist ID, `"__all__"`, `"__off__"`, or `None` to inherit global.
+        #[serde(default, rename = "playlistId", alias = "playlist_id")]
+        playlist_id: Option<String>,
+        /// Optional auto-cycle interval in minutes (`None` = inherit global, `Some(0)` = off).
+        #[serde(default, rename = "intervalMinutes", alias = "interval_minutes")]
+        interval_minutes: Option<u32>,
+    },
     /// Safely delete a downloaded external or catalog wallpaper from `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\`.
     DeleteDownloadedWallpaper {
         /// Managed wallpaper directory path on disk.
         path: String,
     },
+    /// Hide a scanned/Workshop wallpaper from the Installed library without deleting files on disk (#77).
+    HideWallpaper {
+        /// Wallpaper directory or file path.
+        path: String,
+    },
+    /// Restore all user-hidden library wallpapers (#77).
+    RestoreHiddenWallpapers,
     /// Import one or more files or folders dropped onto the `frame-ui` window via Drag & Drop.
     ImportDroppedPaths {
         /// Absolute Windows paths dropped by the user.
@@ -702,6 +728,10 @@ pub struct UiSettingsDto {
     pub playlists: Vec<NamedPlaylist>,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
+    /// Optional per-display playlist and interval overrides (#78).
+    pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
+    /// Number of wallpapers currently hidden from the Installed library (#77).
+    pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray on close (`X`).
@@ -758,6 +788,8 @@ impl From<&AppSettings> for UiSettingsDto {
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
+            monitor_playlists: s.monitor_playlists.clone(),
+            hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
@@ -795,6 +827,9 @@ pub fn build_library_items(
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in &scan.entries {
+        if settings.is_hidden(&entry.dir) {
+            continue;
+        }
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
         let fallback_video = (entry.preview_path.is_none()
@@ -823,7 +858,7 @@ pub fn build_library_items(
     }
 
     for imp in &settings.imported_wallpapers {
-        if !imp.exists() {
+        if !imp.exists() || settings.is_hidden(imp) {
             continue;
         }
         let norm_key = normalize_wallpaper_key(imp);

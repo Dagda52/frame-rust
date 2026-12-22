@@ -2137,6 +2137,39 @@
     post({ cmd: "openSteamWorkshop", id: item.id });
   }
 
+  function wallpaperDeleteActionMeta(wp) {
+    if (wp.isDeletable) {
+      return {
+        action: "deleteFromDisk",
+        label: t("ctx.deleteFromDisk", "Delete from Disk"),
+      };
+    }
+    if (wp.isImported) {
+      return {
+        action: "removeImported",
+        label: t("ctx.removeFromLibrary", "Remove from Library"),
+      };
+    }
+    return {
+      action: "hideFromLibrary",
+      label: t("ctx.hideFromLibrary", "Hide from Library"),
+    };
+  }
+
+  function triggerWallpaperDeleteOrRemove(wp) {
+    if (!wp) return;
+    const meta = wallpaperDeleteActionMeta(wp);
+    if (meta.action === "deleteFromDisk") {
+      if (window.confirm(t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }))) {
+        post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
+      }
+    } else if (meta.action === "removeImported") {
+      post({ cmd: "removeImported", path: wp.path });
+    } else {
+      post({ cmd: "hideWallpaper", path: wp.path });
+    }
+  }
+
   function openContextMenu(x, y, wp) {
     closeImportMenu();
     const menu = document.getElementById("ctx-menu");
@@ -2146,6 +2179,8 @@
     document.getElementById("ctx-remove-btn").hidden = !wp.isImported;
     const delBtn = document.getElementById("ctx-delete-btn");
     if (delBtn) delBtn.hidden = !wp.isDeletable;
+    const hideBtn = document.getElementById("ctx-hide-btn");
+    if (hideBtn) hideBtn.hidden = Boolean(wp.isDeletable || wp.isImported);
 
     const plWrap = document.getElementById("ctx-playlists-wrap");
     if (plWrap) {
@@ -2275,6 +2310,12 @@
       ? t("inspector.reapplyWallpaper", "Re-apply Wallpaper")
       : t("inspector.applyWallpaper", "Apply Wallpaper");
     document.getElementById("btn-stop").disabled = state.status.state === "stopped";
+    const inspDelBtn = document.getElementById("btn-insp-delete");
+    if (inspDelBtn) {
+      const delMeta = wallpaperDeleteActionMeta(wp);
+      inspDelBtn.title = delMeta.label;
+      inspDelBtn.setAttribute("aria-label", delMeta.label);
+    }
 
     renderWallpaperAudioControl(wp);
     renderWallpaperDisplayControl(wp);
@@ -2679,7 +2720,126 @@
         kv.append(sp, code);
         card.appendChild(kv);
       }
+
+      const plBar = document.createElement("div");
+      plBar.className = "display-playlist-bar";
+      const plLbl = document.createElement("div");
+      plLbl.className = "display-playlist-label";
+      plLbl.textContent = t("displays.playlist", "Display Playlist");
+      plBar.appendChild(plLbl);
+      plBar.appendChild(buildPerDisplayPlaylistControls(m, "display-playlist-controls"));
+      card.appendChild(plBar);
+
       list.appendChild(card);
+    }
+  }
+
+  function buildPerDisplayPlaylistControls(m, className) {
+    const wrap = document.createElement("div");
+    wrap.className = className;
+
+    const monMap = (state.settings && state.settings.monitorPlaylists) || {};
+    const cfg = monMap[m.deviceName] || {};
+    const curPlaylist = cfg.playlistId || "";
+    const curInterval = cfg.intervalMinutes != null ? String(cfg.intervalMinutes) : "";
+
+    const plSel = document.createElement("select");
+    plSel.className = "win-select win-select-sm";
+    plSel.setAttribute("aria-label", t("displays.playlist", "Display Playlist"));
+
+    const optInherit = document.createElement("option");
+    optInherit.value = "";
+    optInherit.textContent = t("displays.playlistInherit", "Global Playlist");
+    plSel.appendChild(optInherit);
+
+    const optOff = document.createElement("option");
+    optOff.value = "__off__";
+    optOff.textContent = t("displays.playlistOff", "Off (Manual)");
+    plSel.appendChild(optOff);
+
+    const optAll = document.createElement("option");
+    optAll.value = "__all__";
+    optAll.textContent = t("settings.playlists.allWallpapers", "All Wallpapers (or Favorites fallback)");
+    plSel.appendChild(optAll);
+
+    for (const pl of state.playlistsDraft) {
+      const opt = document.createElement("option");
+      opt.value = pl.id;
+      opt.textContent = `${pl.name} (${(pl.items || []).length})`;
+      plSel.appendChild(opt);
+    }
+    plSel.value = curPlaylist;
+
+    const intSel = document.createElement("select");
+    intSel.className = "win-select win-select-sm";
+    intSel.setAttribute("aria-label", t("displays.playlistInterval", "Rotation interval"));
+    const intOpts = [
+      ["", t("displays.intervalInherit", "Global Timer")],
+      ["0", t("settings.rotate.off", "Off")],
+      ["5", t("settings.rotate.5", "Every 5 minutes")],
+      ["15", t("settings.rotate.15", "Every 15 minutes")],
+      ["30", t("settings.rotate.30", "Every 30 minutes")],
+      ["60", t("settings.rotate.60", "Every 1 hour")],
+    ];
+    for (const [val, lbl] of intOpts) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = lbl;
+      intSel.appendChild(opt);
+    }
+    intSel.value = curInterval;
+    intSel.disabled = curPlaylist === "__off__";
+
+    const commit = () => {
+      const pid = plSel.value || null;
+      const mins = intSel.value === "" ? null : Number(intSel.value);
+      intSel.disabled = pid === "__off__";
+      post({
+        cmd: "setMonitorPlaylist",
+        monitorKey: m.deviceName,
+        playlistId: pid,
+        intervalMinutes: mins,
+      });
+    };
+    plSel.addEventListener("change", commit);
+    intSel.addEventListener("change", commit);
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "win-btn btn-sm";
+    nextBtn.textContent = t("displays.nextWallpaper", "Next");
+    nextBtn.title = t("displays.nextWallpaperTitle", "Switch this display to the next wallpaper");
+    nextBtn.disabled = curPlaylist === "__off__";
+    nextBtn.addEventListener("click", () => {
+      post({ cmd: "nextWallpaperForMonitor", monitorKey: m.deviceName });
+    });
+
+    wrap.append(plSel, intSel, nextBtn);
+    return wrap;
+  }
+
+  function renderPerDisplayPlaylists() {
+    const card = document.getElementById("per-display-playlists-card");
+    const list = document.getElementById("per-display-playlists-list");
+    if (!card || !list) return;
+    if (!state.monitors || state.monitors.length === 0) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    list.innerHTML = "";
+    for (const m of state.monitors) {
+      const row = document.createElement("div");
+      row.className = "per-display-playlist-row";
+      const info = document.createElement("div");
+      info.className = "per-display-playlist-info";
+      const name = document.createElement("strong");
+      name.textContent = `${m.label}${m.isPrimary ? ` · ${t("displays.primary", "Primary")}` : ""}`;
+      const dev = document.createElement("span");
+      dev.textContent = `${m.width}×${m.height} · ${m.deviceName}`;
+      info.append(name, dev);
+      row.append(info, buildPerDisplayPlaylistControls(m, "per-display-playlist-controls"));
+      list.appendChild(row);
     }
   }
 
@@ -2754,6 +2914,15 @@
       });
     } else {
       updDesc.textContent = `frame-rust v${state.appVersion}`;
+    }
+    const hiddenCard = document.getElementById("hidden-wallpapers-card");
+    const hiddenDesc = document.getElementById("hidden-wallpapers-desc");
+    if (hiddenCard && hiddenDesc) {
+      const hc = Number(state.settings.hiddenCount || 0);
+      hiddenCard.hidden = hc <= 0;
+      hiddenDesc.textContent = hc === 1
+        ? t("settings.hiddenCountOne", "{count} hidden wallpaper", { count: hc })
+        : t("settings.hiddenCountMany", "{count} hidden wallpapers", { count: hc });
     }
     renderExtraDirs();
     renderSettingsTab();
@@ -2853,6 +3022,7 @@
       li.className = "dir-empty";
       li.textContent = t("settings.playlists.empty", "No custom playlists yet. Create one above, then right-click any wallpaper to add it.");
       list.appendChild(li);
+      renderPerDisplayPlaylists();
       return;
     }
     state.playlistsDraft.forEach((pl, idx) => {
@@ -2911,6 +3081,7 @@
       li.appendChild(actions);
       list.appendChild(li);
     });
+    renderPerDisplayPlaylists();
   }
 
   function syncFpsPresetButtons(fps) {
@@ -3344,6 +3515,8 @@
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
       } else if (action === "removeImported") {
         post({ cmd: "removeImported", path: wp.path });
+      } else if (action === "hideFromLibrary") {
+        post({ cmd: "hideWallpaper", path: wp.path });
       } else if (action === "deleteFromDisk") {
         if (window.confirm(t("ctx.confirmDelete", "Permanently delete \"{title}\" from disk?", { title: wp.title }))) {
           post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
@@ -3723,6 +3896,12 @@
       const wp = selectedWallpaper();
       if (wp) post({ cmd: "openFolder", path: wp.path });
     });
+    const inspDelBtn = document.getElementById("btn-insp-delete");
+    if (inspDelBtn) {
+      inspDelBtn.addEventListener("click", () => {
+        triggerWallpaperDeleteOrRemove(selectedWallpaper());
+      });
+    }
 
     document.getElementById("btn-save-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
@@ -3890,6 +4069,10 @@
       });
     }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
+    const restoreHiddenBtn = document.getElementById("btn-restore-hidden");
+    if (restoreHiddenBtn) {
+      restoreHiddenBtn.addEventListener("click", () => post({ cmd: "restoreHiddenWallpapers" }));
+    }
     document.getElementById("btn-open-config-dir").addEventListener("click", () => {
       if (state.configPath) post({ cmd: "openFolder", path: state.configPath });
     });

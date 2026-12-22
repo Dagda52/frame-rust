@@ -160,6 +160,38 @@ fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Sentinel `MonitorPlaylistConfig::playlist_id` value disabling playlist rotation on a display.
+pub const MONITOR_PLAYLIST_OFF: &str = "__off__";
+/// Sentinel `MonitorPlaylistConfig::playlist_id` value forcing All Wallpapers (or Favorites) on a display.
+pub const MONITOR_PLAYLIST_ALL: &str = "__all__";
+
+/// Optional per-display playlist and auto-cycle interval override (#78).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MonitorPlaylistConfig {
+    /// Specific rotation source for this display:
+    /// - `None`: inherit global `active_playlist_id` (or All/Favorites fallback)
+    /// - `Some("__all__")`: rotate from All Wallpapers (or Favorites fallback)
+    /// - `Some("__off__")`: disable rotation for this display
+    /// - `Some("<playlist_id>")`: rotate strictly from that named playlist
+    #[serde(alias = "playlist_id")]
+    pub playlist_id: Option<String>,
+    /// Optional per-display auto-cycle interval in minutes:
+    /// - `None`: inherit global `playlist_interval_minutes`
+    /// - `Some(0)`: disable automatic rotation for this display
+    /// - `Some(1..=1440)`: rotate this display independently every N minutes
+    #[serde(alias = "interval_minutes")]
+    pub interval_minutes: Option<u32>,
+}
+
+impl MonitorPlaylistConfig {
+    /// Returns `true` when both playlist and interval inherit global settings.
+    #[must_use]
+    pub fn is_inherit_all(&self) -> bool {
+        self.playlist_id.is_none() && self.interval_minutes.is_none()
+    }
+}
+
 /// User-defined named wallpaper playlist for automatic rotation and Next Wallpaper shortcuts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NamedPlaylist {
@@ -351,6 +383,9 @@ pub struct AppSettings {
     /// Favorite wallpaper normalized keys (`normalize_wallpaper_key`).
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// Normalized keys (`normalize_wallpaper_key`) of library wallpapers hidden by the user (#77).
+    #[serde(default)]
+    pub hidden_wallpapers: Vec<String>,
     /// Optional manual override for Wallpaper Engine's `assets/` directory.
     pub we_assets_override: Option<PathBuf>,
     /// Additional user wallpaper folders scanned alongside Steam Workshop.
@@ -379,6 +414,9 @@ pub struct AppSettings {
     /// Currently selected named playlist ID used for rotation and Next Wallpaper (if any).
     #[serde(default)]
     pub active_playlist_id: Option<String>,
+    /// Optional per-display playlist and interval overrides keyed by display device name (#78).
+    #[serde(default)]
+    pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
     /// Persistent toggles for the built-in Now Playing / Music wallpaper mode.
     #[serde(default)]
     pub music: MusicWallpaperConfig,
@@ -421,6 +459,7 @@ impl Default for AppSettings {
             playlist_favorites_only: false,
             playlist_shuffle: true,
             favorites: Vec::new(),
+            hidden_wallpapers: Vec::new(),
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
             imported_wallpapers: Vec::new(),
@@ -430,6 +469,7 @@ impl Default for AppSettings {
             wallpaper_display: BTreeMap::new(),
             playlists: Vec::new(),
             active_playlist_id: None,
+            monitor_playlists: BTreeMap::new(),
             music: MusicWallpaperConfig::default(),
         }
     }
@@ -690,8 +730,71 @@ impl AppSettings {
         self.favorites.iter().any(|k| k == &key)
     }
 
+    /// Returns `true` if `wallpaper_path` is hidden from the library by the user.
+    #[must_use]
+    pub fn is_hidden(&self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.hidden_wallpapers.iter().any(|k| k == &key)
+    }
+
+    /// Hides `wallpaper_path` from the library view (deduplicated). Returns `true` if newly hidden.
+    pub fn hide_wallpaper(&mut self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        if key.is_empty() || self.hidden_wallpapers.iter().any(|k| k == &key) {
+            return false;
+        }
+        self.hidden_wallpapers.push(key);
+        true
+    }
+
+    /// Unhides `wallpaper_path` if present in `hidden_wallpapers`.
+    pub fn unhide_wallpaper(&mut self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let before = self.hidden_wallpapers.len();
+        self.hidden_wallpapers.retain(|k| k != &key);
+        self.hidden_wallpapers.len() != before
+    }
+
+    /// Restores all user-hidden wallpapers and returns how many were restored.
+    pub fn clear_hidden_wallpapers(&mut self) -> usize {
+        let count = self.hidden_wallpapers.len();
+        self.hidden_wallpapers.clear();
+        count
+    }
+
+    /// Sets or clears a per-display playlist and interval override (#78).
+    pub fn set_monitor_playlist(
+        &mut self,
+        monitor_key: impl Into<String>,
+        mut config: MonitorPlaylistConfig,
+    ) {
+        let key = monitor_key.into();
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        config.playlist_id = config
+            .playlist_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref pid) = config.playlist_id
+            && pid != MONITOR_PLAYLIST_OFF
+            && pid != MONITOR_PLAYLIST_ALL
+            && !self.playlists.iter().any(|p| &p.id == pid)
+        {
+            config.playlist_id = None;
+        }
+        config.interval_minutes = config.interval_minutes.map(|m| m.min(1440));
+        if config.is_inherit_all() {
+            self.monitor_playlists.remove(&key);
+        } else {
+            self.monitor_playlists.insert(key, config);
+        }
+    }
+
     /// Adds a standalone external wallpaper file or folder to `imported_wallpapers` (deduplicated).
     pub fn add_imported_wallpaper(&mut self, path: PathBuf) -> bool {
+        self.unhide_wallpaper(&path);
         let key = normalize_wallpaper_key(&path);
         if self
             .imported_wallpapers
@@ -780,6 +883,35 @@ impl AppSettings {
         {
             self.active_playlist_id = None;
         }
+        let mut seen_hidden = std::collections::HashSet::new();
+        let mut clean_hidden = Vec::with_capacity(self.hidden_wallpapers.len());
+        for raw in self.hidden_wallpapers.drain(..) {
+            let norm = normalize_playlist_item(&raw);
+            if !norm.is_empty() && seen_hidden.insert(norm.clone()) {
+                clean_hidden.push(norm);
+            }
+        }
+        self.hidden_wallpapers = clean_hidden;
+        let valid_playlist_ids: std::collections::HashSet<String> =
+            self.playlists.iter().map(|p| p.id.clone()).collect();
+        self.monitor_playlists.retain(|mon, cfg| {
+            if mon.trim().is_empty() {
+                return false;
+            }
+            cfg.playlist_id = cfg
+                .playlist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    *s == MONITOR_PLAYLIST_OFF
+                        || *s == MONITOR_PLAYLIST_ALL
+                        || valid_playlist_ids.contains(*s)
+                })
+                .map(ToString::to_string);
+            cfg.interval_minutes = cfg.interval_minutes.map(|m| m.min(1440));
+            !cfg.is_inherit_all()
+        });
         let dm = self.default_monitor.trim().to_string();
         self.default_monitor = if dm.is_empty() {
             "default".to_string()
@@ -1065,5 +1197,52 @@ mod tests {
         assert!(!cfg.music.visualizer_enabled);
         assert_eq!(cfg.music.visualizer_style, "wave");
         assert_eq!(cfg.music.backdrop_style, "blur");
+    }
+
+    #[test]
+    fn hidden_wallpapers_and_monitor_playlists_roundtrip_and_sanitize() {
+        let mut cfg = AppSettings::default();
+        cfg.playlists.push(NamedPlaylist {
+            id: "pl-chill".into(),
+            name: "Chill".into(),
+            items: vec!["c:/wallpapers/a".into()],
+        });
+        assert!(cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
+        assert!(!cfg.hide_wallpaper(Path::new("c:/wallpapers/extra.mp4")));
+        assert!(cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
+
+        cfg.set_monitor_playlist(
+            r"\\.\DISPLAY1",
+            MonitorPlaylistConfig {
+                playlist_id: Some("pl-chill".into()),
+                interval_minutes: Some(9999),
+            },
+        );
+        cfg.set_monitor_playlist(
+            r"\\.\DISPLAY2",
+            MonitorPlaylistConfig {
+                playlist_id: Some("deleted-playlist".into()),
+                interval_minutes: None,
+            },
+        );
+        cfg.sanitize();
+        assert_eq!(
+            cfg.monitor_playlists[r"\\.\DISPLAY1"].interval_minutes,
+            Some(1440)
+        );
+        assert!(!cfg.monitor_playlists.contains_key(r"\\.\DISPLAY2"));
+
+        let json = cfg.to_pretty_json().unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hidden_wallpapers.len(), 1);
+        assert_eq!(
+            back.monitor_playlists[r"\\.\DISPLAY1"]
+                .playlist_id
+                .as_deref(),
+            Some("pl-chill")
+        );
+
+        assert_eq!(cfg.clear_hidden_wallpapers(), 1);
+        assert!(!cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
     }
 }

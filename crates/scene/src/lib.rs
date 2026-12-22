@@ -17,8 +17,9 @@ pub mod stream;
 pub mod youtube;
 
 pub use config::{
-    AppRule, AppRuleAction, AppSettings, MonitorWallpaperAssignment, MusicWallpaperConfig,
-    NamedPlaylist, SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
+    AppRule, AppRuleAction, AppSettings, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF,
+    MonitorPlaylistConfig, MonitorWallpaperAssignment, MusicWallpaperConfig, NamedPlaylist,
+    SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,
 };
 pub use library::{
