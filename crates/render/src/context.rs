@@ -283,6 +283,13 @@ impl GpuContext {
         &self.summary
     }
 
+    /// PCI vendor id of the active adapter, for decoding video on the same GPU.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn adapter_vendor(&self) -> u32 {
+        self.adapter.get_info().vendor
+    }
+
     /// Returns `true` if `DXGI_ERROR_DEVICE_REMOVED` / `DeviceLost` has been observed.
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
