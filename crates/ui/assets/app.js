@@ -1670,7 +1670,7 @@
     body.hidden = false;
 
     const img = document.getElementById("ws-insp-preview");
-    if (img.src !== item.previewDataUri) img.src = item.previewDataUri;
+    plainPreview(img, item.previewDataUri);
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
     document.getElementById("ws-insp-type").textContent = typeLabel(item.wallpaperType);
@@ -1864,7 +1864,18 @@
     playPreview(img, host.matches(":hover") && document.hasFocus());
   }
 
+  /** Shows a picture that does not move in an `img` that `stillPreview` may have used before. */
+  function plainPreview(img, url) {
+    if (img._still) {
+      img._url = null;
+      img._still.hidden = true;
+      img.hidden = false;
+    }
+    if (img.src !== url) img.src = url;
+  }
+
   function playPreview(img, on) {
+    if (!img._url) return;
     if (on) img.src = img._url;
     else img.removeAttribute("src");
     img.hidden = !on;
