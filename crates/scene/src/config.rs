@@ -575,9 +575,7 @@ impl AppSettings {
                 tmp_path.display()
             )
         })?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        // Replaces the old file in one step, so that a crash cannot lose the settings.
         fs::rename(&tmp_path, path)
             .map_err(|e| format!("failed to commit settings `{}`: {e}", path.display()))?;
         Ok(())
@@ -1148,6 +1146,33 @@ mod tests {
             cfg.playlists[0].items,
             vec!["/Wallpapers/Cat", "/Wallpapers/cat"]
         );
+    }
+
+    /// Another process never finds the settings missing while they are being replaced.
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_leaves_a_moment_without_a_settings_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("frame_rust_save_{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let cfg = AppSettings::default();
+        cfg.save(&path).expect("first save");
+        let done = AtomicBool::new(false);
+        let missing = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut missing = false;
+                while !done.load(Ordering::Relaxed) {
+                    missing |= !path.exists();
+                }
+                missing
+            });
+            let saved: Result<(), String> = (0..500).try_for_each(|_| cfg.save(&path));
+            done.store(true, Ordering::Relaxed);
+            saved.expect("save again");
+            watcher.join().unwrap()
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!missing);
     }
 
     #[test]
