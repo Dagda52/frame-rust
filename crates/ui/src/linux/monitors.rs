@@ -60,6 +60,9 @@ fn listen() -> zbus::Result<()> {
 
 /// Listens for monitor changes on a background thread. Without Mutter nothing is reported.
 pub(crate) fn watch() {
+    // Also here because this is a start-up call of the window process that runs before any
+    // preview is decoded.
+    super::process::release_large_buffers();
     let spawned = std::thread::Builder::new()
         .name("frame-monitors".into())
         .spawn(|| {
