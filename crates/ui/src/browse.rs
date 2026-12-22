@@ -209,7 +209,8 @@ fn project_item(dir: &Path, root: &Path, folder: &str) -> FoundItem {
     let media = entry
         .as_ref()
         .filter(|_| kind == ItemKind::Video)
-        .map(|e| e.entry_file.clone())
+        // Never `entry_file`: it falls back to an unchecked join for a bad path.
+        .and_then(|e| e.project.resolve_entry_path(dir).ok())
         .filter(|p| p.is_file() && is_video(p));
     let preview = entry
         .as_ref()
@@ -1018,5 +1019,40 @@ mod tests {
     fn oversized_videos_are_not_previewed() {
         assert!(!media_too_large(MAX_MEDIA_BYTES));
         assert!(media_too_large(MAX_MEDIA_BYTES + 1));
+    }
+
+    #[test]
+    fn project_paths_leaving_the_folder_are_dropped() {
+        let t = Temp::new("escape");
+        let outside_video = t.file("outside.mp4", "x");
+        let outside_image = t.file("outside.png", "x");
+        let cases = |inside: PathBuf, relative: &str| {
+            [
+                inside.to_string_lossy().into_owned(),
+                relative.to_string(),
+                r"\\server\share\x.mp4".to_string(),
+                r"C:\x.mp4".to_string(),
+            ]
+        };
+        let videos = cases(outside_video, "../../outside.mp4");
+        let images = cases(outside_image, "../../outside.png");
+        for (i, (file, preview)) in videos.iter().zip(&images).enumerate() {
+            t.file(
+                &format!("walls/{i}/project.json"),
+                &serde_json::json!({"type": "video", "file": file, "preview": preview}).to_string(),
+            );
+        }
+        let report = run(&[t.0.join("walls")], ScanLimits::default());
+        assert_eq!(report.items.len(), 4);
+        for item in &report.items {
+            assert_eq!(item.media, None, "{}", item.title);
+            assert_eq!(item.preview, None, "{}", item.title);
+        }
+    }
+
+    #[test]
+    fn the_page_cannot_name_dropped_paths() {
+        let json = r#"{"cmd":"pickerDrop","paths":["/"]}"#;
+        assert!(serde_json::from_str::<crate::ipc::UiRequest>(json).is_err());
     }
 }
