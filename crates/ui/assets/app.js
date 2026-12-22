@@ -969,7 +969,7 @@
   const sentPages = new Map();
   let pageRequest = 0;
   /** Pages one view may ask for by itself, without the user scrolling. */
-  const AUTO_PAGES = 4;
+  const AUTO_PAGES = 8;
 
   /** The list behind the Discover grid, or `null` (Free Catalog). */
   function currentList() {
