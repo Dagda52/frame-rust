@@ -92,6 +92,7 @@
 
   // English wording that differs on Linux. Other languages use `linux.<key>` catalog entries.
   const LINUX_TEXT_EN = {
+    "drop.subtitle": "Supports MP4, MKV, WebM, GIF, PNG, JPG, HTML, and wallpaper project folders",
     "header.importTitle": "Add local video, image, web, scene, or Live2D (.model3.json) wallpapers",
     "inspector.openFolderTitle": "Open in File Manager",
     "settings.startWindows": "Start at login",
@@ -611,6 +612,9 @@
     const el = document.getElementById("toast");
     if (!el) return;
     el.hidden = false;
+    // "setup": an error about the GNOME extension, removed when its state changes.
+    el.dataset.setup = kind === "setup" ? "1" : "";
+    if (kind === "setup") kind = "error";
     el.className = `toast is-${kind || "info"}`;
     el.textContent = message;
     if (state.toastTimer) clearTimeout(state.toastTimer);
@@ -645,6 +649,10 @@
   }
 
   window.__frameReceiveSetup = function (notice) {
+    const toast = document.getElementById("toast");
+    if (toast && toast.dataset.setup && setupNotice && setupNotice.state !== notice.state) {
+      toast.hidden = true;
+    }
     setupNotice = notice;
     renderSetupNotice();
   };
