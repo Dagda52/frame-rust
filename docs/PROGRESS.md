@@ -210,6 +210,9 @@
   - Intel and AMD use VA-API only, so a hybrid laptop's NVIDIA GPU is not opened; NVDEC stays for NVIDIA-rendered wallpapers and high performance mode. CPU decoding logs one warning naming the driver package and uses at most 6 threads. The `.deb` recommends the VA-API drivers.
   - A video, web or stream wallpaper on several displays plays sound from one of them (also a Windows change). Scene and Live2D wallpapers in low power mode no longer open the NVIDIA GPU. The dropped-frame count is read again.
   - Checked on an i7-12650H + RTX 3050 Ti laptop, Ubuntu 26.04, headless GNOME, with the Intel driver unpacked locally. Not run: AMD hardware, an NVIDIA-only system, real monitors.
+- **Linux port: videos inside scene `.tex` files** (with upstream PR 70):
+  - Frames are scaled to the texture size cap, converted with swscale's fast path, and decoders of videos unwatched for 2 s (hidden or transparent layers, paused wallpaper) are closed and reopened on demand. Decoding stays in software up to 1080p (hardware with copy-back cost more CPU there).
+  - Measured on the laptop above with our own scenes, headless GNOME. Not run: the Windows side of PR 70 (type-checked only), AMD hardware.
 
 ## Next Up
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.

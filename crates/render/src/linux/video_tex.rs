@@ -6,14 +6,20 @@
 //! when the clock stops, and is re-synchronised when it drifts. While the clock advances mpv
 //! plays on its own and small drift is absorbed by a speed change, so live playback does not seek.
 //! A first request beyond 0.25 s (offline rendering) seeks exactly and is waited for.
+//!
+//! mpv scales each frame to the size the texture is drawn at before it is copied. A video whose
+//! clock has not advanced for [`IDLE_DECODER`] (a hidden layer, a paused wallpaper) has its mpv
+//! core closed; it is reopened at the clock's position when the clock moves again.
 
 use std::cell::Cell;
+use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use frame_video::{MpvLibrary, SoftwareVideo};
 
+use crate::texture::reduced_size;
 use crate::{GpuContext, GpuTexture};
 
 /// The clock counts as stopped when it has not advanced for this long.
@@ -26,6 +32,15 @@ const DRIFT_SEEK: f64 = 0.5;
 const DRIFT_PERIOD: Duration = Duration::from_millis(500);
 /// How long [`VideoTexturePlayer::upload_ready`] waits for an offline seek.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// How long a video can go unwatched before its decoder is closed, as on Windows.
+const IDLE_DECODER: Duration = Duration::from_secs(2);
+/// Wait before trying again when a closed decoder cannot be reopened.
+const REOPEN_RETRY: Duration = Duration::from_secs(5);
+
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+}
 
 /// State shared with the worker.
 #[derive(Default)]
@@ -42,6 +57,9 @@ struct Slot {
     /// The renderer sent a new time.
     requested: bool,
     stop: bool,
+    /// The decoder is closed.
+    #[cfg(test)]
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -59,8 +77,11 @@ impl Shared {
 /// Frame geometry reported by the worker once the video is open.
 #[derive(Clone, Copy)]
 struct Geometry {
+    /// Size of the video.
     width: u32,
     height: u32,
+    /// Size of the frames, at most the texture size cap.
+    output: (u32, u32),
     stride: u32,
 }
 
@@ -94,7 +115,7 @@ fn library() -> Result<Arc<MpvLibrary>, String> {
 
 impl VideoTexturePlayer {
     /// Opens `mp4_bytes` on a worker thread and uploads its first frame into a new
-    /// [`GpuTexture`].
+    /// [`GpuTexture`], reduced to `max_dim` on its longest side, like still images.
     ///
     /// # Errors
     ///
@@ -104,19 +125,25 @@ impl VideoTexturePlayer {
         mp4_bytes: &[u8],
         flags_raw: u32,
         label: &str,
-        _max_dim: Option<u32>,
+        max_dim: Option<u32>,
     ) -> Result<(Self, GpuTexture), String> {
         if mp4_bytes.len() < 16 {
             return Err("MP4 buffer too small".to_string());
         }
         let lib = library()?;
-        let owned = mp4_bytes.to_vec();
+        let source = SoftwareVideo::buffer(mp4_bytes).map_err(|e| e.to_string())?;
+        let settings = Settings {
+            lib,
+            source,
+            vendor: gpu.adapter_vendor(),
+            max_dim,
+        };
         let shared = Arc::new(Shared::default());
         let worker_shared = Arc::clone(&shared);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("frame-vidtex-dec".to_string())
-            .spawn(move || run_worker(&lib, owned, &worker_shared, &init_tx))
+            .spawn(move || run_worker(&settings, &worker_shared, &init_tx))
             .map_err(|e| format!("spawn video texture decode thread failed: {e}"))?;
 
         let (geometry, first_frame) = match init_rx
@@ -131,8 +158,14 @@ impl VideoTexturePlayer {
             }
         };
 
-        let texture =
-            GpuTexture::video_target(gpu, geometry.width, geometry.height, flags_raw, label, None);
+        let texture = GpuTexture::video_target(
+            gpu,
+            geometry.width,
+            geometry.height,
+            flags_raw,
+            label,
+            max_dim,
+        );
         let player = Self {
             geometry,
             shared,
@@ -211,9 +244,9 @@ impl VideoTexturePlayer {
 
     fn upload_frame(&self, gpu: &GpuContext, target: &GpuTexture, frame: Vec<u8>) {
         let Geometry {
-            width,
-            height,
+            output: (width, height),
             stride,
+            ..
         } = self.geometry;
         if frame.len() >= stride as usize * height as usize {
             gpu.queue().write_texture(
@@ -250,23 +283,45 @@ fn grab(video: &mut SoftwareVideo, shared: &Shared) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
+/// What it takes to open, and reopen, the decoder.
+struct Settings {
+    lib: Arc<MpvLibrary>,
+    source: Arc<File>,
+    vendor: u32,
+    max_dim: Option<u32>,
+}
+
+/// Opens the decoder, returning it with the video's own size.
+fn open(
+    settings: &Settings,
+    shared: &Arc<Shared>,
+) -> Result<(SoftwareVideo, (u32, u32)), frame_video::VideoError> {
+    // A weak reference: the callback must not keep the state alive.
+    let weak = Arc::downgrade(shared);
+    let mut video = SoftwareVideo::open_source(
+        &settings.lib,
+        Arc::clone(&settings.source),
+        Some(settings.vendor),
+        move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.lock().dirty = true;
+                shared.wake.notify_all();
+            }
+        },
+    )?;
+    let size = (video.width(), video.height());
+    let (width, height) = reduced_size(size.0, size.1, settings.max_dim);
+    video.set_output_size(width, height);
+    Ok((video, size))
+}
+
 fn run_worker(
-    lib: &Arc<MpvLibrary>,
-    mp4_bytes: Vec<u8>,
+    settings: &Settings,
     shared: &Arc<Shared>,
     init_tx: &std::sync::mpsc::SyncSender<InitResult>,
 ) {
-    // A weak reference: the callback must not keep the state alive.
-    let weak = Arc::downgrade(shared);
-    let opened = SoftwareVideo::open(lib, &mp4_bytes, move || {
-        if let Some(shared) = weak.upgrade() {
-            shared.lock().dirty = true;
-            shared.wake.notify_all();
-        }
-    });
-    drop(mp4_bytes);
-    let mut video = match opened {
-        Ok(video) => video,
+    let (mut video, (width, height)) = match open(settings, shared) {
+        Ok(opened) => opened,
         Err(e) => {
             let _ = init_tx.send(Err(e.to_string()));
             return;
@@ -277,16 +332,20 @@ fn run_worker(
         return;
     };
     let geometry = Geometry {
-        width: video.width(),
-        height: video.height(),
+        width,
+        height,
+        output: (video.width(), video.height()),
         stride: video.stride() as u32,
     };
     let _ = init_tx.send(Ok((geometry, first)));
 
     let duration = video.duration();
+    let mut decoder = Some(video);
     let mut playing = false;
     let mut handled_sync = 0;
     let mut checked_at = Instant::now();
+    let mut used_at = Instant::now();
+    let mut retry_at = Instant::now();
     let mut stopped_at_time = 0.0;
 
     loop {
@@ -312,12 +371,57 @@ fn run_worker(
         };
         let wanted = wrap_loop_time(target, duration);
 
+        if advancing || sync.is_some() {
+            used_at = Instant::now();
+        } else if used_at.elapsed() > IDLE_DECODER && decoder.is_some() {
+            decoder = None;
+            playing = false;
+            // glibc keeps what mpv and its decoder freed unless asked to return it.
+            // SAFETY: `malloc_trim` may be called at any time from any thread.
+            unsafe { malloc_trim(0) };
+            #[cfg(test)]
+            {
+                shared.lock().closed = true;
+            }
+        }
+        if decoder.is_none() && (advancing || sync.is_some()) && retry_at <= Instant::now() {
+            match open(settings, shared) {
+                Ok((mut video, _)) => {
+                    // A pending sync request seeks and publishes below.
+                    if sync.is_none() {
+                        seek_and_wait(&mut video, wanted);
+                        shared.lock().latest_frame = grab(&mut video, shared);
+                    }
+                    decoder = Some(video);
+                    stopped_at_time = wanted;
+                    checked_at = Instant::now();
+                    #[cfg(test)]
+                    {
+                        shared.lock().closed = false;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot reopen a video texture");
+                    retry_at = Instant::now() + REOPEN_RETRY;
+                }
+            }
+        }
+        let Some(video) = decoder.as_mut() else {
+            // Keep the last frame, and do not leave the renderer waiting.
+            if let Some(request) = sync {
+                handled_sync = request;
+                shared.lock().completed_sync_seq = request;
+                shared.wake.notify_all();
+            }
+            continue;
+        };
+
         if let Some(request) = sync {
             video.set_paused(true);
             playing = false;
-            seek_and_wait(&mut video, wanted);
+            seek_and_wait(video, wanted);
             let _ = video.update();
-            let frame = grab(&mut video, shared);
+            let frame = grab(video, shared);
             handled_sync = request;
             stopped_at_time = wanted;
             checked_at = Instant::now();
@@ -359,7 +463,7 @@ fn run_worker(
 
         if (dirty || playing)
             && video.update()
-            && let Some(frame) = grab(&mut video, shared)
+            && let Some(frame) = grab(video, shared)
         {
             shared.lock().latest_frame = Some(frame);
         }
@@ -592,6 +696,40 @@ mod tests {
         for bytes in [&[0u8; 4][..], &[7u8; 4096][..], &playlist[..]] {
             assert!(VideoTexturePlayer::from_mp4_bytes(&gpu, bytes, 0, "bad", None).is_err());
         }
+    }
+
+    /// Needs the same fixture as below.
+    #[test]
+    fn reduces_the_frame_and_closes_and_reopens_an_idle_decoder() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/linux/media/loop-1080p.mp4"
+        );
+        let Ok(mp4) = std::fs::read(path) else {
+            eprintln!("SKIPPED: {path} is missing");
+            return;
+        };
+        let (Some(gpu), Ok(_)) = (headless(), library()) else {
+            eprintln!("SKIPPED: no GPU adapter or libmpv");
+            return;
+        };
+        let (player, texture) =
+            VideoTexturePlayer::from_mp4_bytes(&gpu, &mp4, 0, "idle", Some(640)).unwrap();
+        assert_eq!(texture.texture_size, (640, 360));
+        assert_eq!(texture.natural_size, (1920, 1080));
+        let first = read_back(&gpu, &texture);
+        let closed = || player.shared.lock().closed;
+        frame(&gpu, &player, &texture, 0.0);
+        thread::sleep(IDLE_DECODER + Duration::from_millis(500));
+        assert!(closed(), "the idle decoder was not closed");
+        // The clock moves again, far from where it stopped.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            frame(&gpu, &player, &texture, 3.0 + start.elapsed().as_secs_f32());
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(!closed(), "the decoder was not reopened");
+        assert!(difference(&first, &read_back(&gpu, &texture)) > 1.0);
     }
 
     /// Needs `tests/fixtures/linux/media/loop-1080p.mp4` (not committed) and `libmpv`.
