@@ -102,6 +102,7 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Try a NASA item, press Cancel while it downloads | Nothing changes; no files left |
 | Unplug a display during a try | Goes back and says the displays changed |
 | Plug the display back in | Each display shows its saved wallpaper |
+| Save a wallpaper for the default display only, unplug that display, plug it back in | The other display shows the wallpaper while it is away; afterwards only the default display does |
 | During a try: Apply another, next wallpaper, Stop, playlist due | The try ends as in the user guide; rotation waits |
 | Kill the tried wallpaper's `run-wallpaper` process | Old wallpapers back with a message |
 | Make the cache's `trial` folder read-only, try a Discover item | Error message; desktop unchanged |
@@ -121,4 +122,4 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Several real monitors, real hotplug | Not run (virtual displays only) |
 | Drag and drop from a file manager | Not run |
 | NVIDIA-only systems | Not run |
-| Try on desktop | Headless GNOME 50, virtual displays: go back, keep, timeout, cancel, restart, unplug, crash. Full disk, real monitors and Windows not run. |
+| Try on desktop | Headless GNOME 50, virtual displays: go back, keep, timeout, cancel, restart, unplug, crash, full disk. Real monitors and Windows not run. |

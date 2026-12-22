@@ -65,8 +65,8 @@ gnome-extensions enable frame-rust@zamiul-rashid.github.io
 
 ## The window
 
-- Tabs: **Installed** (your library), **Discover** (find wallpapers online), **Favorites** and
-  **YouTube**. On the right: **Import**, **Displays** and **Settings**.
+- Tabs: **Installed** (your library), **Discover** (find wallpapers online), **Favorites**,
+  **Music** and **YouTube**. On the right: **Import**, **Displays** and **Settings**.
 - Top buttons: Pause or Resume, Mute or Unmute, Reload and Next Wallpaper.
 - The box next to them shows what is playing, or **Worker error** if a wallpaper failed.
 
@@ -142,6 +142,24 @@ already there stays.
 frame-rust looks for Steam in the usual normal and Flatpak folders. If Wallpaper Engine is not
 found, set **Settings**, **Library & System**, **Wallpaper Engine assets folder**.
 
+### Workshop downloads without the Steam client
+
+If Wallpaper Engine is not installed in Steam, Discover can download Workshop items with Valve's
+separate program [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD). Your account has
+to own Wallpaper Engine.
+
+1. Install SteamCMD so that `steamcmd` or `steamcmd.sh` is on your `PATH`, or unpack it to
+   `~/steamcmd`.
+2. Open **Discover**, **Steam Workshop**, click an item and press **Sign in to Steam**. A terminal
+   window opens. Type your account name, and your password and Steam Guard code when SteamCMD asks.
+   frame-rust does not see them; it only keeps the account name.
+3. Press **Download** on an item.
+
+The items go to Steam's Workshop folder (`steamapps/workshop/content/431960`), which has to exist.
+This was tested with a stand-in program only, never with a real Steam account.
+
+### YouTube
+
 The **YouTube** tab downloads or streams a video with the separate program `yt-dlp`. YouTube
 changes often, and an old `yt-dlp` can fail. This tab has had little testing on Linux.
 
@@ -158,12 +176,13 @@ changes often, and an old `yt-dlp` can fail. This tab has had little testing on 
   display, whatever **Default display** is set to.
 
 The panel also has, depending on the wallpaper: **Wallpaper Audio** and **Volume**,
-**Alignment**, **Playback Speed**, **Playlist**, and the wallpaper's own **Properties**. Press
-**Apply Changes** after editing properties.
+**Alignment**, **Playback Speed**, **Playlist**, and the wallpaper's own **Properties**. A changed
+property is saved and shown at once; **Reset** brings the original values back.
 
 Right-click a wallpaper to add it to **Favorites** or a playlist, open its folder, or remove it.
 **Remove from Library** only forgets an imported item. **Delete from Disk** appears for downloaded
-and Free Catalog wallpapers and removes the files for good.
+and Free Catalog wallpapers, and for Workshop wallpapers in a copy outside Steam. It removes the
+files for good. Wallpapers in a real Steam library are left to Steam.
 
 ## Try on desktop
 
@@ -189,6 +208,16 @@ While you are trying a wallpaper:
 - Plugging in or unplugging a display ends the try and goes back.
 - Playlist rotation waits.
 - If you quit or the app crashes, the next start shows your saved wallpapers.
+
+## Music wallpaper
+
+The **Music** tab has a wallpaper that shows the track, cover and progress of your music player,
+with a visualizer. Press **Apply to Desktop** to use it on the default display.
+
+- Players are found through MPRIS, the standard Linux media interface. **App Filter** limits it
+  to **Spotify** or **Apple Music**, and **Ignore Web Browsers** skips browser tabs.
+- **Audio Visualizer** moves to the system sound. Off uses the least power.
+- Changes on this page are saved and shown at once.
 
 ## Displays page
 
