@@ -446,6 +446,7 @@
   "toast.imported": "{name} içe aktarıldı",
   "toast.importedCount": "{count} duvar kağıdı içe aktarıldı",
   "toast.importedFolder": "{name} klasörü içe aktarıldı",
+  "toast.importedFolderCount": "{name} klasörü eklendi ({count} duvar kağıdı)",
   "toast.installed": "{title} kitaplığa yüklendi",
   "toast.installedApplied": "{title} yüklendi ve uygulandı",
   "toast.installedLaunchFailed": "{title} yüklendi ancak başlatılamadı: {error}",
