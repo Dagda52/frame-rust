@@ -184,6 +184,7 @@ cmd_start() {
     rm -f "$RUNTIME/gnome-shell-disable-extensions"
     (
         cd "$DIR"
+        # shellcheck disable=SC2016  # expanded by the inner `sh`, on purpose
         setsid env -i PATH=/usr/bin:/bin HOME="$ENVDIR/home" XDG_CONFIG_HOME="$ENVDIR/config" \
             XDG_DATA_HOME="$ENVDIR/userdata" XDG_DATA_DIRS="$ENVDIR/data:/usr/share" \
             XDG_CACHE_HOME="$ENVDIR/cache" XDG_RUNTIME_DIR="$RUNTIME" GSETTINGS_BACKEND=memory \
