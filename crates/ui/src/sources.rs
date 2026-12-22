@@ -242,6 +242,7 @@ where
     let dir = root.join(&slug);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create download folder `{}`: {e}", dir.display()))?;
+    let _empty_folder = EmptyFolderGuard(dir.clone());
 
     on_progress(ExternalDownloadProgress {
         id: item.id.clone(),
@@ -318,6 +319,10 @@ where
             let _ = fs::remove_file(&tmp_path);
             return Err("The server did not send a video file".to_string());
         }
+        if !is_media_file(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("The server did not send a picture or video".to_string());
+        }
         fs::rename(&tmp_path, &media_path).map_err(|e| format!("Failed to save download: {e}"))?;
     }
 
@@ -339,7 +344,9 @@ where
         let p_path = dir.join(&p_name);
         if !p_path.is_file() {
             let tmp = dir.join(format!("{p_name}.tmp"));
-            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024, cancel).is_ok() {
+            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024, cancel).is_ok()
+                && is_media_file(&tmp)
+            {
                 let _ = fs::rename(&tmp, &p_path);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -389,6 +396,28 @@ where
         .map_err(|e| format!("Failed to write project.json: {e}"))?;
 
     Ok(dir)
+}
+
+/// Removes a download folder that is still empty when the download ends.
+struct EmptyFolderGuard(PathBuf);
+
+impl Drop for EmptyFolderGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Whether the file can be a picture or video: not empty and not the start of a web page or JSON,
+/// which a server or sign-in portal can send with a 200 status.
+fn is_media_file(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head))
+        .is_ok()
+        && head
+            .trim_ascii_start()
+            .first()
+            .is_some_and(|b| !matches!(b, b'<' | b'{'))
 }
 
 /// Whether the file starts like an MP4 (`ftyp` box) or a WebM (EBML header).
@@ -1949,6 +1978,29 @@ mod tests {
         assert_eq!(pagination_base(html).as_deref(), Some("/tag:naruto-art/"));
         assert_eq!(pagination_max_page(html, "/tag:naruto-art/"), 7);
         assert_eq!(pagination_max_page(html, "/live-wallpapers/page/"), 147);
+    }
+
+    #[test]
+    fn a_web_page_or_an_empty_answer_is_not_a_wallpaper() {
+        let dir = std::env::temp_dir().join(format!("frame-ui-media-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a");
+        for (bytes, media) in [
+            (&b""[..], false),
+            (&b"  \r\n<!DOCTYPE html><html>"[..], false),
+            (&b"{\"error\":1}"[..], false),
+            (&b"\xFF\xD8\xFF\xE0"[..], true),
+            (&b"OggS\0"[..], true),
+            (&b"\0\0\0\x18ftypmp42"[..], true),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(is_media_file(&path), media, "{bytes:?}");
+        }
+        drop(EmptyFolderGuard(dir.clone()));
+        assert!(path.is_file());
+        fs::remove_file(&path).unwrap();
+        drop(EmptyFolderGuard(dir.clone()));
+        assert!(!dir.exists());
     }
 
     #[test]
