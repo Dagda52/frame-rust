@@ -3324,6 +3324,7 @@ impl SceneRenderer {
                 if let Some(tex_ref) = tex_slot {
                     if slot_idx == 0
                         && !is_compose
+                        && spritesheet_combo_enabled(&mat_pass.combos, &user_props)
                         && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
                         && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
                         && let Some(sheet) = parsed_tex.spritesheet.as_ref()
@@ -7913,6 +7914,7 @@ fn load_dynamic_asset_template(
     for (slot_idx, tex_slot) in mat_pass.textures.iter().enumerate() {
         if let Some(tex_ref) = tex_slot {
             if slot_idx == 0
+                && spritesheet_combo_enabled(&mat_pass.combos, user_props)
                 && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
                 && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
                 && let Some(sheet) = parsed_tex.spritesheet.as_ref()
@@ -11905,6 +11907,17 @@ fn resolve_maybe_dynamic(val: &Value, user_props: &BTreeMap<String, Value>) -> V
     val.clone()
 }
 
+/// Whether a material opts into `TEXS` frame animation. A `.tex` can carry a leftover frame table
+/// while its material draws the whole image, so the table alone must not start an animation.
+fn spritesheet_combo_enabled(
+    combos: &BTreeMap<String, Value>,
+    user_props: &BTreeMap<String, Value>,
+) -> bool {
+    combos.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("SPRITESHEET") && json_to_combo_i64(v, user_props) != 0
+    })
+}
+
 fn json_to_combo_i64(val: &Value, user_props: &BTreeMap<String, Value>) -> i64 {
     let resolved = resolve_maybe_dynamic(val, user_props);
     match resolved {
@@ -12920,6 +12933,19 @@ void main() {
             constants.get("tint2").and_then(Value::as_str),
             Some("0.1 0.05 0.0")
         );
+    }
+
+    #[test]
+    fn spritesheet_animation_requires_material_combo() {
+        let props = BTreeMap::new();
+        let on = |k: &str, v: i64| {
+            spritesheet_combo_enabled(&BTreeMap::from([(k.to_string(), Value::from(v))]), &props)
+        };
+        assert!(on("SPRITESHEET", 1));
+        assert!(on("spritesheet", 1));
+        assert!(!on("SPRITESHEET", 0));
+        assert!(!on("VERSION", 2));
+        assert!(!spritesheet_combo_enabled(&BTreeMap::new(), &props));
     }
 
     #[test]
