@@ -1470,8 +1470,7 @@ impl UiApp {
             self.assignments.waiting = true;
             self.sync_tray_tooltip();
             self.push_state_to_ui(None);
-        } else if notice.state == SetupState::Ready && std::mem::take(&mut self.assignments.waiting)
-        {
+        } else if notice.state.shows_wallpapers() && std::mem::take(&mut self.assignments.waiting) {
             self.try_auto_resume();
             self.sync_tray_tooltip();
             self.push_state_to_ui(None);
@@ -1538,7 +1537,7 @@ impl UiApp {
         if self
             .setup
             .as_ref()
-            .is_some_and(|s| s.notice().state != crate::linux::setup::SetupState::Ready)
+            .is_some_and(|s| !s.notice().state.shows_wallpapers())
         {
             self.assignments.waiting = true;
             return true;
