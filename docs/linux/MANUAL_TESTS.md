@@ -122,3 +122,7 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Drag and drop from a file manager | Not run |
 | NVIDIA-only systems | Not run |
 | Try on desktop | Headless GNOME 50, virtual displays: go back, keep, timeout, cancel, restart, unplug, crash. Full disk, real monitors and Windows not run. |
+
+## Videos inside scenes
+
+Build the test scenes with `ffmpeg`-cut clips packed into `.tex` (`TEXB0004`) files. Check that the video moves; that a stacked transparent video costs no decoding after 2 s (one decoder thread set in `top -H`); and that after covering the wallpaper with a fullscreen window and uncovering it, the video resumes.

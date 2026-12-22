@@ -10,8 +10,13 @@ impl VideoTexturePlayer {
         _mp4_bytes: &[u8],
         _flags_raw: u32,
         _label: &str,
+        _max_dim: Option<u32>,
     ) -> Result<(Self, GpuTexture), String> {
         Err("embedded MP4 video textures are unsupported on this platform".into())
+    }
+
+    pub fn has_started(&self) -> bool {
+        match *self {}
     }
 
     pub fn request_time(&self, _time_sec: f32) {

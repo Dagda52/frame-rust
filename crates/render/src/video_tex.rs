@@ -6,19 +6,22 @@
 //! - Unlocks true GPU hardware H.264/HEVC video decoding (AMD VCN / Intel QSV / NVIDIA NVDEC).
 //! - Decodes directly to native `MFVideoFormat_NV12` (skipping MF's slow CPU color-space DSP
 //!   and cutting upload bandwidth by 2.67×), with a tiny GPU `NV12 -> RGBA8` render pass.
+//! - Decodes on the GPU that draws the wallpaper and shares each frame with it, so frames never
+//!   travel through system memory. Reading them back is only the fallback.
 //! - Falls back gracefully to CPU `NV12` or `MFVideoFormat_RGB32` if hardware DXVA is unavailable.
 //! - Stays timestamp-locked to `time_sec % duration` across multiple simultaneous 4K video layers
 //!   without ever blocking the main render thread (and supports deterministic parallel seeks for
 //!   offline single-frame renders like `frame-tools render-scene --time T`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
@@ -40,12 +43,15 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_NV12, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IStream, STREAM_SEEK_SET,
+};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{GUID, Interface};
 
 use crate::GpuContext;
-use crate::texture::GpuTexture;
+use crate::texture::{GpuTexture, reduced_size};
+use crate::video_share::{ShareTarget, Shared, SharedFrame, SharedPool};
 
 /// Fullscreen triangle shader converting BT.709 `NV12` (`Y: R8Unorm`, `UV: Rg8Unorm`) -> `Rgba8Unorm`.
 const NV12_TO_RGBA_WGSL: &str = r#"
@@ -70,8 +76,21 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(y_tex, lin_sampler, in.uv).r;
-    let uv_raw = textureSample(uv_tex, lin_sampler, in.uv).rg;
+    // When the target is smaller than the video, spread four samples over the source pixels each
+    // target pixel covers. At the same size all four land on the pixel itself.
+    let size = vec2<f32>(textureDimensions(y_tex));
+    let covered = max(vec2<f32>(dpdx(in.uv.x), dpdy(in.uv.y)) * size, vec2<f32>(1.0));
+    let o = (covered - 1.0) * 0.25 / size;
+    let a = in.uv - o;
+    let b_ = in.uv + o;
+    let y_raw = 0.25 * (textureSample(y_tex, lin_sampler, a).r
+        + textureSample(y_tex, lin_sampler, vec2<f32>(b_.x, a.y)).r
+        + textureSample(y_tex, lin_sampler, vec2<f32>(a.x, b_.y)).r
+        + textureSample(y_tex, lin_sampler, b_).r);
+    let uv_raw = 0.25 * (textureSample(uv_tex, lin_sampler, a).rg
+        + textureSample(uv_tex, lin_sampler, vec2<f32>(b_.x, a.y)).rg
+        + textureSample(uv_tex, lin_sampler, vec2<f32>(a.x, b_.y)).rg
+        + textureSample(uv_tex, lin_sampler, b_).rg);
     // BT.709 limited-range studio YCbCr (standard for HD/4K H.264/HEVC).
     let y = max(y_raw - (16.0 / 255.0), 0.0) * 1.16438356;
     let u = uv_raw.x - 0.5;
@@ -82,6 +101,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(r, g, b, 1.0);
 }
 "#;
+
+/// How long a video can go unwatched before its decoder is closed.
+const IDLE_DECODER: Duration = Duration::from_secs(2);
 
 /// RAII guard for COM + Media Foundation lifetime on a decode worker thread.
 struct MfLifetimeGuard {
@@ -128,6 +150,10 @@ enum PixelFormat {
 }
 
 enum DecodedFrame {
+    /// Nothing allocated yet.
+    Empty,
+    /// Still in GPU memory.
+    Shared(SharedFrame),
     Nv12 {
         y: Vec<u8>,
         uv: Vec<u8>,
@@ -139,6 +165,13 @@ enum DecodedFrame {
     },
 }
 
+impl DecodedFrame {
+    /// Whether this owns buffers worth reusing.
+    const fn is_reusable(&self) -> bool {
+        matches!(self, Self::Nv12 { .. } | Self::Rgba { .. })
+    }
+}
+
 struct SharedDecodeSlot {
     target_time_sec: f64,
     sync_request_seq: u64,
@@ -148,13 +181,21 @@ struct SharedDecodeSlot {
     stop: bool,
 }
 
-struct Nv12GpuBlitter {
+/// Textures CPU frames are uploaded to.
+struct CpuPlanes {
     y_tex: wgpu::Texture,
     uv_tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+struct Nv12GpuBlitter {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     width: u32,
     height: u32,
+    /// Created by the first frame that arrives through system memory.
+    cpu_planes: RefCell<Option<CpuPlanes>>,
 }
 
 impl Nv12GpuBlitter {
@@ -162,41 +203,6 @@ impl Nv12GpuBlitter {
         let device = gpu.device();
         let w = width.max(2);
         let h = height.max(2);
-        let uv_w = w.div_ceil(2);
-        let uv_h = h.div_ceil(2);
-
-        let y_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vidtex-nv12-y"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vidtex-nv12-uv"),
-            size: wgpu::Extent3d {
-                width: uv_w,
-                height: uv_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vidtex-nv12-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -238,25 +244,6 @@ impl Nv12GpuBlitter {
                 },
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vidtex-nv12-bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vidtex-nv12-shader"),
             source: wgpu::ShaderSource::Wgsl(NV12_TO_RGBA_WGSL.into()),
@@ -293,12 +280,80 @@ impl Nv12GpuBlitter {
         });
 
         Self {
-            y_tex,
-            uv_tex,
-            bind_group,
+            layout: bgl,
+            sampler,
             pipeline,
             width: w,
             height: h,
+            cpu_planes: RefCell::new(None),
+        }
+    }
+
+    fn bind(
+        &self,
+        gpu: &GpuContext,
+        y: &wgpu::TextureView,
+        uv: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vidtex-nv12-bg"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    fn create_cpu_planes(&self, gpu: &GpuContext) -> CpuPlanes {
+        let plane = |label, format, width, height| {
+            gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let y_tex = plane(
+            "vidtex-nv12-y",
+            wgpu::TextureFormat::R8Unorm,
+            self.width,
+            self.height,
+        );
+        let uv_tex = plane(
+            "vidtex-nv12-uv",
+            wgpu::TextureFormat::Rg8Unorm,
+            self.width.div_ceil(2),
+            self.height.div_ceil(2),
+        );
+        let bind_group = self.bind(
+            gpu,
+            &y_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            &uv_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        CpuPlanes {
+            y_tex,
+            uv_tex,
+            bind_group,
         }
     }
 
@@ -319,9 +374,11 @@ impl Nv12GpuBlitter {
         if y.len() < y_need || uv.len() < uv_need {
             return;
         }
+        let mut planes = self.cpu_planes.borrow_mut();
+        let planes = planes.get_or_insert_with(|| self.create_cpu_planes(gpu));
         gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.y_tex,
+                texture: &planes.y_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -340,7 +397,7 @@ impl Nv12GpuBlitter {
         );
         gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.uv_tex,
+                texture: &planes.uv_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -357,6 +414,15 @@ impl Nv12GpuBlitter {
                 depth_or_array_layers: 1,
             },
         );
+        self.draw(encoder, target, &planes.bind_group);
+    }
+
+    fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &GpuTexture,
+        bind_group: &wgpu::BindGroup,
+    ) {
         // SAFETY: Fullscreen triangle covers 100% of `target.view` with `BlendState::REPLACE`.
         let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -376,7 +442,7 @@ impl Nv12GpuBlitter {
             multiview_mask: None,
         });
         rpass.set_pipeline(&self.pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
+        rpass.set_bind_group(0, bind_group, &[]);
         rpass.draw(0..3, 0..1);
     }
 }
@@ -412,12 +478,14 @@ impl Drop for VideoTexturePlayer {
 
 impl VideoTexturePlayer {
     /// Spawns a background Media Foundation decoder over `mp4_bytes`, decodes the initial frame,
-    /// and uploads it into a newly created [`GpuTexture`] ready for rendering.
+    /// and uploads it into a newly created [`GpuTexture`] ready for rendering. The texture is
+    /// reduced to `max_dim` on its longest side, like still images.
     pub fn from_mp4_bytes(
         gpu: &GpuContext,
         mp4_bytes: &[u8],
         flags_raw: u32,
         label: &str,
+        max_dim: Option<u32>,
     ) -> Result<(Self, GpuTexture), String> {
         if mp4_bytes.len() < 16 {
             return Err("MP4 buffer too small".to_string());
@@ -439,10 +507,12 @@ impl VideoTexturePlayer {
             Result<(u32, u32, PixelFormat, DecodedFrame), String>,
         >(1);
         let worker_shared = Arc::clone(&shared);
+        let share_target = ShareTarget::new(gpu);
+        let output_dim = max_dim;
         let worker = thread::Builder::new()
             .name("frame-vidtex-dec".to_string())
             .spawn(move || {
-                run_decode_worker(owned_mp4, worker_shared, init_tx);
+                run_decode_worker(owned_mp4, share_target, output_dim, worker_shared, init_tx);
             })
             .map_err(|e| format!("spawn video texture decode thread failed: {e}"))?;
 
@@ -457,7 +527,9 @@ impl VideoTexturePlayer {
             }
         };
 
-        let gpu_tex = GpuTexture::video_target(gpu, width, height, flags_raw, label);
+        // RGB frames are copied as they are, so they need a target of the same size.
+        let max_dim = max_dim.filter(|_| pix_fmt == PixelFormat::Nv12);
+        let gpu_tex = GpuTexture::video_target(gpu, width, height, flags_raw, label, max_dim);
         let nv12_blitter = if pix_fmt == PixelFormat::Nv12 {
             Some(Nv12GpuBlitter::new(gpu, width, height))
         } else {
@@ -496,6 +568,12 @@ impl VideoTexturePlayer {
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Whether [`Self::request_time`] was called before.
+    #[must_use]
+    pub const fn has_started(&self) -> bool {
+        self.has_presented_frame.get()
     }
 
     /// Wakes this video's background worker with the latest `time_sec` (non-blocking) so
@@ -567,7 +645,15 @@ impl VideoTexturePlayer {
         target: &GpuTexture,
         frame: DecodedFrame,
     ) {
+        let frame = match frame {
+            DecodedFrame::Shared(shared) => {
+                copy_shared_frame(encoder, target, shared);
+                return;
+            }
+            other => other,
+        };
         match &frame {
+            DecodedFrame::Empty | DecodedFrame::Shared(_) => return,
             DecodedFrame::Nv12 { y, uv } => {
                 if let Some(blitter) = &self.nv12_blitter {
                     blitter.upload_and_blit(gpu, encoder, target, y, uv);
@@ -612,6 +698,26 @@ impl VideoTexturePlayer {
     }
 }
 
+/// Copies a frame the decoder left in GPU memory; it already has the size of `target`.
+fn copy_shared_frame(encoder: &mut wgpu::CommandEncoder, target: &GpuTexture, frame: SharedFrame) {
+    encoder.copy_texture_to_texture(
+        frame.texture.as_image_copy(),
+        target.texture.as_image_copy(),
+        target.texture.size(),
+    );
+    // D3D11 expects the texture back in the COMMON state, which `wgpu` calls PRESENT.
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture: &frame.texture,
+            selector: None,
+            state: wgpu::TextureUses::PRESENT,
+        }),
+    );
+    // The decoder may write to this slot again once the GPU is done reading it.
+    encoder.on_submitted_work_done(move || drop(frame));
+}
+
 struct D3d11HwDecode {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -620,15 +726,23 @@ struct D3d11HwDecode {
 }
 
 impl D3d11HwDecode {
-    fn try_create() -> Option<(Self, IMFDXGIDeviceManager)> {
+    /// Uses the adapter that draws the wallpaper when it is known. The system default can be
+    /// another GPU, and then every frame has to cross between the two.
+    fn try_create(target: Option<&ShareTarget>) -> Option<(Self, IMFDXGIDeviceManager)> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let adapter = target.and_then(ShareTarget::adapter);
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: Creates a hardware D3D11 device with video decode support for DXVA.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_ref(),
+                driver_type,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&levels),
@@ -669,6 +783,23 @@ impl D3d11HwDecode {
         ))
     }
 
+    /// Decoder texture and subresource behind an `IMFDXGIBuffer`.
+    fn surface(dxgi_buf: &IMFDXGIBuffer) -> Option<(ID3D11Texture2D, u32)> {
+        let mut raw_tex: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: Queries the underlying D3D11 NV12 `ID3D11Texture2D` from `IMFDXGIBuffer`;
+        // on `Ok`, `raw_tex` holds an owned COM reference transferred into `ID3D11Texture2D::from_raw`.
+        if unsafe { dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex) }.is_err()
+            || raw_tex.is_null()
+        {
+            return None;
+        }
+        // SAFETY: `GetResource` succeeded with `ID3D11Texture2D::IID` and returned a non-null owned COM pointer.
+        let gpu_tex = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+        // SAFETY: Valid `IMFDXGIBuffer` subresource index.
+        let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+        Some((gpu_tex, subresource))
+    }
+
     /// Reads a GPU-decoded NV12 `IMFDXGIBuffer` via a reusable D3D11 staging texture.
     fn copy_dxgi_nv12(
         &mut self,
@@ -678,19 +809,9 @@ impl D3d11HwDecode {
         dst_y: &mut [u8],
         dst_uv: &mut [u8],
     ) -> bool {
-        let mut raw_tex: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: Queries the underlying D3D11 NV12 `ID3D11Texture2D` from `IMFDXGIBuffer`;
-        // on `Ok`, `raw_tex` holds an owned COM reference transferred into `ID3D11Texture2D::from_raw`.
-        if unsafe { dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex) }.is_err()
-            || raw_tex.is_null()
-        {
+        let Some((gpu_tex, subresource)) = Self::surface(dxgi_buf) else {
             return false;
-        }
-        // SAFETY: `GetResource` succeeded with `ID3D11Texture2D::IID` and returned a non-null owned COM pointer.
-        let gpu_tex = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
-        // SAFETY: Valid `IMFDXGIBuffer` subresource index.
-        let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
-
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: Queries dimensions and format of the hardware-decoded surface.
         unsafe {
@@ -776,6 +897,8 @@ impl D3d11HwDecode {
 
 struct MfStream {
     reader: IMFSourceReader,
+    /// Frames shared with the renderer; `None` once sharing turns out not to work.
+    pool: Option<SharedPool>,
     d3d11: Option<D3d11HwDecode>,
     pix_fmt: PixelFormat,
     width: u32,
@@ -784,20 +907,52 @@ struct MfStream {
     frame_duration: f64,
     duration_sec: f64,
     last_pts_sec: f64,
-    // Dropped last so `IMFSourceReader` & `D3d11HwDecode` release before `MFShutdown`.
+}
+
+/// The MP4 file in memory, from which the decoder can be opened again.
+struct Mp4Source {
+    stream: IStream,
+    target: Option<ShareTarget>,
+    max_dim: Option<u32>,
     _mf: MfLifetimeGuard,
 }
 
-impl MfStream {
-    fn open(mp4_bytes: &[u8]) -> Result<Self, String> {
+impl Mp4Source {
+    fn new(
+        mp4_bytes: &[u8],
+        target: Option<ShareTarget>,
+        max_dim: Option<u32>,
+    ) -> Result<Self, String> {
         let mf = MfLifetimeGuard::init()?;
-
         // SAFETY: `SHCreateMemStream` copies `mp4_bytes` into a COM-refcounted memory `IStream`.
-        let istream = unsafe { SHCreateMemStream(Some(mp4_bytes)) }
+        let stream = unsafe { SHCreateMemStream(Some(mp4_bytes)) }
             .ok_or_else(|| "SHCreateMemStream returned null".to_string())?;
-        // SAFETY: `istream` is a valid COM `IStream`.
-        let byte_stream = unsafe { MFCreateMFByteStreamOnStream(&istream) }
-            .map_err(|e| format!("MFCreateMFByteStreamOnStream failed: {e}"))?;
+        Ok(Self {
+            stream,
+            target,
+            max_dim,
+            _mf: mf,
+        })
+    }
+}
+
+impl MfStream {
+    fn open(source: &Mp4Source) -> Result<Self, String> {
+        let Mp4Source {
+            stream,
+            target,
+            max_dim,
+            ..
+        } = source;
+        let (target, max_dim) = (target.clone(), *max_dim);
+        // SAFETY: `stream` is a valid COM `IStream`; an earlier decoder may have left it at the end.
+        let byte_stream = unsafe {
+            stream
+                .Seek(0, STREAM_SEEK_SET, None)
+                .map_err(|e| format!("rewinding the video failed: {e}"))?;
+            MFCreateMFByteStreamOnStream(stream)
+        }
+        .map_err(|e| format!("MFCreateMFByteStreamOnStream failed: {e}"))?;
 
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
@@ -805,7 +960,7 @@ impl MfStream {
         // 2. Fallback: CPU Media Foundation -> native NV12 (still skips RGB32 color converter).
         // 3. Last resort: CPU Media Foundation + video processing -> RGB32.
         let mut d3d11_opt: Option<D3d11HwDecode> = None;
-        let (reader, pix_fmt) = if let Some((hw, mgr)) = D3d11HwDecode::try_create()
+        let (reader, pix_fmt) = if let Some((hw, mgr)) = D3d11HwDecode::try_create(target.as_ref())
             && let Ok(r) = create_reader_with_format(
                 &byte_stream,
                 stream_idx,
@@ -864,8 +1019,14 @@ impl MfStream {
 
         let duration_sec = query_duration_sec(&reader).unwrap_or(0.0);
 
+        let pool = d3d11_opt.as_ref().zip(target).and_then(|(hw, t)| {
+            let output = reduced_size(width, height, max_dim);
+            SharedPool::new(t, &hw.device, &hw.context, (width, height), output)
+        });
+
         Ok(Self {
             reader,
+            pool,
             d3d11: d3d11_opt,
             pix_fmt,
             width,
@@ -874,7 +1035,6 @@ impl MfStream {
             frame_duration,
             duration_sec,
             last_pts_sec: -1.0,
-            _mf: mf,
         })
     }
 
@@ -989,6 +1149,27 @@ impl MfStream {
             return false;
         };
         self.last_pts_sec = last_valid_pts;
+        if let Some(pool) = &mut self.pool {
+            // SAFETY: `sample` is a valid COM `IMFSample` returned by `ReadSample`.
+            let surface = unsafe { sample.GetBufferByIndex(0) }
+                .and_then(|b| b.cast::<IMFDXGIBuffer>())
+                .ok()
+                .and_then(|b| D3d11HwDecode::surface(&b));
+            match surface.map(|(tex, sub)| pool.share(&tex, sub)) {
+                Some(Shared::Frame(frame)) => {
+                    *dst = DecodedFrame::Shared(frame);
+                    return true;
+                }
+                Some(Shared::Full) => return false,
+                Some(Shared::Unsupported) | None => {
+                    tracing::info!("video frames cannot be shared with the renderer; copying them");
+                    self.pool = None;
+                }
+            }
+        }
+        if !dst.is_reusable() {
+            *dst = self.alloc_frame();
+        }
         extract_sample_pixels(
             &sample,
             self.d3d11.as_mut(),
@@ -1068,21 +1249,28 @@ fn query_duration_sec(reader: &IMFSourceReader) -> Option<f64> {
 
 fn run_decode_worker(
     mp4_bytes: Vec<u8>,
+    share_target: Option<ShareTarget>,
+    max_dim: Option<u32>,
     shared: Arc<(Mutex<SharedDecodeSlot>, Condvar)>,
     init_tx: std::sync::mpsc::SyncSender<Result<(u32, u32, PixelFormat, DecodedFrame), String>>,
 ) {
-    let mut stream = match MfStream::open(&mp4_bytes) {
-        Ok(s) => s,
+    let opened = Mp4Source::new(&mp4_bytes, share_target, max_dim)
+        .and_then(|source| MfStream::open(&source).map(|stream| (source, stream)));
+    // `SHCreateMemStream` made its own copy.
+    drop(mp4_bytes);
+    // `decoder` is declared after `source` so it is released before `MFShutdown`.
+    let (source, mut stream) = match opened {
+        Ok(v) => v,
         Err(e) => {
             let _ = init_tx.send(Err(e));
             return;
         }
     };
-    // Free raw MP4 copy once `SHCreateMemStream` has copied it inside `MfStream::open`.
-    drop(mp4_bytes);
 
-    let mut first_frame = stream.alloc_frame();
+    let mut first_frame = DecodedFrame::Empty;
     let _ = stream.decode_at_or_after(0.0, 12, &mut first_frame);
+    // The renderer builds its target and blitter for this format.
+    let pix_fmt = stream.pix_fmt;
     let _ = init_tx.send(Ok((
         stream.width,
         stream.height,
@@ -1091,7 +1279,10 @@ fn run_decode_worker(
     )));
 
     let mut last_handled_sync = 0u64;
-    let mut next_target_wake = stream.frame_duration;
+    let frame_duration = stream.frame_duration;
+    let mut next_target_wake = frame_duration;
+    let mut decoder = Some(stream);
+    let mut last_used = Instant::now();
 
     loop {
         let (target_time, pending_sync, recycled) = {
@@ -1105,7 +1296,7 @@ fn run_decode_worker(
                 }
                 let need_sync = slot.sync_request_seq != last_handled_sync;
                 let time_advanced = slot.target_time_sec + 1e-4 >= next_target_wake
-                    || slot.target_time_sec + stream.frame_duration * 2.0 < next_target_wake;
+                    || slot.target_time_sec + frame_duration * 2.0 < next_target_wake;
                 if need_sync || time_advanced {
                     let rec = slot.recycle_frame.take();
                     break (
@@ -1119,14 +1310,40 @@ fn run_decode_worker(
                     .wait_timeout(slot, Duration::from_millis(250))
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot = guard;
+                // Nobody is watching: free the decoder, which holds hundreds of MB for a 4K video.
+                if last_used.elapsed() > IDLE_DECODER {
+                    decoder = None;
+                }
             }
         };
+        last_used = Instant::now();
+        if decoder.is_none() {
+            decoder = MfStream::open(&source)
+                .inspect_err(|e| tracing::warn!("reopening a video texture failed: {e}"))
+                .ok()
+                // Another format does not fit the target; the last frame stays instead.
+                .filter(|reopened| reopened.pix_fmt == pix_fmt);
+        }
+        let Some(stream) = decoder.as_mut() else {
+            next_target_wake = target_time + 1.0;
+            // Answer a pending seek, or the loop would retry without waiting.
+            if let Some(seq) = pending_sync {
+                last_handled_sync = seq;
+                shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .completed_sync_seq = seq;
+                shared.1.notify_all();
+            }
+            continue;
+        };
 
-        let mut frame = recycled.unwrap_or_else(|| stream.alloc_frame());
+        let mut frame = recycled.unwrap_or(DecodedFrame::Empty);
         // Offline single-frame seeks can span a full 250-frame H.264 GOP; live playback steps <= 30.
         let max_steps = if pending_sync.is_some() { 300 } else { 30 };
         let ok = stream.decode_at_or_after(target_time, max_steps, &mut frame);
-        next_target_wake = target_time + stream.frame_duration * 0.9;
+        next_target_wake = target_time + frame_duration * 0.9;
 
         let mut slot = shared
             .0
@@ -1134,11 +1351,12 @@ fn run_decode_worker(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ok {
             if let Some(old) = slot.latest_frame.replace(frame)
+                && old.is_reusable()
                 && slot.recycle_frame.is_none()
             {
                 slot.recycle_frame = Some(old);
             }
-        } else if slot.recycle_frame.is_none() {
+        } else if frame.is_reusable() && slot.recycle_frame.is_none() {
             slot.recycle_frame = Some(frame);
         }
         if let Some(seq) = pending_sync {
