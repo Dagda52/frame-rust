@@ -771,6 +771,22 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts the "mute when another app plays audio" monitor, exempting apps the user gave a
+/// `Keep Running` rule.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn start_other_audio_monitor() -> frame_audio::OtherAudioMonitor {
+    let settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let exempt = settings
+        .app_rules
+        .into_iter()
+        .filter(|r| r.action == frame_scene::AppRuleAction::KeepRunning)
+        .map(|r| r.exe_name)
+        .collect();
+    frame_audio::OtherAudioMonitor::start_ignoring(exempt)
+}
+
 /// Monitors owed one frame even while paused: all of them at the start and after every monitor
 /// change, because a new or resized Wayland surface shows nothing (or a stale picture) until it
 /// is painted. Always empty on Windows, where the runners behave as before.
@@ -1064,7 +1080,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut first_frame = linux::FirstFrameGate::new(ready_event.clone(), &media_path);
     frame_desktop_host::lower_process_priority_below_normal();
 
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1263,7 +1279,7 @@ fn run_media_with_builtin_webview(
     frame_desktop_host::lower_process_priority_below_normal();
 
     let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
-        .then(OtherAudioMonitor::start);
+        .then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();

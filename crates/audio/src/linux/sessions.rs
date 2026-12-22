@@ -55,6 +55,12 @@ impl OtherAudioMonitor {
         }
     }
 
+    /// Same as [`Self::start`]; the `ignored` programs are not looked at yet.
+    #[must_use]
+    pub fn start_ignoring(_ignored: Vec<String>) -> Self {
+        Self::start()
+    }
+
     /// Returns `true` if another process is currently outputting audible audio.
     #[must_use]
     pub fn is_other_app_playing(&self) -> bool {

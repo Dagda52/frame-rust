@@ -527,7 +527,7 @@ fn run_web_event_loop(
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
     let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
     let mut sent_silent_audio = true;
