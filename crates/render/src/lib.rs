@@ -16,6 +16,8 @@ pub mod scene_renderer;
 pub mod text;
 pub mod texture;
 pub mod timeline;
+#[cfg(windows)]
+mod video_share;
 #[cfg_attr(not(windows), path = "video_tex_unsupported.rs")]
 pub mod video_tex;
 pub mod we_shader;
