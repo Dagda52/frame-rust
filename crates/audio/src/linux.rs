@@ -44,6 +44,12 @@ impl OtherAudioMonitor {
         Self
     }
 
+    /// Same placeholder as [`Self::start`]; there is nothing to ignore yet.
+    #[must_use]
+    pub fn start_ignoring(_ignored: Vec<String>) -> Self {
+        Self::start()
+    }
+
     /// Always returns `false`.
     #[must_use]
     pub fn is_other_app_playing(&self) -> bool {

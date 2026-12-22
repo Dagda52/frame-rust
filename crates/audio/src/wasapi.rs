@@ -20,7 +20,10 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::{GUID, Interface};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::{GUID, Interface, Owned, PWSTR};
 
 use crate::fft::{AudioSpectrumSnapshot, SpectrumAnalyzer};
 
@@ -582,6 +585,17 @@ impl OtherAudioMonitor {
     /// dedicated MTA COM thread (`~0.0%` CPU, safe alongside STA WebView2 threads).
     #[must_use]
     pub fn start() -> Self {
+        Self::start_ignoring(Vec::new())
+    }
+
+    /// Like [`Self::start`], but sound from the `ignored` executables (e.g. `"signalrgb.exe"`)
+    /// never counts as another app playing.
+    ///
+    /// Apps that capture the output through WASAPI loopback (RGB sync, Bluetooth streamers) own a
+    /// session whose meter mirrors the whole mix, wallpaper included. Without an exemption the
+    /// wallpaper hears itself through them and keeps muting and unmuting.
+    #[must_use]
+    pub fn start_ignoring(ignored: Vec<String>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let other_playing = Arc::new(AtomicBool::new(false));
@@ -589,10 +603,20 @@ impl OtherAudioMonitor {
         let wake_bg = Arc::clone(&wake);
         let playing_bg = Arc::clone(&other_playing);
         let current_pid = std::process::id();
+        // Workers on other monitors are this same executable: two wallpapers with sound must not
+        // mute each other.
+        let mut ignored = ignored;
+        ignored.extend(
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| Some(p.file_name()?.to_str()?.to_string())),
+        );
 
         let thread = thread::Builder::new()
             .name("frame-audio-session-watch".to_string())
-            .spawn(move || other_audio_thread_main(stop_bg, wake_bg, playing_bg, current_pid))
+            .spawn(move || {
+                other_audio_thread_main(stop_bg, wake_bg, playing_bg, current_pid, &ignored);
+            })
             .ok();
 
         Self {
@@ -633,19 +657,45 @@ fn other_audio_thread_main(
     wake: Arc<(Mutex<()>, Condvar)>,
     other_playing: Arc<AtomicBool>,
     current_pid: u32,
+    ignored: &[String],
 ) {
     let Ok(_com) = ComApartmentGuard::init_mta() else {
         return;
     };
 
     while !stop.load(Ordering::Acquire) {
-        let active = poll_other_audio_sessions(current_pid).unwrap_or(false);
+        let active = poll_other_audio_sessions(current_pid, ignored).unwrap_or(false);
         other_playing.store(active, Ordering::Release);
         wait_for_wake(&wake, Duration::from_millis(750));
     }
 }
 
-fn poll_other_audio_sessions(current_pid: u32) -> Result<bool, String> {
+/// `.exe` basename of a running process, if it can be queried.
+fn process_exe_name(pid: u32) -> Option<String> {
+    // SAFETY: `OpenProcess` returns an owned handle that `Owned` closes on drop.
+    let process =
+        unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `process` is a live handle and `len` holds the capacity of `buf` in UTF-16 units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            *process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit('\\').next().map(ToString::to_string)
+}
+
+fn is_ignored_exe(exe: &str, ignored: &[String]) -> bool {
+    ignored.iter().any(|name| name.eq_ignore_ascii_case(exe))
+}
+
+fn poll_other_audio_sessions(current_pid: u32, ignored: &[String]) -> Result<bool, String> {
     // SAFETY: COM is initialized in MTA on this worker thread via `ComApartmentGuard`.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -692,10 +742,11 @@ fn poll_other_audio_sessions(current_pid: u32) -> Result<bool, String> {
         if let Ok(meter) = ctrl2.cast::<IAudioMeterInformation>() {
             // SAFETY: `meter` is a valid `IAudioMeterInformation` interface pointer.
             let peak = unsafe { meter.GetPeakValue() }.unwrap_or(0.0);
-            if peak > 0.002 {
-                return Ok(true);
+            if peak <= 0.002 {
+                continue;
             }
-        } else {
+        }
+        if !process_exe_name(pid).is_some_and(|exe| is_ignored_exe(&exe, ignored)) {
             return Ok(true);
         }
     }
@@ -714,6 +765,14 @@ mod tests {
         assert!(snap.peak.is_finite());
         assert!(snap.peak >= 0.0);
         cap.stop();
+    }
+
+    #[test]
+    fn ignored_executables_match_by_name() {
+        let own = process_exe_name(std::process::id()).expect("own process is queryable");
+        assert!(own.to_ascii_lowercase().ends_with(".exe"), "{own}");
+        assert!(is_ignored_exe(&own, &[own.to_ascii_uppercase()]));
+        assert!(!is_ignored_exe("vlc.exe", &["signalrgb.exe".to_string()]));
     }
 
     #[test]

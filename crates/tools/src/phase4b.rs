@@ -562,7 +562,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
     let mut other_audio_mon =
         (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
-            .then(OtherAudioMonitor::start);
+            .then(crate::start_other_audio_monitor);
     let scene_label = scene_path
         .file_name()
         .and_then(|n| n.to_str())

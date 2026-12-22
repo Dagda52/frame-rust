@@ -263,7 +263,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     );
 
     let mut revealed = ready_event.is_none();
-    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
