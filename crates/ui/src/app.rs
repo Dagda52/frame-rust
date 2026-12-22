@@ -496,8 +496,18 @@ impl UiSession {
 struct ExternalDownloadOutcome {
     id: String,
     title: String,
-    apply: bool,
     result: Result<PathBuf, String>,
+}
+
+/// Notes that `id` is being downloaded; `false` if it already is, as two downloads would write
+/// the same files. The one on its way then also applies the wallpaper if `apply` asks for it.
+fn start_download(running: &mut BTreeMap<String, bool>, id: &str, apply: bool) -> bool {
+    if let Some(applies) = running.get_mut(id) {
+        *applies |= apply;
+        return false;
+    }
+    running.insert(id.to_string(), apply);
+    true
 }
 
 /// Top-level `frame-ui` desktop manager controller.
@@ -532,7 +542,8 @@ pub struct UiApp {
     external_dl_prog_rx: Receiver<ExternalDownloadProgress>,
     external_dl_tx: Sender<ExternalDownloadOutcome>,
     external_dl_rx: Receiver<ExternalDownloadOutcome>,
-    active_external_downloads: usize,
+    /// Discover and Workshop downloads on their way by item ID, and whether to apply each one.
+    active_external_downloads: BTreeMap<String, bool>,
     yt_status_tx: Sender<YouTubeToolStatus>,
     yt_status_rx: Receiver<YouTubeToolStatus>,
     yt_probe_tx: Sender<Result<YouTubePreview, String>>,
@@ -730,7 +741,7 @@ impl UiApp {
             external_dl_prog_rx,
             external_dl_tx,
             external_dl_rx,
-            active_external_downloads: 0,
+            active_external_downloads: BTreeMap::new(),
             yt_status_tx,
             yt_status_rx,
             yt_probe_tx,
@@ -964,13 +975,16 @@ impl UiApp {
             }
             self.tick_trial();
             while let Ok(outcome) = self.external_dl_rx.try_recv() {
-                self.active_external_downloads = self.active_external_downloads.saturating_sub(1);
+                let apply = self
+                    .active_external_downloads
+                    .remove(&outcome.id)
+                    .unwrap_or(false);
                 let (ok, toast) = match outcome.result {
                     Ok(dir) => {
                         self.rescan_library();
                         // Already announced here, so the folder watcher must not repeat it.
                         let _ = self.watcher.poll_changes();
-                        let toast = if outcome.apply {
+                        let toast = if apply {
                             self.rotation_since = Instant::now();
                             let target_mon = self.settings.resolved_default_monitor().to_string();
                             self.yield_trial(&target_mon);
@@ -1372,7 +1386,7 @@ impl UiApp {
             // wallpaper hotswaps so the retiring worker exits within ~25 ms of frame 1.
             let timeout_ms = if self.supervisor.has_retiring() {
                 25
-            } else if self.active_external_downloads > 0
+            } else if !self.active_external_downloads.is_empty()
                 || self.yt_task_active
                 || self.trial_downloading()
                 || self.picker.is_scanning()
@@ -2757,21 +2771,18 @@ impl UiApp {
                 });
             }
             UiRequest::DownloadExternalWallpaper { item, apply } => {
+                if !start_download(&mut self.active_external_downloads, &item.id, apply) {
+                    return;
+                }
                 let tx = self.external_dl_tx.clone();
                 let ptx = self.external_dl_prog_tx.clone();
                 let id = item.id.clone();
                 let title = item.title.clone();
-                self.active_external_downloads = self.active_external_downloads.saturating_add(1);
                 std::thread::spawn(move || {
                     let result = download_external_wallpaper_with_progress(&item, |prog| {
                         let _ = ptx.send(prog);
                     });
-                    let _ = tx.send(ExternalDownloadOutcome {
-                        id,
-                        title,
-                        apply,
-                        result,
-                    });
+                    let _ = tx.send(ExternalDownloadOutcome { id, title, result });
                 });
             }
             UiRequest::CheckYtdlp => {
@@ -3183,10 +3194,12 @@ impl UiApp {
                 });
             }
             UiRequest::DownloadWorkshopItem { id, title, size } => {
+                if !start_download(&mut self.active_external_downloads, &id, false) {
+                    return;
+                }
                 let tx = self.external_dl_tx.clone();
                 let ptx = self.external_dl_prog_tx.clone();
                 let content_dir = detect_workshop_dir(self.settings.we_assets_override.as_deref());
-                self.active_external_downloads = self.active_external_downloads.saturating_add(1);
                 std::thread::spawn(move || {
                     let result = content_dir
                         .ok_or_else(|| "The wallpaper library folder was not found".to_string())
@@ -3203,12 +3216,7 @@ impl UiApp {
                                 });
                             })
                         });
-                    let _ = tx.send(ExternalDownloadOutcome {
-                        id,
-                        title,
-                        apply: false,
-                        result,
-                    });
+                    let _ = tx.send(ExternalDownloadOutcome { id, title, result });
                 });
             }
             UiRequest::OpenSteamcmdLogin => {
@@ -3658,6 +3666,17 @@ fn toast_with_save_error(toast: Option<UiToast>, save_error: Option<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wallpaper_is_downloaded_once_at_a_time() {
+        let mut running = BTreeMap::new();
+        assert!(start_download(&mut running, "wh-1", false));
+        assert!(!start_download(&mut running, "wh-1", true));
+        assert!(!start_download(&mut running, "wh-1", false));
+        assert!(start_download(&mut running, "wh-2", false));
+        assert_eq!(running.remove("wh-1"), Some(true));
+        assert!(start_download(&mut running, "wh-1", false));
+    }
 
     #[test]
     fn a_failed_save_is_shown_instead_of_done() {
