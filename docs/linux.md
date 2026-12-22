@@ -277,6 +277,30 @@ EGL, libmpv or yt-dlp, and it cannot install the GNOME extension.
 The Linux CI job builds against WebKitGTK and GTK. `wry` needs WebKitGTK 4.1
 2.38 or newer, and the `gtk` crate GTK 3.22 or newer (Ubuntu 24.04 has both).
 
+## Continuous integration and releases
+
+On every push and pull request to `main`, `.github/workflows/ci.yml` runs:
+
+| Job | What it does |
+| --- | --- |
+| Windows fmt + clippy + test | unchanged |
+| Linux fmt + clippy + test | `cargo xtask ci`, `shellcheck` on the Linux scripts, the D-Bus tests against mock services |
+| Linux .deb build + install test | builds the `.deb` on Ubuntu 24.04, then in clean 24.04 and 26.04 containers installs it without recommended packages, checks it and removes it |
+
+The last job keeps the `.deb` as the workflow artifact `frame-rust-deb` for seven days, so a pull
+request can be tried without building it. To run its checks locally with podman:
+
+```sh
+linux/packaging/build-deb.sh
+CONTAINER_ENGINE=podman linux/packaging/test-deb-in-containers.sh dist/*.deb
+```
+
+A locally built package depends on the libraries of the machine that built it, so the 24.04 check
+only passes for a package built on 24.04.
+
+No AppImage is released: `build-appimage.sh` does not bundle WebKitGTK or libmpv, so the image
+does not start on a system without them.
+
 ## Desktop wallpapers on Hyprland (experimental)
 
 The Wayland host selects the background-layer backend when the compositor
