@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/aliumutidiz/frame-rust/releases/latest"><img src="https://img.shields.io/github/v/release/aliumutidiz/frame-rust?color=2ea043&label=release" alt="Latest Release" /></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(incl.%2024H2)-0078D4.svg" alt="Platform: Windows 10/11" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
 </p>
@@ -192,6 +192,6 @@ frame-rust/
 
 ## License & Disclaimer
 
-- **Dual-licensed** under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
-- **Clean-room & no proprietary assets:** All file parsers and shader translation rules are written from scratch in Rust from independent format notes ([`docs/formats/`](docs/formats/)). No GPL code, Wallpaper Engine assets/shaders, or Live2D Cubism SDK binaries are bundled or redistributed.
+- **Licensed under [GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE).** (Releases up through `v2.5.0` were dual-licensed under `MIT OR Apache-2.0`; prior attribution notices are preserved in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).)
+- **Clean-room & no proprietary assets:** All file parsers and shader translation rules are written from scratch in Rust from independent format notes ([`docs/formats/`](docs/formats/)). No Wallpaper Engine assets/shaders or Live2D Cubism SDK binaries are bundled or redistributed.
 - **Trademark notice:** `frame-rust` is an independent open-source project and is **not affiliated with, endorsed by, or associated with** Wallpaper Engine, Steam, Valve Corporation, or Live2D Inc.
