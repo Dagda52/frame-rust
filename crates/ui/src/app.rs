@@ -1794,6 +1794,25 @@ impl UiApp {
         }
     }
 
+    /// Whether `settings.json` can hold `path`; says so if not. One path that is not Unicode
+    /// would make every later save fail.
+    fn can_store_path(&mut self, path: &std::path::Path) -> bool {
+        if path.to_str().is_some() {
+            return true;
+        }
+        let shown = path.display().to_string();
+        let message = self.tr_ui_fmt(
+            "toast.pathNotUnicode",
+            "This name is not valid Unicode, so it cannot be added: {path}",
+            &[("path", shown.as_str())],
+        );
+        self.push_state_to_ui(Some(UiToast {
+            kind: "error".into(),
+            message,
+        }));
+        false
+    }
+
     fn handle_ipc(&mut self, req: UiRequest) {
         match req {
             UiRequest::Bootstrap => {
@@ -2946,7 +2965,9 @@ impl UiApp {
                         "Select Wallpaper Library folder",
                     )
                 };
-                if let Some(chosen) = pick_folder_dialog(owner, title) {
+                if let Some(chosen) = pick_folder_dialog(owner, title)
+                    && self.can_store_path(&chosen)
+                {
                     if target == "weAssets" {
                         self.settings.we_assets_override = Some(chosen.clone());
                     } else if !self.settings.extra_library_dirs.contains(&chosen) {
@@ -3026,6 +3047,9 @@ impl UiApp {
                         }));
                         return;
                     }
+                    if !self.can_store_path(&chosen) {
+                        return;
+                    }
                     // If user picked `project.json` or `scene.pkg` inside a wallpaper folder, import the parent folder.
                     let import_target =
                         if chosen
@@ -3068,7 +3092,9 @@ impl UiApp {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 let language = self.settings.language.clone();
                 let title = tr_or(&language, "dialog.importFolder", "Import Wallpaper Folder");
-                if let Some(chosen) = pick_folder_dialog(owner, title) {
+                if let Some(chosen) = pick_folder_dialog(owner, title)
+                    && self.can_store_path(&chosen)
+                {
                     let name = chosen
                         .file_name()
                         .and_then(|n| n.to_str())

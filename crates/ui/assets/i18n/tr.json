@@ -473,6 +473,7 @@
   "toast.extractedArchive": "{title} ({kind}) kitaplığa çıkarıldı",
   "toast.folderNotFound": "Klasör bulunamadı: {path}",
   "toast.importMissing": "Böyle bir dosya yok: {path}",
+  "toast.pathNotUnicode": "Bu ad geçerli Unicode değil, bu yüzden eklenemiyor: {path}",
   "toast.settingsRecovered": "Ayarlar bozuktu ve sıfırlandı. Eski dosya: {path}",
   "toast.importUnsupported": "Desteklenmeyen dosya türü: {name}",
   "toast.imported": "{name} içe aktarıldı",
