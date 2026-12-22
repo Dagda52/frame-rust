@@ -612,6 +612,12 @@ pub struct SceneObject {
     /// Sound playback mode (`loop`, `random`, `single`, ...).
     #[serde(default)]
     pub playbackmode: Option<String>,
+    /// Shortest pause in seconds between plays of a `random` sound layer.
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
+    pub mintime: Option<f32>,
+    /// Longest pause in seconds between plays of a `random` sound layer.
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
+    pub maxtime: Option<f32>,
     /// Whether this sound layer stays silent at load until triggered via `layer.play()`.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub startsilent: Option<bool>,
