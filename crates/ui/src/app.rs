@@ -2794,13 +2794,8 @@ impl UiApp {
                             .unwrap_or_else(|| {
                                 self.settings.resolved_default_monitor().to_string()
                             });
-                        if target_mon == "default" {
-                            self.settings.monitors.clear();
-                        } else {
-                            self.settings.monitors.remove("default");
-                        }
-                        self.settings
-                            .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                        self.rotation_since = Instant::now();
+                        self.assign_wallpaper(&target_mon, dir.clone());
                         let save_res = self.settings.save(&self.config_path);
                         let res = self.supervisor.apply_on_monitor(
                             &target_mon,
