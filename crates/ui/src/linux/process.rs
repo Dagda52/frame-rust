@@ -135,6 +135,34 @@ fn program_name(pid: &str) -> std::io::Result<Vec<u8>> {
     Ok(name)
 }
 
+/// `M_MMAP_THRESHOLD` of glibc's `<malloc.h>`.
+#[cfg(target_env = "gnu")]
+const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+
+/// Buffers of at least this size get a mapping of their own: glibc's starting value.
+#[cfg(target_env = "gnu")]
+const LARGE_BUFFER: std::ffi::c_int = 128 * 1024;
+
+/// Has glibc return large buffers to the kernel as soon as they are freed (`mallopt(3)`; a
+/// no-op with other C libraries).
+///
+/// Left alone, glibc raises its mmap threshold up to 32 MB as large buffers are freed, and the
+/// pictures decoded for thumbnails then stay in the heap arenas of the preview threads: about
+/// 100 MB of free memory held by the window process. Setting the threshold fixes it.
+pub(crate) fn release_large_buffers() {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: this is the glibc prototype `int mallopt(int, int)`, which may be called at
+        // any time.
+        unsafe extern "C" {
+            safe fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        if mallopt(M_MMAP_THRESHOLD, LARGE_BUFFER) == 0 {
+            tracing::debug!("glibc refused the mmap threshold");
+        }
+    }
+}
+
 /// Locates the `frame-tools` worker next to this executable: `<dir>/bin/frame-tools`, then
 /// `<dir>/frame-tools`. The working directory and `PATH` are never searched, so a planted
 /// binary cannot be picked up. The result is always absolute; when nothing is installed it is

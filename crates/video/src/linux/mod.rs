@@ -51,6 +51,20 @@ const TUNING_OPTIONS: [(&str, &str); 23] = [
     ("dscale", "bilinear"),
 ];
 
+/// mpv's built-in Lua scripts (statistics overlay, console, selection menus and the like). No
+/// wallpaper can reach them without input or an OSD, but each one costs a Lua state and they
+/// start a subtitle renderer: about 6 MB of private memory in every player.
+const BUILTIN_SCRIPT_OPTIONS: [(&str, &str); 8] = [
+    ("load-stats-overlay", "no"),
+    ("load-console", "no"),
+    ("load-osd-console", "no"),
+    ("load-auto-profiles", "no"),
+    ("load-select", "no"),
+    ("load-positioning", "no"),
+    ("load-commands", "no"),
+    ("load-context-menu", "no"),
+];
+
 /// Backend options for the render API. Decoding starts off: [`attach`] picks the decoders once
 /// it knows which GPU renders (see [`hwdec`]).
 const BACKEND_OPTIONS: [(&str, &str); 3] =
@@ -60,6 +74,11 @@ const BACKEND_OPTIONS: [(&str, &str); 3] =
 /// thread holds frames: a 4K HEVC player took 612 MiB with 16 and 339 MiB with 6, which still
 /// decodes it at about 180 frames a second on an i7-12650H.
 const MAX_DECODER_THREADS: usize = 6;
+
+/// Frame threads of a VA-API decoder. mpv's default is 4, and FFmpeg keeps side data for one
+/// more picture per thread (6 MB each for 4K HEVC). The GPU decodes, so the threads add no
+/// speed: a 4K60 clip played at full rate with one.
+const VAAPI_DECODER_THREADS: &str = "1";
 
 /// The `vd-lavc-threads` value on a machine with `cores` logical processors.
 fn decoder_threads(cores: usize) -> String {
@@ -121,7 +140,7 @@ where
 /// Sets every pre-init option of the Linux player on `handle`. `d3d11_adapter` has no meaning
 /// here and is ignored.
 fn configure(handle: &MpvHandle, config: &VideoPlayerConfig) -> Result<()> {
-    for (opt, val) in TUNING_OPTIONS {
+    for (opt, val) in TUNING_OPTIONS.into_iter().chain(BUILTIN_SCRIPT_OPTIONS) {
         if let Err(err) = handle.set_option_string(opt, val) {
             tracing::debug!(option = opt, value = val, error = %err, "optional mpv tuning skipped");
         }
@@ -200,6 +219,9 @@ where
         tracing::debug!(?gpu, hwdec = decoders.window, "video decoders");
         if let Some(node) = &decoders.vaapi_device {
             let _ = core.set_property_string("vaapi-device", &node.to_string_lossy());
+            if let Err(error) = core.set_property_string("hwdec-threads", VAAPI_DECODER_THREADS) {
+                tracing::debug!(%error, "keeping mpv's hardware decoder thread count");
+            }
         }
         for (name, value) in [
             ("gpu-hwdec-interop", decoders.interop),

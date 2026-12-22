@@ -35,7 +35,7 @@ unsafe extern "C" {
 }
 
 /// Options every software video is created with.
-const OPTIONS: [(&str, &str); 22] = [
+const OPTIONS: [(&str, &str); 24] = [
     ("config", "no"),
     ("load-scripts", "no"),
     ("ytdl", "no"),
@@ -62,6 +62,10 @@ const OPTIONS: [(&str, &str); 22] = [
     ("video-timing-offset", "0"),
     ("video-rotate", "no"),
     ("keepaspect", "no"),
+    // Frames are converted to RGB, and reduced, on the CPU: swscale's fast path takes half the
+    // time of mpv's default (zimg) and the difference is not visible.
+    ("sws-allow-zimg", "no"),
+    ("sws-fast", "yes"),
 ];
 
 /// The callback run by mpv when a new frame may be ready.
@@ -100,7 +104,7 @@ pub struct SoftwareVideo {
     // closes before the file it reads.
     context: RenderContext,
     handle: MpvHandle,
-    _file: File,
+    file: Arc<File>,
     width: u32,
     height: u32,
     stride: usize,
@@ -119,10 +123,34 @@ impl SoftwareVideo {
         mp4_bytes: &[u8],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::open_source(lib, Self::buffer(mp4_bytes)?, None, wake)
+    }
+
+    /// Copies `mp4_bytes` into an anonymous memory file that [`Self::open_source`] can open any
+    /// number of times.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the memory file cannot be created.
+    pub fn buffer(mp4_bytes: &[u8]) -> Result<Arc<File>> {
+        memory_file(mp4_bytes).map(Arc::new)
+    }
+
+    /// [`Self::open`] on an already buffered video. `render_vendor` is the PCI vendor of the GPU
+    /// that draws the frames, whose decoder is then used; `None` guesses it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_source(
+        lib: &Arc<MpvLibrary>,
+        file: Arc<File>,
+        render_vendor: Option<u32>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         let api = *lib
             .render_api()
             .ok_or(VideoError::Unsupported("libmpv render API"))?;
-        let file = memory_file(mp4_bytes)?;
         let handle = lib.create_handle()?;
         for (name, value) in OPTIONS {
             if let Err(error) = handle.set_option_string(name, value) {
@@ -171,17 +199,17 @@ impl SoftwareVideo {
         let mut video = Self {
             context,
             handle,
-            _file: file,
+            file,
             width: 0,
             height: 0,
             stride: 0,
             buffer: Vec::new(),
         };
-        let path = format!("/proc/self/fd/{}", video._file.as_raw_fd());
+        let path = format!("/proc/self/fd/{}", video.file.as_raw_fd());
         video.handle.command(&["loadfile", &path])?;
         video.wait_loaded()?;
         if wants_hardware(video.width, video.height) {
-            video.use_hardware();
+            video.use_hardware(render_vendor);
         }
         Ok(video)
     }
@@ -219,8 +247,8 @@ impl SoftwareVideo {
 
     /// Switches to a hardware decoder of the GPU that renders the scene, keeping software
     /// decoding if none works.
-    fn use_hardware(&mut self) {
-        let (gpu, decoders) = hwdec::for_software_frames();
+    fn use_hardware(&mut self, render_vendor: Option<u32>) {
+        let (gpu, decoders) = hwdec::for_software_frames(render_vendor);
         if let Some(node) = &decoders.vaapi_device {
             let _ = self
                 .handle
@@ -253,6 +281,17 @@ impl SoftwareVideo {
         self.handle
             .get_property_string("hwdec-current")
             .filter(|name| !name.is_empty() && name != "no")
+    }
+
+    /// Makes mpv scale the frames to `width`x`height` from the next [`Self::render`] on.
+    pub fn set_output_size(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.clamp(2, MAX_EDGE), height.clamp(2, MAX_EDGE));
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.stride = (width as usize * 4).next_multiple_of(ALIGN);
+            self.buffer = vec![0; self.stride * height as usize + ALIGN];
+        }
     }
 
     /// Frame width in pixels.
