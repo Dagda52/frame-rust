@@ -459,6 +459,7 @@ html, body {
 
 .win-pivot, .density-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   padding: 2px;
   background: rgba(0, 0, 0, 0.28);
@@ -1450,6 +1451,9 @@ html, body {
   align-items: center;
   gap: 8px;
 }
+
+/* Seven sources do not fit one row at the minimum window width: let the pivot wrap instead. */
+#discover-source-pivot { max-width: 100%; }
 
 .discover-command-bar {
   flex-wrap: wrap;

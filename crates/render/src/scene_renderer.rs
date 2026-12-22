@@ -2157,6 +2157,9 @@ impl SceneRenderer {
         let mut skipped_layers = Vec::new();
         let mut nodes: Vec<SceneNode> = Vec::new();
         let mut node_doc_indices: Vec<usize> = Vec::new();
+        // `scene.json` object index of each node. `node_doc_indices` counts only named objects
+        // (dynamic-layer ordering), so it cannot be used to look objects up.
+        let mut node_obj_indices: Vec<usize> = Vec::new();
         let mut lights: Vec<SceneLight> = Vec::new();
         let mut sound_specs: Vec<SoundLayerSpec> = Vec::new();
         let mut script_engine: Option<SceneScriptEngine> = None;
@@ -2238,6 +2241,7 @@ impl SceneRenderer {
                             &mut stats,
                         );
                         node_doc_indices.push(doc_layer_idx);
+                        node_obj_indices.push(idx);
                         nodes.push(SceneNode::ScriptController(Box::new(
                             PreparedScriptController {
                                 name: obj.name.clone(),
@@ -2511,6 +2515,7 @@ impl SceneRenderer {
                     LayerTimelines::from_object(obj, init_vis, origin, scale, angles, color, alpha);
                 stats.models_3d_loaded += 1;
                 node_doc_indices.push(doc_layer_idx);
+                node_obj_indices.push(idx);
                 nodes.push(SceneNode::Model3D(Box::new(PreparedModel3D {
                     name: obj.name.clone(),
                     visible: Cell::new(init_vis),
@@ -2638,6 +2643,7 @@ impl SceneRenderer {
                         obj, init_vis, origin, scale, angles, color, alpha,
                     );
                     node_doc_indices.push(doc_layer_idx);
+                    node_obj_indices.push(idx);
                     nodes.push(SceneNode::Particle(Box::new(PreparedParticleNode {
                         name: obj.name.clone(),
                         visible: Cell::new(init_vis),
@@ -2832,6 +2838,7 @@ impl SceneRenderer {
                                 );
                                 stats.texts_loaded += 1;
                                 node_doc_indices.push(doc_layer_idx);
+                                node_obj_indices.push(idx);
                                 nodes.push(SceneNode::Image(Box::new(PreparedLayer {
                                     name: obj.name.clone(),
                                     visible: Cell::new(init_vis),
@@ -2872,6 +2879,7 @@ impl SceneRenderer {
                             );
                             stats.texts_loaded += 1;
                             node_doc_indices.push(doc_layer_idx);
+                            node_obj_indices.push(idx);
                             nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
                                 name: obj.name.clone(),
                                 visible: Cell::new(init_vis),
@@ -2912,6 +2920,7 @@ impl SceneRenderer {
                         );
                         stats.texts_loaded += 1;
                         node_doc_indices.push(doc_layer_idx);
+                        node_obj_indices.push(idx);
                         nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
                             name: obj.name.clone(),
                             visible: Cell::new(init_vis),
@@ -3983,6 +3992,7 @@ impl SceneRenderer {
             }
 
             node_doc_indices.push(doc_layer_idx);
+            node_obj_indices.push(idx);
             nodes.push(SceneNode::Image(Box::new(PreparedLayer {
                 name: obj.name.clone(),
                 visible: Cell::new(init_vis),
@@ -4020,8 +4030,8 @@ impl SceneRenderer {
         // Build live parent-child & `.mdl` `MDAT` puppet-attachment transform graph across all
         // `scene.json` objects with an `id`, linking each entry to its prepared `SceneNode` when present.
         let mut node_index_by_doc_idx: HashMap<usize, usize> =
-            HashMap::with_capacity(node_doc_indices.len());
-        for (ni, &doc_idx) in node_doc_indices.iter().enumerate() {
+            HashMap::with_capacity(node_obj_indices.len());
+        for (ni, &doc_idx) in node_obj_indices.iter().enumerate() {
             node_index_by_doc_idx.insert(doc_idx, ni);
         }
         let mut transform_entries: Vec<SceneTransformEntry> = Vec::new();
@@ -4061,7 +4071,7 @@ impl SceneRenderer {
             });
             transform_by_id.insert(id, entry_idx);
         }
-        let node_parents: Vec<Option<(u64, Option<String>)>> = node_doc_indices
+        let node_parents: Vec<Option<(u64, Option<String>)>> = node_obj_indices
             .iter()
             .map(|&doc_idx| {
                 doc.objects
@@ -11418,6 +11428,80 @@ mod tests {
         assert!((rgba[center_idx] as i32 - 100).abs() <= 3);
         assert!((rgba[center_idx + 1] as i32 - 100).abs() <= 3);
         assert!(rgba[center_idx + 2] < 5);
+    }
+
+    #[test]
+    fn unnamed_object_before_a_parented_layer_keeps_the_parent_transform() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+
+        let green_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0, 200, 0, 255].repeat(16));
+        let red_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[200, 0, 0, 255].repeat(16));
+
+        // The first object has no name, so object indices and named-layer indices differ by one.
+        // `Child` sits 32 units right of `Parent`, whose script moves it from x = 16 to x = 8
+        // once the scene runs: `Child` has to follow, from x = 48 to x = 40.
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [
+                { "id": 1, "origin": "0 0 0" },
+                {
+                    "id": 2,
+                    "name": "Parent",
+                    "image": "models/bg.json",
+                    "origin": {
+                        "script": "export function update(value) { value.x = 8; return value; }",
+                        "value": "16 32 0"
+                    },
+                    "size": "16 16"
+                },
+                {
+                    "id": 3,
+                    "name": "Child",
+                    "parent": 2,
+                    "image": "models/fg.json",
+                    "origin": "32 0 0",
+                    "size": "16 16"
+                }
+            ]
+        }"#;
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                ("models/fg.json", br#"{"material":"materials/fg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                (
+                    "materials/fg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["fg"]}]}"#,
+                ),
+                ("materials/bg.tex", &green_tex),
+                ("materials/fg.tex", &red_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        let renderer = SceneRenderer::load(&gpu, &assets, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("load parented scene");
+        let rgba = renderer
+            .render_to_rgba(&gpu, 64, 64, 0.0, None)
+            .expect("render offscreen RGBA");
+
+        // x = 34 is covered by `Child` only after it has moved with its parent.
+        let child = (32 * 64 + 34) * 4;
+        assert!(rgba[child] > 190, "child is not placed relative to parent");
+        assert!(rgba[child + 1] < 5);
     }
 
     #[test]
