@@ -82,7 +82,8 @@ html, body {
   padding: 6px 14px 0 14px;
   gap: 12px;
   min-width: 0;
-  overflow: hidden;
+  /* Clip sideways only: the Import menu drops below this 46px row. */
+  overflow-x: clip;
 }
 
 .header-right-bar {
