@@ -572,7 +572,16 @@ impl Live2DRenderer {
         });
         let (bg_tex_w, bg_tex_h, bg_pixels, bg_image_size) = match bg_image_path
             .and_then(|p| image::open(p).ok())
-            .map(|img| img.to_rgba8())
+            .map(|img| {
+                // The GPU API ends the process when a larger texture is created.
+                let limit = device.limits().max_texture_dimension_2d;
+                if img.width().max(img.height()) > limit {
+                    img.resize(limit, limit, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                }
+            })
+            .map(image::DynamicImage::into_rgba8)
         {
             Some(rgba) => {
                 let (w, h) = (rgba.width().max(1), rgba.height().max(1));
@@ -754,7 +763,14 @@ impl Live2DRenderer {
 
         // Upload model textures
         let mut textures = Vec::with_capacity(model.textures().len());
+        let limit = device.limits().max_texture_dimension_2d;
         for (idx, decoded) in model.textures().iter().enumerate() {
+            let (width, height) = (decoded.width(), decoded.height());
+            if width == 0 || height == 0 || width.max(height) > limit {
+                return Err(RenderError::TextureUpload(format!(
+                    "Live2D texture {idx} is {width}x{height}; the GPU takes 1 to {limit}"
+                )));
+            }
             let size = wgpu::Extent3d {
                 width: decoded.width().max(1),
                 height: decoded.height().max(1),
