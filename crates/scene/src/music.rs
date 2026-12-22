@@ -60,17 +60,28 @@ pub fn ensure_music_wallpaper_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Returns `true` if `path` points to a Music wallpaper directory (`music.json` present)
-/// or directly to a `music.json` manifest file.
+/// Returns `true` if `path` is a Music wallpaper directory or its `music.json` manifest. The
+/// manifest must say `"kind": "now_playing"`, as other wallpapers may ship a `music.json` of
+/// their own (a web wallpaper's track list).
 #[must_use]
 pub fn is_music_wallpaper_dir(path: &Path) -> bool {
-    if path.is_file() {
-        return path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(MUSIC_MANIFEST_FILE));
-    }
-    path.is_dir() && path.join(MUSIC_MANIFEST_FILE).is_file()
+    let manifest = if path.is_dir() {
+        path.join(MUSIC_MANIFEST_FILE)
+    } else if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(MUSIC_MANIFEST_FILE))
+    {
+        path.to_path_buf()
+    } else {
+        return false;
+    };
+    // A regular file of a few bytes; anything else is not ours.
+    fs::metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() < 4096)
+        && fs::read(&manifest)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["kind"] == "now_playing")
 }
 
 #[cfg(test)]
@@ -91,6 +102,10 @@ mod tests {
         fs::write(&manifest, MUSIC_MANIFEST_JSON).unwrap();
         assert!(is_music_wallpaper_dir(&dir));
         assert!(is_music_wallpaper_dir(&manifest));
+
+        fs::write(&manifest, r#"{"tracks":["a.mp3"]}"#).unwrap();
+        assert!(!is_music_wallpaper_dir(&dir));
+        assert!(!is_music_wallpaper_dir(&manifest));
 
         let _ = fs::remove_dir_all(&dir);
     }

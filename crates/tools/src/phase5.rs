@@ -498,7 +498,6 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             forward_common_flags(flag_args, &mut fwd);
             live2d::cmd_run_live2d(&fwd)
         }
-        #[cfg(windows)]
         WallpaperType::Music => {
             let mut music_args = Vec::new();
             music_args.push("--fps".into());
@@ -852,7 +851,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("frame_rust_phase5_music_{unique}"));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join(frame_scene::MUSIC_MANIFEST_FILE);
-        std::fs::write(&manifest, "{}").unwrap();
+        std::fs::write(&manifest, r#"{"kind":"now_playing"}"#).unwrap();
         assert_eq!(detect_wallpaper_type(&manifest), Ok(WallpaperType::Music));
         let _ = std::fs::remove_dir_all(&dir);
     }
