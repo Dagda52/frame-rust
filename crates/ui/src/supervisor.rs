@@ -1495,6 +1495,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn reloading_one_wallpaper_restarts_only_its_workers_and_keeps_one_sound() {
+        // Without a display no monitor is listed, so every saved key is applied as it is.
+        if !connected_monitors().is_empty() {
+            return;
+        }
+        let (mut sup, settings) = supervisor_on_all_displays();
+        let pid =
+            |sup: &WallpaperSupervisor, key: &str| sup.workers[key].child.as_ref().map(Child::id);
+        let first = pid(&sup, "default");
+        sup.reload_wallpaper("/a", &settings).expect("reload all");
+        assert_eq!(shown(&sup), [("default", "/a")]);
+        assert_ne!(pid(&sup, "default"), first);
+        assert_eq!(audible(&sup, "/a"), 1);
+
+        sup.apply_with_monitors("D2", "/b".into(), None, &settings, &three())
+            .expect("apply D2");
+        let other = pid(&sup, "D2");
+        for _ in 0..2 {
+            sup.reload_wallpaper("/a", &settings).expect("reload /a");
+            assert_eq!(shown(&sup), [("D1", "/a"), ("D2", "/b"), ("D3", "/a")]);
+            assert_eq!(audible(&sup, "/a"), 1);
+            assert_eq!(pid(&sup, "D2"), other);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_failed_split_puts_the_all_displays_worker_back() {
         let (mut sup, settings) = supervisor_on_all_displays();
         sup.workers.get_mut("default").expect("slot").child = Some(idle_child());

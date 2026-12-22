@@ -2905,6 +2905,8 @@
     const list = document.getElementById("props-list");
     const countEl = document.getElementById("props-count");
     const footer = document.getElementById("props-footer");
+    // Every commit redraws the list; a keyboard user stays on the control they changed.
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.propKey : null;
     list.innerHTML = "";
 
     const editableProps = wp.properties.filter((p) => p.propType !== "text");
@@ -3035,6 +3037,11 @@
       }
 
       list.appendChild(row);
+      const control = row.querySelector("input, select");
+      if (control) {
+        control.dataset.propKey = prop.key;
+        if (prop.key === focused) control.focus();
+      }
     }
   }
 
@@ -3872,6 +3879,7 @@
           navigator.clipboard.writeText(wp.id).then(() => showToast("info", t("toast.copiedId", "Copied ID: {id}", { id: wp.id })));
         }
       } else if (action === "resetProps") {
+        clearTimeout(state.propsCommitTimer);
         state.draftProps = {};
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
       } else if (action === "removeImported") {
@@ -4200,6 +4208,8 @@
     document.getElementById("btn-save-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
       if (!wp) return;
+      // Leaving a field for this button has already queued the same save.
+      clearTimeout(state.propsCommitTimer);
       post({ cmd: "saveWallpaperProperties", path: wp.path, overrides: state.draftProps, apply_now: true });
     });
 
@@ -4248,6 +4258,7 @@
     document.getElementById("btn-reset-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
       if (!wp) return;
+      clearTimeout(state.propsCommitTimer);
       state.draftProps = {};
       post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
     });
