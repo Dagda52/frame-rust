@@ -430,8 +430,8 @@ const fn present_mode(_offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
 
 /// Returns the swapchain present mode: `Mailbox` when `offered`, else `Fifo`.
 ///
-/// Mesa's Wayland `Fifo` queues `wp_fifo_v1` / `wp_commit_timer_v1` commits, and GNOME 51 can
-/// stop applying them after a monitor layout change, which leaves the window stuck. `Mailbox`
+/// Mesa's Wayland `Fifo` queues `wp_fifo_v1` / `wp_commit_timer_v1` commits, and GNOME 50 and 51
+/// can stop applying them after a monitor layout change, which leaves the window stuck. `Mailbox`
 /// queues none. The wallpaper loops pace themselves, so the frame rate stays the configured one.
 #[cfg(not(windows))]
 fn present_mode(offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {

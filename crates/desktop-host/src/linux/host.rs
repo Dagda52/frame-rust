@@ -360,9 +360,9 @@ impl DesktopHost {
     /// Replaces the window of the monitor with connector name `name` by a new one, for a surface
     /// the compositor stopped updating. Unknown names are ignored.
     ///
-    /// GNOME 51 can leave a `wl_surface` with a `wp_fifo_v1` commit that it never applies after
-    /// a monitor layout change. Later commits queue behind it, so a new swapchain on the same
-    /// surface does not help; a new `wl_surface` does.
+    /// GNOME (seen on 50 and 51) can leave a `wl_surface` with a `wp_fifo_v1` commit that it never
+    /// applies after a monitor layout change. Later commits queue behind it, so a new swapchain on
+    /// the same surface does not help; a new `wl_surface` does.
     ///
     /// The old window stays alive until the next [`Self::poll_events`], so the caller can drop
     /// its renderer surface first and then make one for the new window in [`Self::windows`].
