@@ -812,6 +812,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     let eff_muted = muted || ev.app_rule_mute || other_audio_active;
                     sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
                     sp.set_paused(eff_muted);
+                    sp.tick();
                 }
                 last_sim_tick = None;
                 host.wait_for_events(500);
@@ -840,6 +841,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if let Some(ref mut sp) = sound_player {
             sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
             sp.set_paused(eff_muted);
+            sp.tick();
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
