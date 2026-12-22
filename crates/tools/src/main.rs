@@ -1230,6 +1230,16 @@ fn run_media_with_builtin_webview(
     );
 
     if let Some(ev) = ready_event {
+        // Wait for WebView2 to load and paint the first image/GIF/video frame before revealing
+        // the hidden HWND so switching/flipping never flashes an unpainted white surface.
+        let wait_start = Instant::now();
+        while !stop.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_millis(2000) {
+            let _ = host.poll_events(false);
+            if !views.is_empty() && views.values().all(frame_web::MediaWallpaperView::is_ready) {
+                break;
+            }
+            host.wait_for_events(15);
+        }
         host.reveal_windows();
         frame_desktop_host::signal_named_event(ev);
     }

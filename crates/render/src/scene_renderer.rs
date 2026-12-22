@@ -2903,7 +2903,7 @@ impl SceneRenderer {
                     .visible
                     .as_ref()
                     .map_or(initial_visible, |s| s.current.get());
-                let effective_text = scripts
+                let mut effective_text = scripts
                     .text
                     .as_ref()
                     .map(|s| s.current.borrow().clone())
@@ -2923,6 +2923,17 @@ impl SceneRenderer {
                     .collect();
 
                 if !visible_text_effects.is_empty() {
+                    // Run an initial `update()` evaluation for scripted effect-bearing Text layers
+                    // so dynamic date/clock strings (`| T U E S D A Y |`, `22 DEC 2026`) size the
+                    // backing effect texture accurately on frame 0 instead of wrapping inside the
+                    // placeholder editor box (#93).
+                    if let (Some(s), Some(se)) = (scripts.text.as_ref(), script_engine.as_mut()) {
+                        let evaluated = se.update_string(s.handle, &effective_text);
+                        if !evaluated.is_empty() {
+                            *s.current.borrow_mut() = evaluated.clone();
+                            effective_text = evaluated;
+                        }
+                    }
                     match TextQuadRenderer::new_for_effects(
                         gpu,
                         scene_draw_format,
@@ -2933,6 +2944,16 @@ impl SceneRenderer {
                         &user_props,
                     ) {
                         Ok(renderer) => {
+                            let init_tint = [
+                                color[0] * brightness,
+                                color[1] * brightness,
+                                color[2] * brightness,
+                            ];
+                            let _ = renderer.sync_text_tinted_if_changed(
+                                gpu,
+                                &effective_text,
+                                init_tint,
+                            );
                             let text_tex = renderer.gpu_texture();
                             let (x0, x1, y0, y1) = renderer.quad_bounds();
                             let (rt_w, rt_h) = cap_rt_dimensions_to(
@@ -6553,10 +6574,20 @@ impl SceneRenderer {
                 continue;
             }
             if let Some((text_renderer, runtime_text)) = &layer.text_source {
+                let c = layer.color.get();
+                let tint = [
+                    c[0] * layer.brightness,
+                    c[1] * layer.brightness,
+                    c[2] * layer.brightness,
+                ];
                 let rt = runtime_text.borrow();
                 let has_pixels = match rt.as_deref() {
-                    Some(s) => text_renderer.sync_text_if_changed(gpu, s),
-                    None => text_renderer.sync_text_if_changed(gpu, text_renderer.initial_text()),
+                    Some(s) => text_renderer.sync_text_tinted_if_changed(gpu, s, tint),
+                    None => text_renderer.sync_text_tinted_if_changed(
+                        gpu,
+                        text_renderer.initial_text(),
+                        tint,
+                    ),
                 };
                 if !has_pixels {
                     continue;

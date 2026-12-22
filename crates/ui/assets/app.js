@@ -1177,7 +1177,7 @@
         searchClear.hidden = searchInp.value.length === 0;
       }
     } else if (isWs) {
-      searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop…");
+      searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop or paste ID…");
       if (prev !== next && isExternalDiscoverSource(prev)) {
         searchInp.value = "";
         searchClear.hidden = true;
@@ -1212,7 +1212,7 @@
         const meta = EXTERNAL_SOURCE_META[state.discoverSource];
         searchInp.placeholder = t(meta.placeholderKey, meta.placeholder);
       } else if (state.discoverSource === "workshop") {
-        searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop…");
+        searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop or paste ID…");
       }
     }
     if (state.discoverSource === "free") {
@@ -1663,12 +1663,26 @@
     }
   }
 
+  function extractSearchWorkshopId(raw) {
+    const s = String(raw || "").trim();
+    if (/^\d{6,15}$/.test(s)) return s;
+    const m = s.match(/(?:[?&]id=|communityfilepage\/)(\d{6,15})/i);
+    return m ? m[1] : null;
+  }
+
   function getFilteredLibrary() {
-    const q = state.search.trim().toLowerCase();
+    const rawQ = state.search.trim();
+    const q = rawQ.toLowerCase();
+    const idQ = extractSearchWorkshopId(rawQ);
     const f = state.libFilters;
     const favoritesOnly = state.view === "favorites";
     const list = state.library.filter((w) => {
       if (favoritesOnly && !w.isFavorite) return false;
+      // Direct Workshop ID / Steam URL search matches by ID or folder path regardless of tag/type filters.
+      if (idQ) {
+        const hayId = `${w.id || ""} ${w.workshopId || ""} ${w.path || ""} ${w.title || ""}`.toLowerCase();
+        return hayId.includes(idQ);
+      }
       if (f.audioOnly && !w.audioReactive) return false;
       if (f.mediaOnly && !w.mediaIntegration) return false;
       if (f.customizableOnly && (!w.properties || w.properties.length === 0)) return false;
@@ -1684,7 +1698,7 @@
         if (!hit) return false;
       }
       if (q) {
-        const hay = `${w.title} ${w.id} ${w.wallpaperType} ${w.source} ${(w.tags || []).join(" ")}`.toLowerCase();
+        const hay = `${w.title} ${w.id} ${w.workshopId || ""} ${w.path || ""} ${w.wallpaperType} ${w.source} ${(w.tags || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;

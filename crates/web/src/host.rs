@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use frame_scene::WallpaperProject;
@@ -100,6 +101,7 @@ pub struct WebWallpaperView {
     wants_audio: bool,
     wants_media: bool,
     needs_media_resync: bool,
+    dom_ready: Arc<AtomicBool>,
     ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>>,
     directory_bindings: BTreeMap<String, PathBuf>,
     random_counter: usize,
@@ -185,6 +187,8 @@ impl WebWallpaperView {
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::new(Mutex::new(Vec::new()));
         let ipc_sink = Arc::clone(&ipc_inbox);
+        let dom_ready = Arc::new(AtomicBool::new(false));
+        let dom_ready_sink = Arc::clone(&dom_ready);
 
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -207,6 +211,7 @@ impl WebWallpaperView {
             let mut web_context = WebContext::new(Some(data_dir.clone()));
             let root_for_protocol = root_for_protocol.clone();
             let ipc_sink = Arc::clone(&ipc_sink);
+            let dom_ready_sink = Arc::clone(&dom_ready_sink);
             let res = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_bounds(bounds)
                 .with_background_color((0, 0, 0, 255))
@@ -225,6 +230,7 @@ impl WebWallpaperView {
                         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                         let parsed = match msg_type {
                             "domReady" => {
+                                dom_ready_sink.store(true, Ordering::Release);
                                 if val
                                     .get("hasCrossOriginIframe")
                                     .and_then(Value::as_bool)
@@ -313,6 +319,7 @@ impl WebWallpaperView {
             wants_audio: false,
             wants_media: false,
             needs_media_resync: false,
+            dom_ready,
             ipc_inbox,
             directory_bindings: BTreeMap::new(),
             random_counter: 0,
@@ -361,6 +368,12 @@ impl WebWallpaperView {
     #[must_use]
     pub const fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Returns `true` once the hosted web page has posted its initial `domReady` IPC event.
+    #[must_use]
+    pub fn is_dom_ready(&self) -> bool {
+        self.dom_ready.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the web page called `window.wallpaperRegisterAudioListener`.

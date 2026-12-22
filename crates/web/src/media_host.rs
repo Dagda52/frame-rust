@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use raw_window_handle::HasWindowHandle;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -64,6 +66,7 @@ pub struct MediaWallpaperView {
     // Drop order: drop `webview` before `_web_context`.
     webview: WebView,
     _web_context: WebContext,
+    ready: Arc<AtomicBool>,
     is_image: bool,
     paused: bool,
     muted: bool,
@@ -180,6 +183,30 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
         } else {
             ""
         };
+        let ready_script = r#"
+  <script>
+    (function () {
+      const m = document.getElementById("m");
+      let sent = false;
+      function notifyReady() {
+        if (sent) return;
+        sent = true;
+        requestAnimationFrame(function () {
+          requestAnimationFrame(function () {
+            if (window.ipc && typeof window.ipc.postMessage === "function") {
+              window.ipc.postMessage("ready");
+            }
+          });
+        });
+      }
+      if (m && m.complete && m.naturalWidth > 0) notifyReady();
+      else if (m) {
+        m.addEventListener("load", notifyReady, { once: true });
+        m.addEventListener("error", notifyReady, { once: true });
+      }
+      setTimeout(notifyReady, 1200);
+    })();
+  </script>"#;
         format!(
             r#"<!DOCTYPE html>
 <html>
@@ -191,7 +218,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 </style>
 </head>
 <body>
-  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />{gif_script}
+  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />{gif_script}{ready_script}
 </body>
 </html>"#
         )
@@ -223,7 +250,21 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
           }});
         }}
       }}
-      v.addEventListener("canplay", tryPlay, {{ once: true }});
+      let readySent = false;
+      function notifyReady() {{
+        if (readySent) return;
+        readySent = true;
+        requestAnimationFrame(function () {{
+          requestAnimationFrame(function () {{
+            if (window.ipc && typeof window.ipc.postMessage === "function") {{
+              window.ipc.postMessage("ready");
+            }}
+          }});
+        }});
+      }}
+      v.addEventListener("loadeddata", notifyReady, {{ once: true }});
+      v.addEventListener("canplay", function () {{ tryPlay(); notifyReady(); }}, {{ once: true }});
+      setTimeout(notifyReady, 1500);
       tryPlay();
       window.__frameSetPaused = function (paused) {{
         if (paused) {{
@@ -407,6 +448,8 @@ impl MediaWallpaperView {
         let data_dir = media_webview_data_dir();
         let _ = fs::create_dir_all(&data_dir);
         let mut web_context = WebContext::new(Some(data_dir));
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_sink = Arc::clone(&ready);
 
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
@@ -416,6 +459,11 @@ impl MediaWallpaperView {
             .with_browser_accelerator_keys(false)
             .with_https_scheme(true)
             .with_additional_browser_args(MEDIA_WEBVIEW_BROWSER_ARGS)
+            .with_ipc_handler(move |req| {
+                if req.body() == "ready" {
+                    ready_sink.store(true, Ordering::Release);
+                }
+            })
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_media_request(&media_path, &html, &req)
             })
@@ -432,10 +480,17 @@ impl MediaWallpaperView {
         Ok(Self {
             webview,
             _web_context: web_context,
+            ready,
             is_image,
             paused: false,
             muted: config.muted || config.volume <= 0.001,
         })
+    }
+
+    /// Returns `true` once the embedded image/GIF/video has loaded and painted its first frame.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     /// Pauses or resumes video playback and lowers WebView2 memory target while paused,

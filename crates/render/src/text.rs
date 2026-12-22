@@ -173,6 +173,7 @@ pub struct TextQuadRenderer {
     pipeline: wgpu::RenderPipeline,
     gpu_res: RefCell<TextGpuResources>,
     last_text: RefCell<Option<String>>,
+    last_tint: RefCell<Option<[u8; 3]>>,
 }
 
 impl TextQuadRenderer {
@@ -329,12 +330,18 @@ impl TextQuadRenderer {
             .horizontal_line_metrics(px_size)
             .map_or(px_size * 1.25, |m| m.new_line_size.max(px_size));
         let (target_w, target_h) = if fixed_size {
-            // For effect-bearing Text layers, honor WE's exact authored box + bleed padding so
-            // UV-space effects (`perspective`, `fade`, `blur`, `glow`) align 1:1 with the editor.
-            (
-                (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0),
-                (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0),
-            )
+            // For effect-bearing Text layers, honor WE's authored box + bleed padding. When
+            // `limitwidth` is false (`max_width.is_none()`), also expand to fit unwrapped runtime
+            // text with headroom for wider day/month strings so scripts like `| T U E S D A Y |`
+            // or `22 DEC 2026` never wrap onto colliding lines (#93).
+            let mut tw = (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0);
+            let mut th = (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0);
+            if config.max_width.is_none() && !config.initial_text.is_empty() {
+                let (meas_w, meas_h) = measure_unwrapped_text(&font, &config, &config.initial_text);
+                tw = tw.max(meas_w * 1.35 + config.padding * 2.0 + 32.0);
+                th = th.max(meas_h + config.padding * 2.0 + 16.0);
+            }
+            (tw, th)
         } else {
             let tw = if let Some(mw) = config.max_width {
                 mw.max(config.box_size[0])
@@ -494,6 +501,7 @@ impl TextQuadRenderer {
             pipeline,
             gpu_res: RefCell::new(gpu_res),
             last_text: RefCell::new(None),
+            last_tint: RefCell::new(None),
         };
 
         // Rasterize initial text once at load time.
@@ -536,8 +544,27 @@ impl TextQuadRenderer {
     /// Re-rasterizes glyphs and uploads the GPU texture ONLY when `text` differs from the
     /// previously uploaded string. Returns `true` if there is visible content to draw.
     pub fn sync_text_if_changed(&self, gpu: &GpuContext, text: &str) -> bool {
+        self.sync_text_tinted_if_changed(gpu, text, [1.0, 1.0, 1.0])
+    }
+
+    /// Re-rasterizes glyphs tinted by `tint_rgb` (`color * brightness`) and uploads the GPU
+    /// texture ONLY when either `text` or the quantized RGB tint changed. Used by effect-bearing
+    /// Text layers whose downstream effect shaders sample `g_Texture0` directly without a `g_Color`
+    /// uniform (#93).
+    pub fn sync_text_tinted_if_changed(
+        &self,
+        gpu: &GpuContext,
+        text: &str,
+        tint_rgb: [f32; 3],
+    ) -> bool {
         let is_empty = text.is_empty() && !self.config.opaque_background;
-        let changed = self.last_text.borrow().as_deref() != Some(text);
+        let q_tint = [
+            (tint_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let changed = self.last_text.borrow().as_deref() != Some(text)
+            || *self.last_tint.borrow() != Some(q_tint);
         if !changed {
             return !is_empty;
         }
@@ -569,12 +596,13 @@ impl TextQuadRenderer {
 
             // Allocate transiently only when the string changes (zero permanent RAM when idle).
             let mut buf = vec![0u8; (res.tex_width as usize) * (res.tex_height as usize) * 4];
-            rasterize_text_rgba(
+            rasterize_text_rgba_tinted(
                 &self.font,
                 &self.config,
                 text,
                 res.tex_width,
                 res.tex_height,
+                q_tint,
                 &mut buf,
             );
 
@@ -599,6 +627,7 @@ impl TextQuadRenderer {
             );
         }
         *self.last_text.borrow_mut() = Some(text.to_string());
+        *self.last_tint.borrow_mut() = Some(q_tint);
         !is_empty
     }
 
@@ -881,6 +910,18 @@ pub fn rasterize_text_rgba(
     height: u32,
     out_rgba: &mut [u8],
 ) {
+    rasterize_text_rgba_tinted(font, cfg, text, width, height, [255, 255, 255], out_rgba);
+}
+
+fn rasterize_text_rgba_tinted(
+    font: &Font,
+    cfg: &TextLayerConfig,
+    text: &str,
+    width: u32,
+    height: u32,
+    glyph_rgb: [u8; 3],
+    out_rgba: &mut [u8],
+) {
     let w = width as usize;
     let h = height as usize;
     debug_assert_eq!(out_rgba.len(), w * h * 4);
@@ -999,16 +1040,19 @@ pub fn rasterize_text_rgba(
                 if cfg.opaque_background {
                     let a = f32::from(cov_gamma) / 255.0;
                     let inv = 1.0 - a;
-                    out_rgba[dst_idx] = (255.0 * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
-                    out_rgba[dst_idx + 1] =
-                        (255.0 * a + f32::from(out_rgba[dst_idx + 1]) * inv) as u8;
-                    out_rgba[dst_idx + 2] =
-                        (255.0 * a + f32::from(out_rgba[dst_idx + 2]) * inv) as u8;
+                    out_rgba[dst_idx] =
+                        (f32::from(glyph_rgb[0]) * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
+                    out_rgba[dst_idx + 1] = (f32::from(glyph_rgb[1]) * a
+                        + f32::from(out_rgba[dst_idx + 1]) * inv)
+                        as u8;
+                    out_rgba[dst_idx + 2] = (f32::from(glyph_rgb[2]) * a
+                        + f32::from(out_rgba[dst_idx + 2]) * inv)
+                        as u8;
                     out_rgba[dst_idx + 3] = 255;
                 } else {
-                    out_rgba[dst_idx] = 255;
-                    out_rgba[dst_idx + 1] = 255;
-                    out_rgba[dst_idx + 2] = 255;
+                    out_rgba[dst_idx] = glyph_rgb[0];
+                    out_rgba[dst_idx + 1] = glyph_rgb[1];
+                    out_rgba[dst_idx + 2] = glyph_rgb[2];
                     out_rgba[dst_idx + 3] = out_rgba[dst_idx + 3].max(cov_gamma);
                 }
             }

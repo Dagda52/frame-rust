@@ -163,10 +163,28 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         host.embed_target().mode,
     );
 
-    if ready_event.is_some() {
-        host.reveal_windows();
-    }
     if let Some(ev) = ready_event.as_deref() {
+        // Wait for WebView2 to finish DOM load + first compositor paint before revealing the
+        // hidden HWND and signaling readiness so switching/flipping Web wallpapers never flashes
+        // an unpainted white WebView2 surface.
+        let wait_start = Instant::now();
+        let mut dom_ready_at: Option<Instant> = None;
+        while !stop.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_millis(2500) {
+            let _ = host.poll_events(false);
+            if dom_ready_at.is_none()
+                && !views.is_empty()
+                && views.values().all(WebWallpaperView::is_dom_ready)
+            {
+                dom_ready_at = Some(Instant::now());
+            }
+            if let Some(ready_at) = dom_ready_at
+                && ready_at.elapsed() >= Duration::from_millis(120)
+            {
+                break;
+            }
+            host.wait_for_events(15);
+        }
+        host.reveal_windows();
         frame_desktop_host::signal_named_event(ev);
     }
     frame_desktop_host::lower_process_priority_below_normal();
