@@ -1680,8 +1680,17 @@ impl SceneRenderer {
             ((MAX_RT_DIM as f32 * scale_f).round() as u32).clamp(256, MAX_RT_DIM),
             |(w, h)| w.max(h).clamp(256, MAX_RT_DIM),
         );
-        let max_uncompressed_tex_dim =
+        // Keep static uncompressed textures at full native resolution (up to `MAX_RT_DIM = 4096`)
+        // at 100% render scale so zoomed-in character layers (e.g. 2474x2560 at scale 1.95 on a
+        // 1080p screen) are never crushed before scaling up, while keeping embedded `.tex` video
+        // decode capped to the monitor's scaled viewport for low VRAM usage.
+        let max_video_tex_dim =
             scaled_viewport.map(|(w, h)| w.max(h).max((1920.0 * scale_f).round() as u32));
+        let max_uncompressed_tex_dim = if quality.render_scale_percent >= 100 {
+            scaled_viewport.map(|(w, h)| w.max(h).max(MAX_RT_DIM))
+        } else {
+            max_video_tex_dim
+        };
         let particle_density_scale =
             f32::from(quality.particle_density_percent.clamp(25, 100)) / 100.0;
         let scene_text = assets
@@ -2147,7 +2156,10 @@ impl SceneRenderer {
             "we-fallback-transparent",
         ));
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
-        let mut stats = LoadStats::default();
+        let mut stats = LoadStats {
+            max_video_tex_dim,
+            ..LoadStats::default()
+        };
         preload_scene_textures_parallel(
             gpu,
             assets,
@@ -7458,6 +7470,7 @@ struct LoadStats {
     #[cfg(not(windows))]
     unsupported_video_texture: Option<String>,
     video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
+    max_video_tex_dim: Option<u32>,
 }
 
 /// Returns `true` when any SceneScript in `doc` references cross-layer APIs (`getLayer` or
@@ -10622,7 +10635,7 @@ fn try_load_or_cache_texture(
             mp4_bytes,
             tf.header.flags_raw,
             &resolved_path,
-            max_uncompressed_dim,
+            stats.max_video_tex_dim.or(max_uncompressed_dim),
         ) {
             Ok((player, gpu_tex)) => {
                 stats.uncompressed_textures += 1;

@@ -404,9 +404,13 @@ impl GpuTexture {
             let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
             let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
             let new_h = ((orig_h as f32 * scale).round() as u32).max(1);
-            let resized =
-                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
-            return Ok(upload_raw_2d(
+            let resized = image::imageops::resize(
+                &img,
+                new_w,
+                new_h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            let mut gpu_tex = upload_raw_2d(
                 gpu,
                 label,
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -418,7 +422,9 @@ impl GpuTexture {
                 tex.header.flags_raw,
                 false,
                 0,
-            ));
+            );
+            gpu_tex.natural_size = (orig_w, orig_h);
+            return Ok(gpu_tex);
         }
         Ok(upload_raw_2d(
             gpu,
