@@ -391,6 +391,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                     match cmd {
                         TrayCommand::OpenUi
                         | TrayCommand::NextWallpaper
+                        | TrayCommand::NextPlaylist
                         | TrayCommand::ToggleMute => {}
                         TrayCommand::TogglePause => {
                             manual_paused = !manual_paused;

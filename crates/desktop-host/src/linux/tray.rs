@@ -27,6 +27,7 @@ const CMD_TOGGLE_MUTE: i32 = 1002;
 const CMD_RELOAD: i32 = 1003;
 const CMD_EXIT: i32 = 1004;
 const CMD_NEXT_WALLPAPER: i32 = 1005;
+const CMD_NEXT_PLAYLIST: i32 = 1006;
 const SEPARATOR_TOP: i32 = 2000;
 const SEPARATOR_BOTTOM: i32 = 2001;
 
@@ -58,6 +59,7 @@ struct State {
     has_ui: bool,
     paused: bool,
     muted: bool,
+    has_playlists: bool,
     labels: TrayLabels,
     tooltip: String,
     revision: u32,
@@ -78,6 +80,7 @@ fn command_for_id(id: i32) -> Option<TrayCommand> {
     match id {
         CMD_OPEN_UI => Some(TrayCommand::OpenUi),
         CMD_NEXT_WALLPAPER => Some(TrayCommand::NextWallpaper),
+        CMD_NEXT_PLAYLIST => Some(TrayCommand::NextPlaylist),
         CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
         CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
         CMD_RELOAD => Some(TrayCommand::Reload),
@@ -112,6 +115,9 @@ fn menu_rows(state: &State) -> Vec<(i32, Option<String>, Option<bool>)> {
             Some(labels.next_wallpaper.clone()),
             None,
         ));
+        if state.has_playlists {
+            rows.push((CMD_NEXT_PLAYLIST, Some(labels.next_playlist.clone()), None));
+        }
     }
     rows.push((CMD_RELOAD, Some(labels.reload.clone()), None));
     rows.push((SEPARATOR_BOTTOM, None, None));
@@ -418,6 +424,7 @@ impl SystemTrayIcon {
             has_ui,
             paused: false,
             muted: false,
+            has_playlists: false,
             labels,
             tooltip: tooltip.to_string(),
             revision: 1,
@@ -442,6 +449,19 @@ impl SystemTrayIcon {
         {
             let mut state = lock(&self.state);
             state.labels = labels;
+            state.revision += 1;
+        }
+        self.emit_changes();
+    }
+
+    /// Whether the menu offers "Next Playlist".
+    pub fn set_has_playlists(&self, has_playlists: bool) {
+        {
+            let mut state = lock(&self.state);
+            if state.has_playlists == has_playlists {
+                return;
+            }
+            state.has_playlists = has_playlists;
             state.revision += 1;
         }
         self.emit_changes();
@@ -569,6 +589,7 @@ mod tests {
             has_ui,
             paused,
             muted,
+            has_playlists: false,
             labels: TrayLabels::default(),
             tooltip: String::new(),
             revision: 1,

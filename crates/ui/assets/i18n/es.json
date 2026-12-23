@@ -814,5 +814,7 @@
   "linux.music.subtitle": "Un fondo que muestra, con la carátula, lo que suena en Spotify u otro reproductor de este equipo. No usa WebView.",
   "linux.music.vizToggleHint": "Si está desactivado, no se captura ni se analiza el audio del sistema; es el menor uso de procesador.",
   "linux.music.showArtHint": "Muestra la carátula que indique el reproductor: un archivo local o una descarga desde una dirección https.",
-  "linux.music.disclaimer": "La información de la pista llega del reproductor de este equipo mediante MPRIS. La carátula se lee del archivo o la dirección https que indique el reproductor. Sin cuentas, claves de API ni búsqueda de letras."
+  "linux.music.disclaimer": "La información de la pista llega del reproductor de este equipo mediante MPRIS. La carátula se lee del archivo o la dirección https que indique el reproductor. Sin cuentas, claves de API ni búsqueda de letras.",
+  "tray.nextPlaylist": "Siguiente lista",
+  "toast.playlistNow": "Lista: {name}"
 }

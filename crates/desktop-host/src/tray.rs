@@ -50,6 +50,7 @@ const CMD_TOGGLE_MUTE: usize = 1002;
 const CMD_RELOAD: usize = 1003;
 const CMD_EXIT: usize = 1004;
 const CMD_NEXT_WALLPAPER: usize = 1005;
+const CMD_NEXT_PLAYLIST: usize = 1006;
 
 // Native Windows 11 dark context menu palette (Win32 COLORREF is 0x00BBGGRR).
 const COLOR_MENU_BG: COLORREF = COLORREF(0x002B_2B2B); // #2b2b2b
@@ -84,6 +85,7 @@ struct TraySharedState {
     has_ui: bool,
     paused: bool,
     muted: bool,
+    has_playlists: bool,
     labels: TrayLabels,
     tooltip: String,
     taskbar_created_msg: u32,
@@ -275,6 +277,7 @@ impl SystemTrayIcon {
             has_ui,
             paused: false,
             muted: false,
+            has_playlists: false,
             labels,
             tooltip: tooltip.to_string(),
             taskbar_created_msg,
@@ -343,6 +346,11 @@ impl SystemTrayIcon {
     /// Replaces the native menu labels (e.g. after switching UI language).
     pub fn set_labels(&mut self, labels: TrayLabels) {
         self.state.borrow_mut().labels = labels;
+    }
+
+    /// Whether the menu offers "Next Playlist".
+    pub fn set_has_playlists(&self, has_playlists: bool) {
+        self.state.borrow_mut().has_playlists = has_playlists;
     }
 
     /// Updates menu checkmarks (`paused`, `muted`) and refreshes the tray tooltip text.
@@ -469,6 +477,7 @@ fn build_menu_items(
     has_ui: bool,
     paused: bool,
     muted: bool,
+    has_playlists: bool,
     labels: &TrayLabels,
 ) -> Vec<TrayMenuItem> {
     let mut items = Vec::with_capacity(8);
@@ -514,6 +523,15 @@ fn build_menu_items(
             checked: false,
             label: encode_wide(&labels.next_wallpaper),
         });
+        if has_playlists {
+            items.push(TrayMenuItem {
+                id: CMD_NEXT_PLAYLIST,
+                is_separator: false,
+                is_primary: false,
+                checked: false,
+                label: encode_wide(&labels.next_playlist),
+            });
+        }
     }
     items.push(TrayMenuItem {
         id: CMD_RELOAD,
@@ -736,11 +754,17 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
     }
     let dpi = dpi_at_point(pt);
 
-    let (has_ui, paused, muted, labels) = {
+    let (has_ui, paused, muted, has_playlists, labels) = {
         let st = state_cell.borrow();
-        (st.has_ui, st.paused, st.muted, st.labels.clone())
+        (
+            st.has_ui,
+            st.paused,
+            st.muted,
+            st.has_playlists,
+            st.labels.clone(),
+        )
     };
-    let items = build_menu_items(has_ui, paused, muted, &labels);
+    let items = build_menu_items(has_ui, paused, muted, has_playlists, &labels);
     let item_count = items.len();
 
     let render_state = ActiveMenuRenderState {
@@ -816,6 +840,7 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
     match chosen.0 as usize {
         CMD_OPEN_UI => Some(TrayCommand::OpenUi),
         CMD_NEXT_WALLPAPER => Some(TrayCommand::NextWallpaper),
+        CMD_NEXT_PLAYLIST => Some(TrayCommand::NextPlaylist),
         CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
         CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
         CMD_RELOAD => Some(TrayCommand::Reload),
@@ -844,7 +869,10 @@ mod tests {
 
     #[test]
     fn dark_tray_menu_items_reflect_ui_pause_and_mute_state() {
-        let items = build_menu_items(true, true, true, &TrayLabels::default());
+        let with_playlists = build_menu_items(true, false, false, true, &TrayLabels::default());
+        assert_eq!(with_playlists.len(), 9);
+        assert_eq!(with_playlists[5].id, CMD_NEXT_PLAYLIST);
+        let items = build_menu_items(true, true, true, false, &TrayLabels::default());
         assert_eq!(items.len(), 8);
         assert_eq!(items[0].id, CMD_OPEN_UI);
         assert!(items[0].is_primary);
@@ -876,10 +904,11 @@ mod tests {
             mute: "静音".to_string(),
             unmute: "取消静音".to_string(),
             next_wallpaper: "下一张壁纸".to_string(),
+            next_playlist: "下一个播放列表".to_string(),
             reload: "重新加载".to_string(),
             exit: "退出".to_string(),
         };
-        let items = build_menu_items(true, false, false, &localized);
+        let items = build_menu_items(true, false, false, false, &localized);
         assert_eq!(items[0].label, encode_wide("打开 frame-rust"));
         assert_eq!(items[2].label, encode_wide("暂停"));
         assert_eq!(items[3].label, encode_wide("静音"));

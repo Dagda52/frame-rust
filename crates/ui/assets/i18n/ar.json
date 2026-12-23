@@ -814,5 +814,7 @@
   "network.toggle": "إظهار أو إخفاء مراقب الشبكة",
   "network.totalPill": "الشبكة: {size}",
   "music.previewTrackTitle": "عنوان الأغنية",
-  "music.previewArtistName": "الفنان"
+  "music.previewArtistName": "الفنان",
+  "tray.nextPlaylist": "قائمة التشغيل التالية",
+  "toast.playlistNow": "قائمة التشغيل: {name}"
 }

@@ -812,5 +812,7 @@
   "network.toggle": "显示或隐藏网络监视器",
   "network.totalPill": "网络：{size}",
   "music.previewTrackTitle": "歌曲名称",
-  "music.previewArtistName": "歌手"
+  "music.previewArtistName": "歌手",
+  "tray.nextPlaylist": "下一个播放列表",
+  "toast.playlistNow": "播放列表：{name}"
 }

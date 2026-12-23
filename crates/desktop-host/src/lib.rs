@@ -171,6 +171,8 @@ pub enum TrayCommand {
     OpenUi,
     /// User clicked "Next Wallpaper" in UI mode.
     NextWallpaper,
+    /// User clicked "Next Playlist" (offered once a playlist has wallpapers).
+    NextPlaylist,
     /// User clicked "Pause Wallpaper" / "Resume Wallpaper".
     TogglePause,
     /// User clicked "Mute Audio" / "Unmute Audio".
@@ -477,6 +479,8 @@ pub struct TrayLabels {
     pub unmute: String,
     /// Advance to the next playlist/library wallpaper.
     pub next_wallpaper: String,
+    /// Switch the rotation to the next playlist.
+    pub next_playlist: String,
     /// Reload the active wallpaper.
     pub reload: String,
     /// Exit the application.
@@ -493,6 +497,7 @@ impl Default for TrayLabels {
             mute: "Mute".to_string(),
             unmute: "Unmute".to_string(),
             next_wallpaper: "Next Wallpaper".to_string(),
+            next_playlist: "Next Playlist".to_string(),
             reload: "Reload".to_string(),
             exit: "Exit".to_string(),
         }

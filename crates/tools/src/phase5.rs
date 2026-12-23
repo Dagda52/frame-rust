@@ -212,7 +212,9 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         if let Some(ref mut t) = tray {
             for cmd in t.poll_commands() {
                 match cmd {
-                    TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
+                    TrayCommand::OpenUi
+                    | TrayCommand::NextWallpaper
+                    | TrayCommand::NextPlaylist => {}
                     TrayCommand::TogglePause => {
                         manual_paused = !manual_paused;
                         t.update_status(

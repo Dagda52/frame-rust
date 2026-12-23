@@ -675,6 +675,7 @@ fn tray_labels_for_language(language: &str) -> TrayLabels {
         mute: tr_or(language, "tray.mute", &defaults.mute).to_string(),
         unmute: tr_or(language, "tray.unmute", &defaults.unmute).to_string(),
         next_wallpaper: tr_or(language, "tray.nextWallpaper", &defaults.next_wallpaper).to_string(),
+        next_playlist: tr_or(language, "tray.nextPlaylist", &defaults.next_playlist).to_string(),
         reload: tr_or(language, "tray.reload", &defaults.reload).to_string(),
         exit: tr_or(language, "tray.exit", &defaults.exit).to_string(),
     }
@@ -804,6 +805,7 @@ impl UiApp {
             running: true,
             _com: com,
         };
+        app.sync_tray_playlists();
 
         if auto_check_updates {
             let tx = app.update_tx.clone();
@@ -1767,6 +1769,15 @@ impl UiApp {
             tracing::error!("{err}");
             self.save_error.replace(Some(err));
         }
+        self.sync_tray_playlists();
+    }
+
+    /// The tray offers "Next Playlist" only when there is a playlist to go to.
+    fn sync_tray_playlists(&self) {
+        let has_playlists = filled_playlists(&self.settings).next().is_some();
+        if let Some(tray) = &self.tray {
+            tray.set_has_playlists(has_playlists);
+        }
     }
 
     fn push_state_to_ui(&self, toast: Option<UiToast>) {
@@ -1808,6 +1819,9 @@ impl UiApp {
             }
             TrayCommand::NextWallpaper => {
                 self.advance_playlist();
+            }
+            TrayCommand::NextPlaylist => {
+                self.next_playlist();
             }
             TrayCommand::TogglePause => {
                 let next = !self.supervisor.is_paused();
@@ -3739,6 +3753,51 @@ impl UiApp {
         self.advance_playlist_for_targets(&targets, false);
     }
 
+    /// Switches the rotation to the playlist after the current one, then back to all wallpapers,
+    /// and shows its first wallpaper (#120). Displays with their own playlist keep it.
+    fn next_playlist(&mut self) {
+        let ids: Vec<&str> = filled_playlists(&self.settings)
+            .map(|p| p.id.as_str())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let next = next_playlist_id(self.settings.active_playlist_id.as_deref(), &ids);
+        self.settings.active_playlist_id = next.clone();
+        self.save_settings();
+
+        let connected = enumerate_monitors()
+            .ok()
+            .map(|ms| ms.into_iter().map(|m| m.device_name).collect());
+        let targets: Vec<String> = rotation_targets(&self.settings, connected.as_ref())
+            .into_iter()
+            .filter(|t| {
+                self.settings
+                    .monitor_playlists
+                    .get(t)
+                    .is_none_or(|cfg| cfg.playlist_id.is_none())
+            })
+            .collect();
+        let now = Instant::now();
+        for t in &targets {
+            self.playlist_last_cycles.insert(t.clone(), now);
+            // One before the first, so that the new list starts at its beginning.
+            self.playlist_cursors.insert(t.clone(), usize::MAX);
+        }
+        self.advance_playlist_for_targets(&targets, false);
+
+        let name = next
+            .and_then(|id| self.settings.playlists.iter().find(|p| p.id == id))
+            .map_or_else(
+                || self.tr_ui("settings.playlists.allWallpapers", "All Wallpapers"),
+                |p| p.name.clone(),
+            );
+        self.push_state_to_ui(Some(UiToast {
+            kind: "info".into(),
+            message: self.tr_ui_fmt("toast.playlistNow", "Playlist: {name}", &[("name", &name)]),
+        }));
+    }
+
     /// Moves each display in `targets` to the next wallpaper from its own effective playlist (#78).
     /// Displays sharing the same playlist still rotate independently and avoid showing duplicates
     /// across monitors whenever the pool has enough wallpapers.
@@ -3807,7 +3866,9 @@ impl UiApp {
                     .map_or(1u64, |d| (d.as_nanos() / 100) as u64);
                 shuffle_start_index(ticks_100ns, self.shuffle_nonce)
             } else {
-                self.playlist_cursors.get(target).copied().unwrap_or(0) + 1
+                self.playlist_cursors
+                    .get(target)
+                    .map_or(1, |c| c.wrapping_add(1))
             };
             let Some(pos) = pick_next(&keys, start, &current, &used) else {
                 continue;
@@ -3878,6 +3939,20 @@ fn is_importable_file(path: &std::path::Path) -> bool {
 /// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
 fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
     interval_mins > 0 && since_choice >= Duration::from_secs(u64::from(interval_mins) * 60)
+}
+
+/// The playlists that have something to show.
+fn filled_playlists(settings: &AppSettings) -> impl Iterator<Item = &frame_scene::NamedPlaylist> {
+    settings.playlists.iter().filter(|p| !p.items.is_empty())
+}
+
+/// What follows `current` among `ids`: each playlist in turn, then `None` for all wallpapers.
+fn next_playlist_id(current: Option<&str>, ids: &[&str]) -> Option<String> {
+    match current.and_then(|c| ids.iter().position(|id| *id == c)) {
+        Some(at) => ids.get(at + 1),
+        None => ids.first(),
+    }
+    .map(|id| (*id).to_string())
 }
 
 /// Effective playlist rotation source resolved for one display (#78).
@@ -4206,6 +4281,17 @@ mod tests {
         assert!(!rotation_due(0, Duration::from_secs(3600)));
         assert!(!rotation_due(5, Duration::from_secs(299)));
         assert!(rotation_due(5, Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn next_playlist_goes_through_each_list_and_back_to_all_wallpapers() {
+        let ids = ["a", "b"];
+        assert_eq!(next_playlist_id(None, &ids).as_deref(), Some("a"));
+        assert_eq!(next_playlist_id(Some("a"), &ids).as_deref(), Some("b"));
+        assert_eq!(next_playlist_id(Some("b"), &ids), None);
+        // The active list was deleted or emptied: start over.
+        assert_eq!(next_playlist_id(Some("gone"), &ids).as_deref(), Some("a"));
+        assert_eq!(next_playlist_id(None, &[]), None);
     }
 
     #[test]
