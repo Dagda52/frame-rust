@@ -1,7 +1,8 @@
 //! Global shortcuts through the `org.freedesktop.portal.GlobalShortcuts` portal (GNOME 48+).
 //! The desktop asks the user to confirm the bindings; the preferred triggers are
-//! `Ctrl+Alt+P`, `Ctrl+Alt+M` and `Ctrl+Alt+N` as on Windows. Without the portal shortcuts are
-//! unavailable and startup is not affected.
+//! `Ctrl+Alt+P`, `Ctrl+Alt+M` and `Ctrl+Alt+N` as on Windows. GNOME stores a yes; the app stores
+//! a no ([`GlobalHotkeys::take_refusal`]). Without the portal shortcuts are unavailable and
+//! startup is not affected.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,7 @@ type Queue = Arc<Mutex<VecDeque<HotkeyAction>>>;
 struct Session {
     connection: Option<Connection>,
     dropped: bool,
+    refused: bool,
 }
 
 /// RAII portal shortcut session; dropping it closes the connection, which ends the session.
@@ -104,6 +106,12 @@ impl GlobalHotkeys {
             .unwrap_or_else(PoisonError::into_inner)
             .drain(..)
             .collect()
+    }
+
+    /// Returns `true` once after the user has answered the desktop's question with Cancel.
+    pub fn take_refusal(&mut self) -> bool {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut session.refused)
     }
 }
 
@@ -147,7 +155,7 @@ fn serve(session: &Mutex<Session>, queue: &Queue) -> zbus::Result<()> {
         "Get",
         &(SHORTCUTS, "version"),
     )?;
-    run_session(&connection, queue)
+    run_session(&connection, session, queue)
 }
 
 fn signals(connection: &Connection) -> zbus::Result<MessageIterator> {
@@ -158,29 +166,29 @@ fn signals(connection: &Connection) -> zbus::Result<MessageIterator> {
     MessageIterator::for_match_rule(rule, connection, Some(64))
 }
 
-/// Waits for the `Response` signal of the request at `path` and returns its results.
-fn response(stream: &mut MessageIterator, path: &str) -> zbus::Result<HashMap<String, OwnedValue>> {
+/// Waits for the `Response` signal of the request at `path` and returns its code (0 is success)
+/// and results.
+fn response(
+    stream: &mut MessageIterator,
+    path: &str,
+) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
     for message in stream {
         let message = message?;
         let header = message.header();
         if header.member().is_some_and(|m| m == "Response")
             && header.path().is_some_and(|p| p.as_str() == path)
         {
-            let (code, results): (u32, HashMap<String, OwnedValue>) =
-                message.body().deserialize()?;
-            return if code == 0 {
-                Ok(results)
-            } else {
-                Err(zbus::Error::Failure(format!(
-                    "portal request refused ({code})"
-                )))
-            };
+            return message.body().deserialize();
         }
     }
     Err(zbus::Error::Failure("bus connection closed".into()))
 }
 
-fn run_session(connection: &Connection, queue: &Queue) -> zbus::Result<()> {
+fn run_session(
+    connection: &Connection,
+    shared: &Mutex<Session>,
+    queue: &Queue,
+) -> zbus::Result<()> {
     let unique = connection
         .unique_name()
         .map(|n| n.as_str().to_owned())
@@ -198,7 +206,12 @@ fn run_session(connection: &Connection, queue: &Queue) -> zbus::Result<()> {
         "CreateSession",
         &(options,),
     )?;
-    let created = response(&mut stream, &request_path(&unique, "frame_create"))?;
+    let (code, created) = response(&mut stream, &request_path(&unique, "frame_create"))?;
+    if code != 0 {
+        return Err(zbus::Error::Failure(format!(
+            "portal request refused ({code})"
+        )));
+    }
     let session = created
         .get("session_handle")
         .and_then(|v| v.downcast_ref::<&str>().ok())
@@ -223,6 +236,17 @@ fn run_session(connection: &Connection, queue: &Queue) -> zbus::Result<()> {
         "BindShortcuts",
         &(&session, shortcuts, "", bind),
     )?;
+    // GNOME 50 answers Cancel with 2 ("ended in some other way"), not with 1 ("cancelled").
+    let (code, _) = response(&mut stream, &request_path(&unique, "frame_bind"))?;
+    if code != 0 {
+        tracing::info!("global shortcuts were declined ({code})");
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused = true;
+        crate::window::wake_main_loop();
+        return Ok(());
+    }
 
     for message in stream {
         let message = message?;
@@ -251,6 +275,18 @@ fn run_session(connection: &Connection, queue: &Queue) -> zbus::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_reported_once() {
+        let mut hotkeys = GlobalHotkeys {
+            session: Arc::default(),
+            queue: Queue::default(),
+        };
+        assert!(!hotkeys.take_refusal());
+        hotkeys.session.lock().unwrap().refused = true;
+        assert!(hotkeys.take_refusal());
+        assert!(!hotkeys.take_refusal());
+    }
 
     // Registering is not tested here: it would open a dialog on a live desktop.
     #[test]

@@ -5,12 +5,13 @@
 <h1 align="center">frame-rust</h1>
 
 <p align="center">
-  <b>Live wallpapers for Windows, written in Rust.</b><br />
+  <b>Live wallpapers for Windows and Linux, written in Rust.</b><br />
   Your Wallpaper Engine scenes, videos, web pages, Live2D models and apps, running behind your desktop icons.
 </p>
 
 <p align="center">
   <a href="https://github.com/aliumutidiz/frame-rust/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-2ea043?style=for-the-badge" alt="Download for Windows" /></a>
+  <a href="#linux"><img src="https://img.shields.io/badge/Get%20it%20for%20Linux%20(experimental)-E95420?style=for-the-badge" alt="Get it for Linux (experimental)" /></a>
 </p>
 
 <p align="center">
@@ -18,6 +19,7 @@
   <a href="https://github.com/aliumutidiz/frame-rust/releases"><img src="https://img.shields.io/github/downloads/aliumutidiz/frame-rust/total?color=2ea043&label=downloads" alt="Total downloads" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(incl.%2024H2)-0078D4.svg" alt="Windows 10 and 11" />
+  <img src="https://img.shields.io/badge/Linux-GNOME%2046%2B%20on%20Wayland-E95420.svg" alt="Linux with GNOME 46 or newer on Wayland" />
 </p>
 
 <p align="center">
@@ -30,7 +32,8 @@
   <a href="#the-app">The app</a> ·
   <a href="#features">Features</a> ·
   <a href="#download">Download</a> ·
-  <a href="#linux-and-macos">Linux &amp; macOS</a> ·
+  <a href="#linux">Linux</a> ·
+  <a href="#macos">macOS</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#build-from-source">Build</a>
 </p>
@@ -62,13 +65,13 @@ Library, Discover, Now Playing, displays and settings. The window takes its colo
 | **Video and pictures** | `MP4`, `MKV`, `WebM`, `MOV`, `AVI`, `GIF`, `PNG`, `JPG`, `WebP`, hardware decoded |
 | **Web** | HTML/JS wallpapers with Wallpaper Engine's web API: properties, audio spectrum, media metadata, FPS cap |
 | **Live2D** | Cubism 3, 4 and 5 (`.model3.json`, `.zip`, `.7z`) with physics, blinking, idle motions, cursor tracking and hit areas |
-| **Application** | Any Windows `.exe`, embedded behind the icons and closed cleanly with the app |
+| **Application** | Any Windows `.exe`, embedded behind the icons and closed cleanly with the app (Windows only) |
 | **YouTube** | Stream or download through your own [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) |
 
 ### On your desktop
 
 - **Try on desktop:** see a wallpaper on your real desktop first. Keep it, or it goes back by itself after a minute.
-- **Several displays:** a different wallpaper on each one, the same on all, or one stretched across them.
+- **Several displays:** a different wallpaper on each one, the same on all, or one stretched across them (stretching is Windows only).
 - **Playlists:** timed rotation, per display if you like, with *Next Wallpaper* and *Next Playlist* in the tray.
 - **Your own music:** play a song of yours with any wallpaper.
 - **Pause rules:** fullscreen, maximized, battery, other audio playing, or per application.
@@ -84,7 +87,7 @@ The interface is available in English, Turkish, Spanish, Arabic and Simplified C
 
 ## Now Playing
 
-A wallpaper for whatever you are listening to in Spotify, Apple Music or any other Windows media player, with the album cover and a visualizer that follows the sound.
+A wallpaper for whatever you are listening to in Spotify, Apple Music or any other media player on Windows and Linux, with the album cover and a visualizer that follows the sound.
 
 <p align="center">
   <img src="docs/assets/now-playing.webp" alt="The Now Playing wallpaper with cover, track, progress and visualizer" width="820" />
@@ -94,26 +97,45 @@ A wallpaper for whatever you are listening to in Spotify, Apple Music or any oth
 
 ## Download
 
+### Windows
+
 1. Get **`frame-rust-*-win64-setup.msi`** (installer) or **`frame-rust-*-win64-portable.zip`** from **[Releases](https://github.com/aliumutidiz/frame-rust/releases/latest)**.
 2. Run **`frame-rust.exe`**. Video playback (`libmpv`, LGPL-2.1) is included.
 
 The builds are not code signed yet, so Windows SmartScreen may ask before the first start. The manager window uses Microsoft Edge WebView2, which Windows 11 and current Windows 10 already have.
 
+### Linux
+
+Linux support is new and experimental. The main tested system is Ubuntu 26.04 with GNOME 50. The package is for x86_64, Ubuntu 24.04 or newer, and GNOME 46 or newer on Wayland.
+
+1. Get **`frame-rust_*_amd64.deb`** from **[Releases](https://github.com/aliumutidiz/frame-rust/releases/latest)** and install it from the folder you saved it in:
+
+   ```sh
+   sudo apt install ./frame-rust_*_amd64.deb
+   ```
+
+2. Log out and back in, so GNOME finds the extension that comes with the package. It keeps the wallpaper behind your windows.
+3. Open **frame-rust** and press **Enable** in the notice about the extension.
+
+**Arch Linux** has a [`PKGBUILD`](linux/packaging/arch/README.md) to build the package yourself. **Hyprland** support is experimental and needs no extension. An AppImage build script is also available.
+
+Not on Linux yet: application wallpapers, one wallpaper stretched across displays, matching the lock screen and static wallpaper, hiding desktop icons, and automatic updates. Clicks inside wallpapers work on Hyprland but not on GNOME, and global hotkeys need GNOME 48 or newer. The [Linux user guide](docs/linux/USER_GUIDE.md) and [troubleshooting page](docs/linux/TROUBLESHOOTING.md) cover the rest.
+
+### macOS
+
+There is a community port for Apple Silicon (macOS 14.2+), developed and maintained by [@ExorTek](https://github.com/ExorTek) in **[ExorTek/frame-rust-for-mac](https://github.com/ExorTek/frame-rust-for-mac)**. Download the DMG from its [releases](https://github.com/ExorTek/frame-rust-for-mac/releases) and report macOS issues there.
+
+### Do I need Wallpaper Engine?
+
 | What you want to play | Needs Wallpaper Engine on Steam? |
 | --- | --- |
 | Video, picture, GIF, web, Live2D, application, the free sources in Discover | **No** |
-| YouTube | **No**, but needs `yt-dlp` (`winget install yt-dlp.yt-dlp`); `ffmpeg` is optional for HD downloads |
+| YouTube | **No**, but needs `yt-dlp` (`winget install yt-dlp.yt-dlp`, or `sudo apt install yt-dlp`); `ffmpeg` is optional for HD downloads |
 | Wallpaper Engine scenes and Steam Workshop | **Yes**: stock shaders and your subscriptions are read from your own installation |
 
-## Linux and macOS
-
-**Linux** is experimental: download the `.deb` from [Releases](https://github.com/aliumutidiz/frame-rust/releases/latest), or build the [Arch package](linux/packaging/arch/README.md). An AppImage build script is also available. Start with the [Linux user guide](docs/linux/USER_GUIDE.md).
-
-**macOS** (Apple Silicon, macOS 14.2+) has a community port, developed and maintained by [@ExorTek](https://github.com/ExorTek) in **[ExorTek/frame-rust-for-mac](https://github.com/ExorTek/frame-rust-for-mac)**. Download the DMG from its [releases](https://github.com/ExorTek/frame-rust-for-mac/releases) and report macOS issues there.
-
----
-
 ## Performance
+
+### Windows
 
 Measured on Windows 11 (Ryzen 9 8945H, Radeon 780M, RTX 4070 idle), 1920×1080 at 30 FPS, on an earlier 2.x build.
 
@@ -151,6 +173,25 @@ cargo build --release -p frame-ui -p frame-tools
 
 </details>
 
+### Linux
+
+Measured with the 3.0.0 `.deb` on Ubuntu 26.04 with GNOME 50 (i7-12650H, Intel UHD graphics, RTX 3050 Ti not used), on one virtual 1920×1080 display at 30 FPS.
+
+| Wallpaper | Memory | Graphics memory | CPU (one core) | GPU: 3D | GPU: video |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p video (H.264) | 78 MB | 93 MB | 3% | 4% | 8% |
+| 4K video (H.264) | 101 MB | 232 MB | 4% | 11% | 22% |
+| Picture (1080p) | 74 MB | 96 MB | under 1% | 0% | 0% |
+| GIF (480×270) | 71 MB | 59 MB | 2% | 1% | 0% |
+| Small scene (3 layers, 1 particle system) | 41 MB | 64 MB | 2% | 1% | 0% |
+| Web page (simple canvas animation) | 158 MB | 153 MB | 6% | 4% | 0% |
+| *Manager closed to the tray* | *18 MB* | *0 MB* | *0%* | *0%* | *0%* |
+| *Manager window open, empty library* | *223 MB* | *169 MB* | *under 1%* | *0%* | *0%* |
+
+- **Memory** is proportional set size (PSS): private memory plus a fair share of shared libraries, added up over all processes. **Graphics memory** comes on top; integrated graphics take it from normal RAM.
+- The manager is a separate process, so add its row to the wallpaper's.
+- These numbers can't be compared with the Windows ones: the computer, the wallpapers and the way memory is counted are all different. Steam Workshop scenes have not been measured on Linux.
+
 ## Known limitations
 
 - **Not every scene looks exactly like it does in Wallpaper Engine.** Some effects, custom shaders and lighting cases differ; 3D shadows and ambient occlusion are simplified.
@@ -159,11 +200,18 @@ cargo build --release -p frame-ui -p frame-tools
 
 ## Build from source
 
-Windows 10 or 11, stable Rust (edition 2024) and the MSVC build tools:
+**Windows** 10 or 11, stable Rust (edition 2024) and the MSVC build tools:
 
 ```powershell
 cargo build --release -p frame-ui -p frame-tools
 .\target\release\frame-ui.exe
+```
+
+**Linux**, with stable Rust (packages for Ubuntu; [Arch and more](docs/linux.md)):
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libwayland-dev libwebkit2gtk-4.1-dev libgtk-3-dev libmpv2
+linux/packaging/build-deb.sh   # dist/frame-rust_<version>_amd64.deb
 ```
 
 <details>
@@ -188,9 +236,10 @@ crates/
 ├── script/        SceneScript (QuickJS)
 ├── audio/         audio spectrum, media sessions, scene sound
 ├── video/         libmpv playback
-├── web/           WebView2 host and Wallpaper Engine web API
+├── web/           WebView2 and WebKitGTK hosts, Wallpaper Engine web API
 ├── ui/            the desktop app
 └── tools/         wallpaper worker and command line tools
+linux/             GNOME Shell extension, packaging and test scripts
 ```
 
 </details>

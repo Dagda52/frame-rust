@@ -16,7 +16,7 @@ wallpapers, see [Making wallpapers](MAKE_WALLPAPERS.md).
 |---|---|
 | Ubuntu 26.04, GNOME 50 | The main tested system. |
 | Ubuntu 26.10, GNOME 51 | Passed tests in a virtual machine without a real graphics card. |
-| GNOME 46 | The lowest supported version. It has [extra limits](GNOME.md#known-limits). The package built for Ubuntu 26.04 does not install on Ubuntu 24.04. |
+| GNOME 46 | The lowest supported version. It has [extra limits](GNOME.md#known-limits). The package on the releases page installs on Ubuntu 24.04; one you build on 26.04 does not. |
 | GNOME 47, 48, 49 | Accepted by the extension, not tested. |
 | Arch Linux, Hyprland | Experimental native layer-shell support. |
 
@@ -300,7 +300,9 @@ own playlist, every display shows its own wallpaper; this has no effect in **Clo
 | Ctrl + Alt + M | Mute or unmute |
 | Ctrl + Alt + N | Next wallpaper |
 
-These work everywhere on GNOME 48 and newer. GNOME asks you to confirm them. On GNOME 46 and 47
+These work everywhere on GNOME 48 and newer. GNOME asks you once to confirm them.
+**Cancel** turns **Enable global shortcuts** off; you can turn it on again at any time in
+**Settings**, **Playlists & Hotkeys**. On GNOME 46 and 47
 they do not work, even though the Settings page still lists them.
 
 Inside the app window: **/** searches, **Space** pauses, **Esc** closes menus.
