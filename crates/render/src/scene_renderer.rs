@@ -1589,6 +1589,8 @@ struct PreparedPuppetChannelmap {
 
 struct PreparedLayer {
     name: String,
+    /// A parent is hidden and nothing can show it, whatever this layer's own scripts say.
+    group_hidden: bool,
     /// Size of the layer's quad and its center as a fraction of that size.
     quad: ([f32; 2], [f32; 2]),
     /// How far a script moved the quad by changing the layer's `alignment`.
@@ -3207,6 +3209,12 @@ impl SceneRenderer {
                                 node_doc_indices.push(doc_layer_idx);
                                 node_obj_indices.push(idx);
                                 nodes.push(SceneNode::Image(Box::new(PreparedLayer {
+                                    group_hidden: is_group_hidden_for_good(
+                                        obj,
+                                        &obj_by_id,
+                                        &user_props,
+                                        &doc.objects,
+                                    ),
                                     quad: ([0.0; 2], [0.0; 2]),
                                     alignment_shift: Cell::default(),
                                     name: obj.name.clone(),
@@ -4457,6 +4465,7 @@ impl SceneRenderer {
             node_doc_indices.push(doc_layer_idx);
             node_obj_indices.push(idx);
             nodes.push(SceneNode::Image(Box::new(PreparedLayer {
+                group_hidden: is_group_hidden_for_good(obj, &obj_by_id, &user_props, &doc.objects),
                 quad: (quad_size, alignment_pivot(obj.alignment.as_deref())),
                 alignment_shift: Cell::default(),
                 name: obj.name.clone(),
@@ -6833,7 +6842,10 @@ impl SceneRenderer {
             // own alpha (light shafts) stay visible on a fully transparent layer. A composition
             // layer has no image of its own.
             let has_effects = layer.passes.len() > 1 && !layer.is_compose;
-            if !layer_visible || (!layer.fullscreen && !has_effects && layer_alpha <= 1e-4) {
+            if !layer_visible
+                || layer.group_hidden
+                || (!layer.fullscreen && !has_effects && layer_alpha <= 1e-4)
+            {
                 continue;
             }
             if let Some((text_renderer, runtime_text)) = &layer.text_source {
@@ -12333,6 +12345,41 @@ fn parents_of<'a>(
     std::iter::successors(parent(obj.parent), move |obj| parent(obj.parent)).take(MAX_PARENTS)
 }
 
+/// Whether some parent of `obj` is hidden and can never be shown: it has no script or timeline on
+/// its own visibility, and no script in the scene mentions it by name.
+fn is_group_hidden_for_good(
+    obj: &SceneObject,
+    obj_by_id: &HashMap<u64, &SceneObject>,
+    user_props: &BTreeMap<String, Value>,
+    objects: &[SceneObject],
+) -> bool {
+    let mut parent = obj.parent;
+    // The bound guards against parent cycles.
+    for _ in 0..16 {
+        let Some(&group) = parent.and_then(|id| obj_by_id.get(&id)) else {
+            return false;
+        };
+        let visible = group
+            .visible
+            .as_ref()
+            .and_then(|d| dynamic_to_bool(d, user_props))
+            .unwrap_or(true);
+        if !visible && !obj_can_become_visible(group) {
+            // Layers that repeat a name carry a number that scripts do not see.
+            let name = group.name.split(LAYER_KEY_SEPARATOR).next().unwrap_or("");
+            let named = !name.is_empty()
+                && any_script(objects, |source| {
+                    source.contains(&format!("'{name}'")) || source.contains(&format!("\"{name}\""))
+                });
+            if !named {
+                return true;
+            }
+        }
+        parent = group.parent;
+    }
+    false
+}
+
 fn is_ancestor_visible(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
@@ -14074,6 +14121,54 @@ void main() {
             r#""size": "60 60", "origin": "30 32 0", "config": { "passthrough": true }"#,
             [30, 32],
         );
+    }
+
+    #[test]
+    fn layers_in_a_group_that_stays_hidden_are_not_drawn() {
+        // Workshop 3299228616: clock variants turned off by a user option. Each child has a script of
+        // its own for `visible`, which must not bring it back.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let child = |x: u32, parent: u32| {
+            format!(
+                r#"{{ "name": "Digit", "parent": {parent}, "image": "models/bg.json",
+                    "origin": "{x} 0 0", "size": "16 16",
+                    "visible": {{ "script": "export function update() {{ return true; }}",
+                                 "value": true }} }}"#
+            )
+        };
+        let scene = format!(
+            r#"{{
+                "general": {{
+                    "orthogonalprojection": {{ "width": 64, "height": 64 }},
+                    "clearcolor": "0 0 0"
+                }},
+                "objects": [
+                    {{ "id": 1, "name": "Off", "visible": false, "origin": "16 32 0" }},
+                    {{ "id": 2, "name": "On", "origin": "48 32 0" }},
+                    {}, {}
+                ]
+            }}"#,
+            child(0, 1),
+            child(0, 2)
+        );
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ],
+        );
+        let rgba = renderer
+            .render_to_rgba(&gpu, 64, 64, 0.0, None)
+            .expect("frame");
+        assert!(is_near(color_at(&rgba, 48, 32), [255; 3]));
+        assert!(is_near(color_at(&rgba, 16, 32), [0; 3]));
     }
 
     #[test]
