@@ -23,6 +23,15 @@
 </p>
 
 <p align="center">
+  <a href="https://trendshift.io/repositories/426431?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-426431" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/426431/daily?language=Rust&amp;theme=dark" />
+      <img src="https://trendshift.io/api/badge/trendshift/repositories/426431/daily?language=Rust" alt="frame-rust on Trendshift: Rust repository of the day" width="250" height="55" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <img src="docs/assets/hero.webp" alt="Applying a wallpaper in frame-rust, followed by four animated scenes" width="900" />
   <br />
   <sub>Pick a wallpaper, apply it, and it takes over the desktop. Scenes are drawn by frame-rust itself. <a href="#wallpapers-shown">Credits</a></sub>
