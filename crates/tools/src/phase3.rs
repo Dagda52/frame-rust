@@ -496,6 +496,20 @@ fn wait_for_events(host: &DesktopHost, timeout_ms: u32) {
     host.wait_for_events(timeout_ms);
 }
 
+/// Waits for the next tick without the unevenness of a millisecond wait.
+#[cfg(windows)]
+fn wait_for_tick(host: &DesktopHost, timeout: Duration) {
+    host.wait_for_frame(timeout);
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_tick(host: &DesktopHost, timeout: Duration) {
+    wait_for_events(
+        host,
+        u32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(u32::MAX),
+    );
+}
+
 /// Runs GTK and WebKit for `timeout_ms`; the host reads its events on the next poll.
 #[cfg(target_os = "linux")]
 fn wait_for_events(_host: &DesktopHost, timeout_ms: u32) {
@@ -700,12 +714,7 @@ fn run_web_event_loop(
             if now >= next_tick {
                 break ev;
             }
-            let wait_ms = (next_tick - now).as_millis().min(250) as u32;
-            if wait_ms > 0 {
-                wait_for_events(host, wait_ms);
-            } else {
-                std::thread::yield_now();
-            }
+            wait_for_tick(host, (next_tick - now).min(Duration::from_millis(250)));
         };
 
         let now = Instant::now();

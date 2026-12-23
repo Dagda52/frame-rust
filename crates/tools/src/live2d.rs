@@ -541,12 +541,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
             if now >= next_frame || !windows_revealed {
                 break Some(ev);
             }
-            let wait_ms = (next_frame - now).as_millis().min(250) as u32;
-            if wait_ms > 0 {
-                host.wait_for_events(wait_ms);
-            } else {
-                std::thread::yield_now();
-            }
+            host.wait_for_frame((next_frame - now).min(Duration::from_millis(250)));
         };
 
         let Some(ev) = ev else {

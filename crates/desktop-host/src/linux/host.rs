@@ -263,6 +263,11 @@ impl DesktopHost {
         }
     }
 
+    /// Like [`Self::wait_for_events`], for pacing frames. Sleeps are already precise here.
+    pub fn wait_for_frame(&self, timeout: Duration) {
+        self.wait_for_events(u32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(u32::MAX));
+    }
+
     /// Dispatches pending Wayland events, reconciles monitors, and reads the cursor.
     ///
     /// **Removed-window contract:** a window whose monitor appears in `topology_diff.removed`

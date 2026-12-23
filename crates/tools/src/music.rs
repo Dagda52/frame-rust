@@ -544,16 +544,18 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             }
 
             // Sleep cleanly to keep idle GPU at ~0% when paused, stopped, or visualizer is off.
-            let wait_ms = if continuous {
-                (next_frame.saturating_duration_since(now))
-                    .as_millis()
-                    .clamp(4, 100) as u32
-            } else if bundle.renderer.is_playing() {
-                250
+            if continuous {
+                let left = next_frame.saturating_duration_since(now);
+                host.wait_for_frame(
+                    left.clamp(Duration::from_millis(1), Duration::from_millis(100)),
+                );
             } else {
-                350
-            };
-            host.wait_for_events(wait_ms);
+                host.wait_for_events(if bundle.renderer.is_playing() {
+                    250
+                } else {
+                    350
+                });
+            }
         };
 
         let Some(ev) = ev else {

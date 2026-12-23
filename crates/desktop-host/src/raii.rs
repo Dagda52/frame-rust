@@ -1,11 +1,59 @@
 //! RAII wrappers for Win32 handles so OS resources cannot leak.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBRUSH, HDC, HGDIOBJ, ReleaseDC};
 use windows::Win32::System::Power::{HPOWERNOTIFY, UnregisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+    TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, UnregisterClassW};
 use windows::core::PCWSTR;
+
+/// Owns a high resolution waitable timer (Windows 10 1803 and later).
+#[derive(Debug)]
+pub(crate) struct FrameTimer(HANDLE);
+
+impl FrameTimer {
+    /// Returns `None` where the system has no high resolution timers.
+    pub(crate) fn new() -> Option<Self> {
+        // SAFETY: No attributes and no name; the handle is closed by `Drop`.
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+
+    /// Signals the timer once, `after` from now. Returns whether it was set.
+    pub(crate) fn set(&self, after: std::time::Duration) -> bool {
+        // A negative due time is relative, in 100 ns units.
+        let due = -i64::try_from(after.as_nanos() / 100)
+            .unwrap_or(i64::MAX)
+            .max(1);
+        // SAFETY: The handle is live and `due` outlives the call; no completion routine.
+        unsafe { SetWaitableTimer(self.0, &due, 0, None, None, false) }.is_ok()
+    }
+
+    pub(crate) const fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        // SAFETY: The handle came from `CreateWaitableTimerExW` and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 /// Owns a Win32 `HWND` and destroys it via `DestroyWindow` on drop.
 #[derive(Debug)]
@@ -213,4 +261,29 @@ impl Drop for PowerNotifyGuard {
 #[must_use]
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    #[test]
+    fn frame_timer_wakes_well_before_the_system_timer_would() {
+        let timer = FrameTimer::new().expect("high resolution timers need Windows 10 1803");
+        // The best of several tries, so a busy test machine does not fail it.
+        let best = (0..20)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                assert!(timer.set(std::time::Duration::from_millis(3)));
+                // SAFETY: The timer handle is live for the whole wait.
+                unsafe {
+                    WaitForSingleObject(timer.raw(), 200);
+                }
+                started.elapsed()
+            })
+            .min()
+            .expect("tries");
+        assert!(best.as_millis() >= 2 && best.as_millis() < 10, "{best:?}");
+    }
 }

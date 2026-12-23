@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,7 +35,7 @@ use crate::pause::{
     PauseReason, evaluate_app_rule_mute, evaluate_pause_states, sample_live_pause_signals,
 };
 use crate::raii::{
-    OwnedHwnd, PowerNotifyGuard, WindowClassGuard, WtsSessionNotifyGuard, to_wide_null,
+    FrameTimer, OwnedHwnd, PowerNotifyGuard, WindowClassGuard, WtsSessionNotifyGuard, to_wide_null,
 };
 use crate::window::{Synthetic24h2Host, WallpaperWindow};
 pub use crate::{DesktopHostConfig, HostFrameEvents};
@@ -89,6 +90,7 @@ pub struct DesktopHost {
     last_cursor: Option<CursorSnapshot>,
     last_pause_states: Arc<HashMap<String, PauseReason>>,
     last_app_rule_mute: bool,
+    frame_timer: Option<FrameTimer>,
 }
 
 impl DesktopHost {
@@ -207,6 +209,7 @@ impl DesktopHost {
             last_cursor: None,
             last_pause_states: Arc::new(HashMap::new()),
             last_app_rule_mute: false,
+            frame_timer: FrameTimer::new(),
         };
         host.refresh_pause_states();
         Ok(host)
@@ -282,6 +285,27 @@ impl DesktopHost {
         // until any message arrives in this thread's queue or `timeout_ms` expires.
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+
+    /// Sleeps until `timeout` has passed or a Win32 message arrives, for pacing frames.
+    ///
+    /// [`Self::wait_for_events`] wakes on the next tick of the system timer, about every 15.6 ms,
+    /// so frames paced with it arrive unevenly and motion stutters. This wakes on time.
+    pub fn wait_for_frame(&self, timeout: Duration) {
+        let timeout_ms = u32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1);
+        let Some(timer) = self.frame_timer.as_ref().filter(|t| t.set(timeout)) else {
+            self.wait_for_events(timeout_ms);
+            return;
+        };
+        // SAFETY: One live timer handle; the millisecond timeout is only a backstop.
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&[timer.raw()]),
+                timeout_ms.saturating_add(50),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
         }
     }
 
