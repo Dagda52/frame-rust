@@ -687,6 +687,24 @@ fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+#[cfg(target_os = "linux")]
+fn winhttp_https_post_form(host: &str, path: &str, form_body: &str) -> Result<String, String> {
+    use crate::linux::http::{self, HttpError};
+
+    let user_agent = concat!(
+        "frame-rust/",
+        env!("CARGO_PKG_VERSION"),
+        " (X11; Linux x86_64)"
+    );
+    let body = http::post_form(host, path, user_agent, form_body, 4 * 1024 * 1024).map_err(
+        |err| match err {
+            HttpError::Status(status) => format!("Steam Workshop returned HTTP {status}"),
+            other => format!("Failed to reach Steam Workshop: {other}"),
+        },
+    )?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Redirects may only stay on `https://steamcommunity.com`.
 #[cfg(target_os = "linux")]
 fn checked_redirect(url: &str) -> Result<(String, String), String> {
@@ -785,6 +803,7 @@ fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+#[cfg(windows)]
 fn winhttp_https_post_form(host: &str, path: &str, form_body: &str) -> Result<String, String> {
     let ua = encode_wide(concat!(
         "frame-rust/",

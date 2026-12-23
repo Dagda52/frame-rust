@@ -195,6 +195,41 @@ where
     )
 }
 
+/// Performs `POST https://{host}{path}` with a URL-encoded form body and returns at most
+/// `max_bytes` of the reply. Redirects are not followed.
+pub(crate) fn post_form(
+    host: &str,
+    path: &str,
+    user_agent: &str,
+    form: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    check_proxy_env(|name| std::env::var_os(name)).map_err(HttpError::Transport)?;
+    let url = format!("https://{host}{path}");
+    let response = UreqTransport::new(true, STALL_TIMEOUT)
+        .0
+        .post(&url)
+        .header("User-Agent", user_agent)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form)
+        .map_err(|e| HttpError::Transport(e.to_string()))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(HttpError::Status(status));
+    }
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| HttpError::Body(e.to_string()))?;
+    if body.len() > max_bytes {
+        return Err(HttpError::TooLarge);
+    }
+    Ok(body)
+}
+
 /// Turns a `Location` value into an absolute `https://` URL relative to `host`.
 fn absolute_location(host: &str, location: &str) -> Result<String, HttpError> {
     if location.starts_with("https://") {
