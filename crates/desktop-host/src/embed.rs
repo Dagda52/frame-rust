@@ -493,36 +493,59 @@ pub fn show_embedded_window(child_hwnd: HWND, target: &DesktopEmbedTarget) {
     }
 }
 
-/// Re-pins an embedded wallpaper window strictly behind `SHELLDLL_DefView` if a child surface
-/// (such as `libmpv` D3D11 flip or WebView2) or Explorer desktop click floated it to the top of
-/// `Progman`'s Z-order.
-pub fn ensure_window_behind_icons(child_hwnd: HWND, target: &DesktopEmbedTarget) {
+/// Class names of the windows in front of `child_hwnd` among its siblings, nearest first.
+pub fn classes_in_front(child_hwnd: HWND) -> Vec<String> {
+    let mut classes = Vec::new();
+    let mut hwnd = child_hwnd;
+    // A bound, in case the order changes under the walk.
+    while classes.len() < 16 {
+        // SAFETY: Read-only walk of the window order; a stale handle only yields an error.
+        let Ok(prev) = (unsafe { GetWindow(hwnd, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.0.is_null() {
+            break;
+        }
+        let mut buf = [0u16; 64];
+        // SAFETY: `buf` is writable for its whole length.
+        let len = unsafe { GetClassNameW(prev, &mut buf) } as usize;
+        classes.push(String::from_utf16_lossy(&buf[..len.min(buf.len())]));
+        hwnd = prev;
+    }
+    classes
+}
+
+/// A wallpaper window belongs right behind the icons: not in front of them (nothing in front at
+/// all), and not behind a `WorkerW`, where Windows draws its own wallpaper over it (#91).
+fn is_out_of_place(in_front: &[String]) -> bool {
+    in_front.is_empty() || in_front.iter().any(|class| class == "WorkerW")
+}
+
+/// Re-pins an embedded wallpaper window right behind `SHELLDLL_DefView` if it floated above the
+/// desktop icons or sank behind the Windows wallpaper. Returns `true` if it had to move it.
+pub fn ensure_window_behind_icons(child_hwnd: HWND, target: &DesktopEmbedTarget) -> bool {
     if child_hwnd.0.is_null() {
-        return;
+        return false;
     }
     let Some(defview) = target.insert_after_hwnd else {
-        return;
+        return false;
     };
-    // SAFETY: `child_hwnd` is caller-owned and non-null; `GW_HWNDPREV` inspects the sibling
-    // immediately in front of it without mutating state.
-    let prev = unsafe { GetWindow(child_hwnd, GW_HWNDPREV) }
-        .ok()
-        .filter(|h| !h.0.is_null());
-    if prev.is_none() {
-        tracing::debug!("wallpaper window floated above SHELLDLL_DefView; restoring Z-order");
-        // SAFETY: Re-pins `child_hwnd` behind `defview` without moving, resizing, or activating.
-        unsafe {
-            let _ = SetWindowPos(
-                child_hwnd,
-                Some(defview),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+    if !is_out_of_place(&classes_in_front(child_hwnd)) {
+        return false;
     }
+    // SAFETY: Re-pins `child_hwnd` behind `defview` without moving, resizing, or activating.
+    unsafe {
+        SetWindowPos(
+            child_hwnd,
+            Some(defview),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
 }
 
 /// Triggers a non-destructive repaint of the desktop host window after removing
@@ -666,5 +689,18 @@ mod tests {
             select_embed_target(empty_snapshot(0)),
             Err(DesktopHostError::ProgmanNotFound)
         ));
+    }
+
+    #[test]
+    fn a_window_over_the_icons_or_under_the_windows_wallpaper_is_moved() {
+        let classes = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(is_out_of_place(&classes(&[])));
+        assert!(is_out_of_place(&classes(&["WorkerW", "SHELLDLL_DefView"])));
+        assert!(!is_out_of_place(&classes(&["SHELLDLL_DefView"])));
+        // Another display's wallpaper window may sit between.
+        assert!(!is_out_of_place(&classes(&[
+            "FrameRustWallpaperWindow_1",
+            "SHELLDLL_DefView"
+        ])));
     }
 }

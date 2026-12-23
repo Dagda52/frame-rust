@@ -1112,13 +1112,10 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     };
 
     #[cfg(windows)]
-    if ready_event.is_some() {
-        let delay = stall_watch::start_delay(env::var("FRAME_RUST_START_DELAY_MS").ok().as_deref());
-        if !delay.is_zero() {
-            eprintln!("waiting {delay:?} before the first player (FRAME_RUST_START_DELAY_MS)");
-            thread::sleep(delay);
-        }
-    }
+    eprintln!(
+        "match windows wallpaper={} lock screen={}",
+        saved_settings.sync_windows_wallpaper, saved_settings.sync_windows_lockscreen
+    );
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
     // Clone mode can decode once and show that picture on every display (#85).
@@ -1321,20 +1318,29 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         }
 
         #[cfg(windows)]
+        {
+            let moved = host.take_moved_behind_icons();
+            if moved > 0 {
+                eprintln!(
+                    "t={:.1}s moved {moved} wallpaper window(s) back behind the icons",
+                    start.elapsed().as_secs_f32()
+                );
+            }
+        }
+        #[cfg(windows)]
         if trace.due(start.elapsed()) {
             for (name, player) in &players {
                 let stats = player.query_stats();
                 eprintln!(
-                    "[{name}] t={}s position={:?} duration={:?} pause={:?} ready={} fps={:?} dropped={:?} vo={:?} hwdec={:?}",
+                    "[{name}] t={}s position={:?} pause={:?} fps={:?} dropped={:?} decoder/delayed/mistimed={:?} hwdec={:?} in_front={:?}",
                     start.elapsed().as_secs(),
                     player.position_secs(),
-                    player.duration_secs(),
                     events.pause_states.get(name),
-                    player.is_video_ready(),
                     stats.estimated_fps,
                     stats.dropped_frames,
-                    stats.active_vo,
+                    player.late_frames(),
                     stats.active_hwdec,
+                    host.classes_in_front(name),
                 );
             }
         }

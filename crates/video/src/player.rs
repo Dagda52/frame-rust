@@ -196,12 +196,8 @@ impl Default for VideoPlayerConfig {
     }
 }
 
-/// The mpv property counting frames the video output dropped.
-#[cfg(windows)]
-const DROPPED_FRAMES_PROPERTY: &str = "vo-drop-frame-count";
-/// The mpv property counting frames the video output dropped; mpv 0.41 no longer has the older
-/// name `vo-drop-frame-count`.
-#[cfg(not(windows))]
+/// The mpv property counting frames the video output dropped; mpv 0.41 and newer no longer have
+/// the older name `vo-drop-frame-count`.
 const DROPPED_FRAMES_PROPERTY: &str = "frame-drop-count";
 
 /// Live runtime telemetry reported by `libmpv` (used by benchmarks and diagnostics).
@@ -449,11 +445,11 @@ impl VideoPlayer {
         for &(opt, val) in config.backend.mpv_backend_options() {
             handle.set_option_string(opt, val)?;
         }
-        // An experiment for a freeze of the presented picture (#91): the older blt model.
+        // An experiment for a freeze of the presented picture (#91): decode on the processor.
         #[cfg(windows)]
-        if std::env::var("FRAME_RUST_D3D11_FLIP").is_ok_and(|v| v.eq_ignore_ascii_case("no")) {
-            handle.set_option_string("d3d11-flip", "no")?;
-            eprintln!("d3d11-flip=no (FRAME_RUST_D3D11_FLIP)");
+        if std::env::var("FRAME_RUST_HWDEC").is_ok_and(|v| v.eq_ignore_ascii_case("no")) {
+            handle.set_option_string("hwdec", "no")?;
+            eprintln!("hwdec=no (FRAME_RUST_HWDEC)");
         }
 
         if let Some(vf) = mpv_flip_vf(config.flip_x, config.flip_y) {
@@ -724,6 +720,17 @@ impl VideoPlayer {
             audio_bitrate_bps: self.handle.get_property_f64("audio-bitrate"),
             video_codec: self.handle.get_property_string("video-codec"),
         }
+    }
+
+    /// Frames the decoder dropped, and frames the video output showed late or at the wrong time.
+    #[must_use]
+    pub fn late_frames(&self) -> [Option<i64>; 3] {
+        [
+            "decoder-frame-drop-count",
+            "vo-delayed-frame-count",
+            "mistimed-frame-count",
+        ]
+        .map(|name| self.handle.get_property_i64(name))
     }
 
     /// Returns the configured [`MpvRenderBackend`].

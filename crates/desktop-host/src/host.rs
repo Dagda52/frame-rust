@@ -81,6 +81,7 @@ pub struct DesktopHost {
     target: DesktopEmbedTarget,
     windows: Vec<WallpaperWindow>,
     monitors_cache: Vec<MonitorInfo>,
+    moved_behind_icons: u32,
     observer_hwnd: OwnedHwnd,
     _observer_class: WindowClassGuard,
     _wts_guard: Option<WtsSessionNotifyGuard>,
@@ -200,6 +201,7 @@ impl DesktopHost {
             target,
             windows,
             monitors_cache,
+            moved_behind_icons: 0,
             observer_hwnd,
             _observer_class: observer_class,
             _wts_guard: wts_guard,
@@ -254,6 +256,21 @@ impl DesktopHost {
                 crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target);
             }
         }
+    }
+
+    /// How often windows had to be moved back behind the icons since the last call.
+    pub fn take_moved_behind_icons(&mut self) -> u32 {
+        std::mem::take(&mut self.moved_behind_icons)
+    }
+
+    /// Class names of the windows in front of the wallpaper window of `monitor`, nearest first.
+    #[must_use]
+    pub fn classes_in_front(&self, monitor: &str) -> Vec<String> {
+        self.windows
+            .iter()
+            .find(|w| w.monitor().device_name == monitor)
+            .map(|w| crate::embed::classes_in_front(w.hwnd()))
+            .unwrap_or_default()
     }
 
     /// Samples the live cursor position directly via `GetCursorPos` once per frame
@@ -350,7 +367,9 @@ impl DesktopHost {
             self.refresh_pause_states();
             if !self.config.synthetic_host {
                 for win in &self.windows {
-                    crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target);
+                    if crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target) {
+                        self.moved_behind_icons += 1;
+                    }
                 }
             }
         }
