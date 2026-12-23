@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -36,9 +37,15 @@ struct CursorOutput<'a> {
 }
 
 #[derive(Debug, PartialEq)]
+enum OutputKey {
+    Global(isize),
+    Connector(String),
+}
+
+#[derive(Debug, PartialEq)]
 enum CursorReport {
     Metadata {
-        positions: Vec<(isize, (i32, i32))>,
+        positions: Vec<(OutputKey, (i32, i32))>,
         logical: bool,
     },
     Global((i32, i32)),
@@ -50,7 +57,10 @@ fn project_cursor(report: &CursorReport, outputs: &[CursorOutput<'_>]) -> Option
             CursorReport::Metadata { positions, logical } => (
                 positions
                     .iter()
-                    .find(|(id, _)| *id == output.monitor.handle)?
+                    .find(|(key, _)| match key {
+                        OutputKey::Global(id) => *id == output.monitor.handle,
+                        OutputKey::Connector(name) => name == &output.monitor.device_name,
+                    })?
                     .1,
                 *logical,
             ),
@@ -199,7 +209,10 @@ fn watch(cache: &Mutex<Cache>, stop: &AtomicBool) {
     if !stop.load(Ordering::Acquire) {
         tracing::debug!("cursor metadata unavailable; using Hyprland IPC");
     }
-    let path = directory.join(".socket.sock");
+    watch_ipc(&directory.join(".socket.sock"), cache, stop);
+}
+
+fn watch_ipc(path: &Path, cache: &Mutex<Cache>, stop: &AtomicBool) {
     while !stop.load(Ordering::Acquire) {
         let requested = cache
             .lock()
@@ -207,25 +220,19 @@ fn watch(cache: &Mutex<Cache>, stop: &AtomicBool) {
             .requested_at
             .elapsed()
             < IPC_IDLE;
-        let delay = if requested {
-            let report = query_cursor(&path).map(CursorReport::Global);
+        if requested {
+            let report = query_cursor(path).map(CursorReport::Global);
+            let delay = if report.is_some() {
+                IPC_SAMPLE_INTERVAL
+            } else {
+                IPC_IDLE
+            };
             cache.lock().unwrap_or_else(PoisonError::into_inner).report = report;
-            IPC_SAMPLE_INTERVAL
+            // A new frame request cannot shorten this interval.
+            thread::sleep(delay);
         } else {
             cache.lock().unwrap_or_else(PoisonError::into_inner).report = None;
-            IPC_IDLE
-        };
-        // A continuous stream of frame requests must not bypass the polling interval.
-        let until = Instant::now() + delay;
-        while !stop.load(Ordering::Acquire) {
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            thread::park_timeout(remaining);
-            if !requested {
-                break;
-            }
+            thread::park_timeout(IPC_IDLE);
         }
     }
 }
@@ -243,12 +250,17 @@ impl Session {
     }
 }
 
+struct MetadataOutput {
+    proxy: wl_output::WlOutput,
+    connector: Option<String>,
+}
+
 #[derive(Default)]
 struct MetadataState {
     ready: bool,
     sources: Option<(u32, ExtOutputImageCaptureSourceManagerV1)>,
     capture: Option<(u32, ExtImageCopyCaptureManagerV1)>,
-    outputs: BTreeMap<u32, wl_output::WlOutput>,
+    outputs: BTreeMap<u32, MetadataOutput>,
     seats: BTreeMap<u32, (wl_seat::WlSeat, bool)>,
     pointer: Option<(u32, wl_pointer::WlPointer)>,
     sessions: BTreeMap<u32, Session>,
@@ -283,7 +295,7 @@ impl MetadataState {
         };
         for (&id, output) in &self.outputs {
             self.sessions.entry(id).or_insert_with(|| {
-                let source = sources.create_source(output, qh, ());
+                let source = sources.create_source(&output.proxy, qh, ());
                 let cursor = capture.create_pointer_cursor_session(&source, pointer, qh, id);
                 Session {
                     source,
@@ -299,7 +311,17 @@ impl MetadataState {
             positions: self
                 .sessions
                 .iter()
-                .filter_map(|(&id, session)| Some((id as isize, session.position?)))
+                .filter_map(|(&id, session)| {
+                    let key = self
+                        .outputs
+                        .get(&id)?
+                        .connector
+                        .as_ref()
+                        .map_or(OutputKey::Global(id as isize), |name| {
+                            OutputKey::Connector(name.clone())
+                        });
+                    Some((key, session.position?))
+                })
                 .collect(),
             logical,
         }
@@ -371,9 +393,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for MetadataState {
                 version,
             } => match interface.as_str() {
                 "wl_output" => {
-                    state
-                        .outputs
-                        .insert(name, registry.bind(name, version.min(3), qh, ()));
+                    state.outputs.insert(
+                        name,
+                        MetadataOutput {
+                            proxy: registry.bind(name, version.min(4), qh, name),
+                            connector: None,
+                        },
+                    );
                 }
                 "wl_seat" => {
                     state
@@ -393,9 +419,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for MetadataState {
                     session.destroy();
                 }
                 if let Some(output) = state.outputs.remove(&name)
-                    && output.version() >= 3
+                    && output.proxy.version() >= 3
                 {
-                    output.release();
+                    output.proxy.release();
                 }
                 if let Some((seat, _)) = state.seats.remove(&name)
                     && seat.version() >= 5
@@ -473,7 +499,22 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u32> for MetadataState {
     }
 }
 
-delegate_noop!(MetadataState: ignore wl_output::WlOutput);
+impl Dispatch<wl_output::WlOutput, u32> for MetadataState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(output) = state.outputs.get_mut(id)
+        {
+            output.connector = Some(name);
+        }
+    }
+}
 delegate_noop!(MetadataState: ignore wl_pointer::WlPointer);
 delegate_noop!(MetadataState: ignore ExtImageCaptureSourceV1);
 delegate_noop!(MetadataState: ignore ExtOutputImageCaptureSourceManagerV1);
@@ -513,7 +554,10 @@ mod tests {
             },
         ];
         let report = CursorReport::Metadata {
-            positions: vec![(1, (-1, 100)), (2, (720, 1280))],
+            positions: vec![
+                (OutputKey::Global(1), (-1, 100)),
+                (OutputKey::Global(2), (720, 1280)),
+            ],
             logical: true,
         };
         let result = project_cursor(&report, &outputs).expect("cursor on rotated second output");
@@ -533,7 +577,7 @@ mod tests {
             logical_size: (1536, 864),
         };
         let report = CursorReport::Metadata {
-            positions: vec![(1, (960, 540))],
+            positions: vec![(OutputKey::Global(1), (960, 540))],
             logical: false,
         };
         let result = project_cursor(&report, &[output]).expect("cursor on output");
@@ -555,6 +599,24 @@ mod tests {
     }
 
     #[test]
+    fn metadata_matches_connector_identity_across_connections() {
+        let monitor = monitor("DP-1", 17, PixelRect::new(0, 0, 1920, 1080));
+        let output = CursorOutput {
+            monitor: &monitor,
+            origin: (0, 0),
+            logical_size: (1920, 1080),
+        };
+        let report = CursorReport::Metadata {
+            positions: vec![(OutputKey::Connector("DP-1".into()), (200, 150))],
+            logical: false,
+        };
+        assert_eq!(
+            project_cursor(&report, &[output]).unwrap().local_px,
+            (200, 150)
+        );
+    }
+
+    #[test]
     fn cursor_image_overlap_and_missing_output_do_not_produce_a_snapshot() {
         let monitor = monitor("DP-1", 1, PixelRect::new(0, 0, 1920, 1080));
         let output = CursorOutput {
@@ -563,10 +625,85 @@ mod tests {
             logical_size: (1536, 864),
         };
         let report = CursorReport::Metadata {
-            positions: vec![(1, (1536, 0)), (2, (100, 100))],
+            positions: vec![
+                (OutputKey::Global(1), (1536, 0)),
+                (OutputKey::Global(2), (100, 100)),
+            ],
             logical: true,
         };
         assert!(project_cursor(&report, &[output]).is_none());
+    }
+
+    #[test]
+    fn ipc_failure_clears_stale_position_and_backs_off_before_reconnecting() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let path = std::env::temp_dir().join(format!("frame-cursor-ipc-{}", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let (time_tx, time_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut request = [0; 11];
+            let mut first = listener.accept().unwrap().0;
+            first.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/cursorpos");
+            first.write_all(b"not JSON").unwrap();
+            time_tx.send(Instant::now()).unwrap();
+            drop(first);
+            let mut second = listener.accept().unwrap().0;
+            second.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/cursorpos");
+            time_tx.send(Instant::now()).unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            second.write_all(br#"{"x":-42,"y":17}"#).unwrap();
+        });
+        let cache = Arc::new(Mutex::new(Cache {
+            requested_at: Instant::now(),
+            report: Some(CursorReport::Global((99, 99))),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = thread::spawn({
+            let cache = Arc::clone(&cache);
+            let stop = Arc::clone(&stop);
+            let path = path.clone();
+            move || watch_ipc(&path, &cache, &stop)
+        });
+
+        let first = time_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let delay = loop {
+            let mut cache = cache.lock().unwrap();
+            cache.requested_at = Instant::now();
+            if let Ok(second) = time_rx.try_recv() {
+                assert!(cache.report.is_none(), "failed IPC report was retained");
+                break second.duration_since(first);
+            }
+            drop(cache);
+            assert!(Instant::now() < deadline, "cursor query did not retry");
+            thread::sleep(Duration::from_millis(5));
+        };
+        reply_tx.send(()).unwrap();
+        loop {
+            let mut cache = cache.lock().unwrap();
+            cache.requested_at = Instant::now();
+            if cache.report == Some(CursorReport::Global((-42, 17))) {
+                break;
+            }
+            drop(cache);
+            assert!(Instant::now() < deadline, "cursor query did not recover");
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            delay >= IPC_IDLE,
+            "failed IPC retry was too early: {delay:?}"
+        );
     }
 
     #[test]
