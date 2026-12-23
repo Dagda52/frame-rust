@@ -291,6 +291,72 @@ fn hostile_frame_is_refused(view: &mut WebWallpaperView, remote: &str) {
     println!("hostile frame: refused, the page's own write kept");
 }
 
+/// Uses a real background surface and WebKit document. No pointer motion is generated.
+#[test]
+#[ignore = "needs a live layer-shell compositor, gtk-layer-shell and FRAME_WEB_TEST_DIR"]
+fn interactive_layer_shell_suppresses_synthetic_clicks() {
+    super::super::init_gtk().expect("GTK");
+    let display = gtk::gdk::Display::default().expect("display");
+    let monitor = display.monitor(0).expect("monitor");
+    let geometry = monitor.geometry();
+    let scale = monitor.scale_factor().max(1) as u32;
+    let base = std::path::PathBuf::from(
+        std::env::var("FRAME_WEB_TEST_DIR").expect("set FRAME_WEB_TEST_DIR to a scratch directory"),
+    );
+    fs::create_dir_all(&base).expect("fixture dir");
+    fs::write(
+        base.join("index.html"),
+        r#"<!doctype html><meta charset="utf-8"><body style="margin:0;background:#246">
+<script>
+window.syntheticClicks = 0;
+addEventListener("mousedown", e => { if (!e.isTrusted) ++window.syntheticClicks; });
+addEventListener("mouseup", e => { if (!e.isTrusted) ++window.syntheticClicks; });
+</script>"#,
+    )
+    .expect("page");
+
+    for (interactive, expected) in [(false, 2.0), (true, 0.0)] {
+        let target = LinuxMonitorTarget {
+            connector: "test".to_string(),
+            logical_origin: (geometry.x(), geometry.y()),
+            layer_shell: true,
+            interactive,
+            allow_web_redirects: false,
+        };
+        let config = WebWallpaperConfig {
+            root_dir: base.clone(),
+            entry_file: "index.html".to_string(),
+            width: geometry.width().max(1) as u32 * scale,
+            height: geometry.height().max(1) as u32 * scale,
+            target_fps: 30,
+            language: "en-us".to_string(),
+            project: None,
+            devtools: false,
+            muted: true,
+            render_scale_percent: 100,
+            high_perf_gpu: false,
+            dpi_scale: scale as f32,
+            css_filter: None,
+            css_transform: None,
+        };
+        let mut wallpaper = WebWallpaperView::build_for_monitor(&target, config).expect("view");
+        let started = Instant::now();
+        while !wallpaper.is_presented() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "never presented"
+            );
+            run(&mut wallpaper, 10);
+        }
+        wallpaper.forward_mouse_button(10, 10, true).expect("press");
+        wallpaper
+            .forward_mouse_button(10, 10, false)
+            .expect("release");
+        run(&mut wallpaper, 100);
+        assert_eq!(number(&mut wallpaper, "window.syntheticClicks"), expected);
+    }
+}
+
 #[test]
 #[ignore = "needs linux/scripts/web-live-test.sh (headless compositor and HTTPS page)"]
 fn web_view_against_a_live_compositor() {

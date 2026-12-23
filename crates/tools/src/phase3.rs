@@ -742,11 +742,11 @@ fn run_web_event_loop(
         next_tick = (next_tick + active_tick).max(now);
 
         let mut repin_behind_icons = false;
+        let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
         if let Some(cursor) = host.sample_cursor_now()
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
             let pressed_down = cursor.over_desktop
                 && ((lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed));
@@ -806,7 +806,6 @@ fn run_web_event_loop(
             }
             prev_lbutton_down = lbutton_down;
         } else {
-            let (lbutton_down, _) = host.poll_left_mouse_button();
             if !lbutton_down {
                 active_drag_monitor = None;
             }
