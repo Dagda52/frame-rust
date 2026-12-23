@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Released v3.1.0 (2026-12-23)** — the entries below marked unreleased ship in it. Notes: `docs/releases/v3.1.0.md`.
 - **Unreleased (`main`, 2026-12-23)** — merged `#108` (album covers in scenes, script timelines). Covers from Spotify lose the frame and logo it adds around them (discussion `#123`); the layout follows what ModernFlyouts documents and was tested with a synthetic picture only, as Spotify is not installed here.
 - **Unreleased (`main`, 2026-12-23)** — scene memory: identical passes share one pipeline, fonts load only the glyphs in use, sound files are not copied. Across 37 local scenes the median committed memory went from 344 to 174 MB (17 scenes save over 100 MB, none grew); frames are unchanged. `FRAME_RUST_MEMORY_REPORT` lists a scene's GPU allocations. Open: sprite sheet page streaming, embedded 4K video decoder surfaces (driver), still pictures without a WebView2.
 - **Unreleased (`main`, 2026-12-23)** — `#126` memory: videos at least 4/3 larger than their display are scaled on the video processor before decoding (graphics memory for a 4K video on 1080p: about 110 MB less, 3D load roughly halved), and the video workers give back load-time pages. Merged `#127` (Arch package tests). `#91` confirmed fixed by its reporter with the diagnostic build. Still heavy and untouched: scenes with embedded 4K videos (`3761154611`, ~1.2 GB graphics memory) or very large animation sheets (`3577990983`).

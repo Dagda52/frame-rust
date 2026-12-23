@@ -111,8 +111,8 @@ jobs:
             dist/frame-rust-*-win64-portable.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
-          # 3.0.0 is checked by hand before it is offered to the in-app updater.
-          prerelease: ${{ github.ref_name == 'v3.0.0' }}
+          # 3.1.0 is checked by hand before it is offered to the in-app updater.
+          prerelease: ${{ github.ref_name == 'v3.1.0' }}
 
   build-linux-release:
     name: Build Linux .deb
@@ -166,4 +166,4 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS-linux.txt
           fail_on_unmatched_files: true
-          prerelease: ${{ github.ref_name == 'v3.0.0' }}
+          prerelease: ${{ github.ref_name == 'v3.1.0' }}
