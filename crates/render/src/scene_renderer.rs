@@ -32,6 +32,7 @@ use crate::context::GpuContext;
 use crate::error::{RenderError, Result, SurfaceAcquireFailure};
 use crate::particles::{ParticleFrameContext, ParticleLayer};
 use crate::puppet::PuppetRig;
+use crate::spritesheet::{ShownSize, SpriteSheet, frame_duration};
 use crate::text::TextQuadRenderer;
 use crate::texture::GpuTexture;
 use crate::timeline::{TimelineMode, TimelineTrack};
@@ -1215,37 +1216,29 @@ impl RenderTargetPool {
 }
 
 struct SpriteSheetAnim {
-    frames: Vec<frame_pkg::TexSpriteFrame>,
-    total_duration: f32,
-    page_sizes: Vec<(u32, u32)>,
+    sheet: Arc<SpriteSheet>,
     /// Optional explicit frame index set by SceneScript `getTextureAnimation().setFrame(idx)`.
     frame_override: Cell<Option<usize>>,
-    /// Keep all atlas page GPU textures alive for per-page bind groups.
-    _page_textures: Vec<Arc<GpuTexture>>,
 }
 
 impl SpriteSheetAnim {
     fn evaluate(&self, time_sec: f32) -> ([f32; 2], [f32; 4], usize) {
-        if self.frames.is_empty() {
+        let sheet = &*self.sheet;
+        if sheet.frames.is_empty() {
             return ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], 0);
         }
         let chosen = if let Some(forced) = self.frame_override.get() {
-            &self.frames[forced.min(self.frames.len() - 1)]
+            &sheet.frames[forced.min(sheet.frames.len() - 1)]
         } else {
-            let t = if self.total_duration > 1e-5 {
-                time_sec.rem_euclid(self.total_duration)
+            let t = if sheet.total_duration > 1e-5 {
+                time_sec.rem_euclid(sheet.total_duration)
             } else {
                 0.0
             };
             let mut acc = 0.0f32;
-            let mut picked = &self.frames[0];
-            for f in &self.frames {
-                let dt = if f.frame_time > 1e-4 {
-                    f.frame_time
-                } else {
-                    1.0 / 30.0
-                };
-                acc += dt;
+            let mut picked = &sheet.frames[0];
+            for f in &sheet.frames {
+                acc += frame_duration(f);
                 if t < acc {
                     picked = f;
                     break;
@@ -1253,8 +1246,8 @@ impl SpriteSheetAnim {
             }
             picked
         };
-        let page_idx = (chosen.image_id as usize).min(self.page_sizes.len().saturating_sub(1));
-        let (pw, ph) = self.page_sizes.get(page_idx).copied().unwrap_or((1, 1));
+        let page_idx = (chosen.image_id as usize).min(sheet.page_sizes.len().saturating_sub(1));
+        let (pw, ph) = sheet.page_sizes.get(page_idx).copied().unwrap_or((1, 1));
         let tw = pw.max(1) as f32;
         let th = ph.max(1) as f32;
         let trans = [chosen.x / tw, chosen.y / th];
@@ -2305,6 +2298,24 @@ impl SceneRenderer {
             [0, 0, 0, 0],
             "we-fallback-transparent",
         ));
+        // Screen pixels that a unit of the scene takes, if the scene file decides how large its
+        // layers are.
+        let layers_can_grow = any_script(&doc.objects, |source| {
+            script_assigns(source, ".scale") || source.contains("createLayer")
+        });
+        let pixels_per_unit = match scaled_viewport {
+            Some((w, h)) if !layers_can_grow && doc.general.orthogonalprojection.is_some() => {
+                let to_fill = (w as f32 / ortho_w as f32).max(h as f32 / ortho_h as f32);
+                // A centered scene is shown at its own size.
+                let size = if quality.alignment == SceneAlignment::Center {
+                    to_fill.max(1.0)
+                } else {
+                    to_fill
+                };
+                size * zoom
+            }
+            _ => f32::INFINITY,
+        };
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats {
             max_video_tex_dim,
@@ -2318,6 +2329,7 @@ impl SceneRenderer {
             &user_props,
             has_dynamic_layer_scripts,
             max_uncompressed_tex_dim,
+            pixels_per_unit,
             &mut tex_cache,
             &mut stats,
         );
@@ -3324,65 +3336,18 @@ impl SceneRenderer {
                 if let Some(tex_ref) = tex_slot {
                     if slot_idx == 0
                         && !is_compose
-                        && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
-                        && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
-                        && let Some(sheet) = parsed_tex.spritesheet.as_ref()
-                        && !sheet.frames.is_empty()
+                        && let Some(sheet) = load_or_cache_sheet(gpu, assets, tex_ref, &mut stats)
                     {
-                        let max_page = sheet
-                            .frames
-                            .iter()
-                            .map(|f| f.image_id as usize)
-                            .max()
-                            .unwrap_or(0)
-                            .min(parsed_tex.images.len().saturating_sub(1));
-                        let mut pages = Vec::with_capacity(max_page + 1);
-                        let mut page_sizes = Vec::with_capacity(max_page + 1);
-                        for p in 0..=max_page {
-                            if let Ok(ptex) = GpuTexture::from_tex_image_capped(
-                                gpu,
-                                &parsed_tex,
-                                p,
-                                &format!("{resolved}#page{p}"),
-                                None,
-                            ) {
-                                if p == 0 {
-                                    if ptex.is_bc_compressed {
-                                        stats.bc_textures += 1;
-                                    } else {
-                                        stats.uncompressed_textures += 1;
-                                    }
-                                }
-                                page_sizes.push(ptex.texture_size);
-                                pages.push(Arc::new(ptex));
-                            }
-                        }
-                        if let Some(first_page) = pages.first() {
-                            base_textures.push(Arc::clone(first_page));
-                            let total_duration: f32 = sheet
-                                .frames
-                                .iter()
-                                .map(|f| {
-                                    if f.frame_time > 1e-4 {
-                                        f.frame_time
-                                    } else {
-                                        1.0 / 30.0
-                                    }
-                                })
-                                .sum();
-                            mat_pass
-                                .combos
-                                .insert("SPRITESHEET".to_string(), Value::from(1));
-                            spritesheet_pages = pages.clone();
-                            spritesheet_anim = Some(SpriteSheetAnim {
-                                frames: sheet.frames.clone(),
-                                total_duration: total_duration.max(1.0 / 30.0),
-                                page_sizes,
-                                frame_override: Cell::new(None),
-                                _page_textures: pages,
-                            });
-                            continue;
-                        }
+                        base_textures.push(Arc::clone(&sheet.pages[0]));
+                        mat_pass
+                            .combos
+                            .insert("SPRITESHEET".to_string(), Value::from(1));
+                        spritesheet_pages = sheet.pages.clone();
+                        spritesheet_anim = Some(SpriteSheetAnim {
+                            sheet,
+                            frame_override: Cell::new(None),
+                        });
+                        continue;
                     }
                     base_textures.push(load_or_cache_texture(
                         gpu,
@@ -3431,13 +3396,8 @@ impl SceneRenderer {
                     && h > 0.0
                 {
                     [w as f32, h as f32]
-                } else if let Some(f0) = ss.frames.first() {
-                    [
-                        f0.width.abs().max(f0.width_y.abs()).max(1.0),
-                        f0.height.abs().max(f0.height_x.abs()).max(1.0),
-                    ]
                 } else {
-                    resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
+                    ss.sheet.frame_size
                 }
             } else {
                 resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
@@ -4235,7 +4195,8 @@ impl SceneRenderer {
             let timelines =
                 LayerTimelines::from_object(obj, init_vis, origin, scale, angles, color, alpha);
             if let (Some(ss), Some(se)) = (&spritesheet_anim, script_engine.as_mut()) {
-                se.set_layer_texture_animation(&obj.name, ss.frames.len(), ss.total_duration);
+                let sheet = &ss.sheet;
+                se.set_layer_texture_animation(&obj.name, sheet.frames.len(), sheet.total_duration);
             }
 
             node_doc_indices.push(doc_layer_idx);
@@ -7645,6 +7606,10 @@ struct LoadStats {
     unsupported_video_texture: Option<String>,
     video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
     max_video_tex_dim: Option<u32>,
+    /// Animated textures by file. `None` if the texture has a single image.
+    sheets: HashMap<String, Option<Arc<SpriteSheet>>>,
+    /// Layers that show each texture.
+    shown_sizes: HashMap<String, Vec<ShownSize>>,
 }
 
 /// Returns `true` when any SceneScript in `doc` references cross-layer APIs (`getLayer` or
@@ -7913,64 +7878,19 @@ fn load_dynamic_asset_template(
     for (slot_idx, tex_slot) in mat_pass.textures.iter().enumerate() {
         if let Some(tex_ref) = tex_slot {
             if slot_idx == 0
-                && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
-                && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
-                && let Some(sheet) = parsed_tex.spritesheet.as_ref()
-                && !sheet.frames.is_empty()
+                && let Some(sheet) = load_or_cache_sheet(gpu, assets, tex_ref, stats)
             {
-                let max_page = sheet
-                    .frames
-                    .iter()
-                    .map(|f| f.image_id as usize)
-                    .max()
-                    .unwrap_or(0)
-                    .min(parsed_tex.images.len().saturating_sub(1));
-                let mut pages = Vec::with_capacity(max_page + 1);
-                let mut page_sizes = Vec::with_capacity(max_page + 1);
-                for p in 0..=max_page {
-                    if let Ok(ptex) = GpuTexture::from_tex_image_capped(
-                        gpu,
-                        &parsed_tex,
-                        p,
-                        &format!("{resolved}#p{p}"),
-                        max_uncompressed_tex_dim,
-                    ) {
-                        if ptex.is_bc_compressed {
-                            stats.bc_textures += 1;
-                        } else {
-                            stats.uncompressed_textures += 1;
-                        }
-                        page_sizes.push(ptex.texture_size);
-                        pages.push(Arc::new(ptex));
-                    }
-                }
-                if !pages.is_empty() {
-                    let total_duration: f32 = sheet
-                        .frames
-                        .iter()
-                        .map(|f| {
-                            if f.frame_time > 1e-4 {
-                                f.frame_time
-                            } else {
-                                1.0 / 30.0
-                            }
-                        })
-                        .sum();
-                    base_textures.push(Arc::clone(&pages[0]));
-                    spritesheet_pages = pages.clone();
-                    spritesheet_anim = Some(SpriteSheetAnim {
-                        frames: sheet.frames.clone(),
-                        total_duration,
-                        page_sizes,
-                        frame_override: Cell::new(None),
-                        _page_textures: pages,
-                    });
-                    mat_pass
-                        .combos
-                        .entry("SPRITESHEET".to_string())
-                        .or_insert_with(|| Value::from(1));
-                    continue;
-                }
+                base_textures.push(Arc::clone(&sheet.pages[0]));
+                spritesheet_pages = sheet.pages.clone();
+                spritesheet_anim = Some(SpriteSheetAnim {
+                    sheet,
+                    frame_override: Cell::new(None),
+                });
+                mat_pass
+                    .combos
+                    .entry("SPRITESHEET".to_string())
+                    .or_insert_with(|| Value::from(1));
+                continue;
             }
             base_textures.push(load_or_cache_texture(
                 gpu,
@@ -7995,13 +7915,8 @@ fn load_dynamic_asset_template(
         && h > 0.0
     {
         [w as f32, h as f32]
-    } else if let Some(ref ss) = spritesheet_anim
-        && let Some(f0) = ss.frames.first()
-    {
-        [
-            f0.width.abs().max(f0.width_y.abs()).max(1.0),
-            f0.height.abs().max(f0.height_x.abs()).max(1.0),
-        ]
+    } else if let Some(ref ss) = spritesheet_anim {
+        ss.sheet.frame_size
     } else {
         [
             primary_tex.image_size.0.max(1) as f32,
@@ -8585,6 +8500,17 @@ fn compile_layer_scripts(
     }
 
     out
+}
+
+impl LoadStats {
+    fn add_sheet(&mut self, texture: String, sheet: Option<Arc<SpriteSheet>>) {
+        match sheet.as_ref().and_then(|sheet| sheet.pages.first()) {
+            Some(page) if page.is_bc_compressed => self.bc_textures += 1,
+            Some(_) => self.uncompressed_textures += 1,
+            None => {}
+        }
+        self.sheets.insert(texture, sheet);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10704,6 +10630,7 @@ fn preload_scene_textures_parallel(
     user_props: &BTreeMap<String, Value>,
     has_dynamic_layer_scripts: bool,
     max_uncompressed_dim: Option<u32>,
+    pixels_per_unit: f32,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     stats: &mut LoadStats,
 ) {
@@ -10742,6 +10669,17 @@ fn preload_scene_textures_parallel(
                 for t in pass.textures.iter().flatten() {
                     push_ref(t);
                 }
+            }
+            let replaced = obj
+                .instance
+                .as_ref()
+                .and_then(|instance| instance.get("textures")?.get(0)?.as_str());
+            let main_texture =
+                replaced.or_else(|| mat_def.passes.first()?.textures.first()?.as_deref());
+            if let Some(resolved) = main_texture.and_then(|t| assets.resolve_texture_path(t)) {
+                let key = crate::texture::normalize_texture_cache_key(&resolved);
+                let shown = shown_size(obj, &model_def, obj_by_id, user_props, pixels_per_unit);
+                stats.shown_sizes.entry(key).or_default().push(shown);
             }
         }
         for eff in &obj.effects {
@@ -10797,6 +10735,8 @@ fn preload_scene_textures_parallel(
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<PreloadedTex>> =
         std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    let sheets: std::sync::Mutex<Vec<(String, SpriteSheet)>> = std::sync::Mutex::default();
+    let shown_sizes = &stats.shown_sizes;
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -10818,8 +10758,15 @@ fn preload_scene_textures_parallel(
                         };
                         tf
                     };
-                    // Leave embedded MP4 video streams (COM STA Media Foundation) and
-                    // spritesheets for the main layer loader.
+                    if let Some(shown) = shown_sizes.get(canonical)
+                        && let Some(sheet) = SpriteSheet::load(gpu, &tf, resolved, shown)
+                        && let Ok(mut guard) = sheets.lock()
+                    {
+                        guard.push((canonical.clone(), sheet));
+                        continue;
+                    }
+                    // Leave embedded MP4 video streams (COM STA Media Foundation) and other
+                    // textures with several images for the main layer loader.
                     if tf.video_mp4_bytes().is_some()
                         || tf.images.len() > 1
                         || tf.spritesheet.is_some()
@@ -10837,8 +10784,12 @@ fn preload_scene_textures_parallel(
         }
     });
 
+    for (canonical, sheet) in sheets.into_inner().unwrap_or_default() {
+        stats.add_sheet(canonical, Some(Arc::new(sheet)));
+    }
     if let Ok(decoded) = results.into_inner() {
         for (aliases, canonical, arc) in decoded {
+            stats.sheets.insert(canonical.clone(), None);
             if arc.is_bc_compressed {
                 stats.bc_textures += 1;
             } else {
@@ -10849,6 +10800,54 @@ fn preload_scene_textures_parallel(
                 tex_cache.insert(tex_ref, Arc::clone(&arc));
             }
         }
+    }
+}
+
+/// Animation of the texture `tex_ref`, loaded once for all the layers that show it.
+fn load_or_cache_sheet(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    tex_ref: &str,
+    stats: &mut LoadStats,
+) -> Option<Arc<SpriteSheet>> {
+    let resolved = assets.resolve_texture_path(tex_ref)?;
+    let key = crate::texture::normalize_texture_cache_key(&resolved);
+    if let Some(known) = stats.sheets.get(&key) {
+        return known.clone();
+    }
+    let tex = TexFile::from_bytes(&assets.read_bytes(&resolved)?).ok()?;
+    let shown = stats.shown_sizes.get(&key).map_or(&[][..], Vec::as_slice);
+    let sheet = SpriteSheet::load(gpu, &tex, &resolved, shown).map(Arc::new);
+    stats.add_sheet(key, sheet.clone());
+    sheet
+}
+
+/// Size on screen of a layer, given the `pixels` that a unit of the scene takes.
+fn shown_size(
+    obj: &SceneObject,
+    model: &ModelDefinition,
+    obj_by_id: &HashMap<u64, &SceneObject>,
+    user_props: &BTreeMap<String, Value>,
+    pixels: f32,
+) -> ShownSize {
+    let mut scale = pixels;
+    for scaled in std::iter::once(obj).chain(parents_of(obj, obj_by_id)) {
+        let Some(value) = &scaled.scale else {
+            continue;
+        };
+        if value.has_script() || value.has_animation() {
+            scale = f32::INFINITY;
+        } else if let Some([x, y, _]) = dynamic_to_vec3(value, user_props) {
+            scale *= x.abs().max(y.abs());
+        }
+    }
+    let own = obj.size.as_deref().and_then(parse_vec2_str);
+    let of_model = || Some([model.width? as f32, model.height? as f32]);
+    ShownSize {
+        scale,
+        size: own
+            .filter(|size| size[0] > 0.0 && size[1] > 0.0)
+            .or_else(of_model),
     }
 }
 
@@ -11809,6 +11808,18 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
+/// How many levels of parents a layer can have.
+const MAX_PARENTS: usize = 16;
+
+/// The layers above `obj`, from its parent up.
+fn parents_of<'a>(
+    obj: &SceneObject,
+    obj_by_id: &'a HashMap<u64, &'a SceneObject>,
+) -> impl Iterator<Item = &'a SceneObject> {
+    let parent = |id: Option<u64>| obj_by_id.get(&id?).copied();
+    std::iter::successors(parent(obj.parent), move |obj| parent(obj.parent)).take(MAX_PARENTS)
+}
+
 fn is_ancestor_visible(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
@@ -12028,6 +12039,113 @@ mod tests {
         assert!((rgba[center_idx] as i32 - 100).abs() <= 3);
         assert!((rgba[center_idx + 1] as i32 - 100).abs() <= 3);
         assert!(rgba[center_idx + 2] < 5);
+    }
+
+    #[test]
+    fn layers_share_animations_reduced_to_their_size_on_screen() {
+        let gpu = headless_gpu();
+        // A page with two frames of 160x160: one red, one green.
+        let half = |color: [u8; 4]| color.repeat(160);
+        let row = [half([255, 0, 0, 255]), half([0, 255, 0, 255])].concat();
+        let mut sheet =
+            build_synthetic_tex_v3(0, 0, 320, 160, 320, 160, -1, false, &row.repeat(160));
+        sheet.extend_from_slice(b"TEXS0002\0");
+        sheet.extend_from_slice(&2u32.to_le_bytes());
+        for x in [0.0f32, 160.0] {
+            sheet.extend_from_slice(&0u32.to_le_bytes());
+            for value in [0.5, x, 0.0, 160.0, 0.0, 0.0, 160.0] {
+                sheet.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let scene = |scale: &str| {
+            format!(
+                r#"{{
+                    "general": {{
+                        "orthogonalprojection": {{ "width": 2560, "height": 1440 }},
+                        "clearcolor": "0 0 0"
+                    }},
+                    "objects": [
+                        {{
+                            "id": 1, "name": "Group", "image": "models/bg.json", "alpha": 0,
+                            "origin": "640 720 0", "scale": "0.5 0.5 1"
+                        }},
+                        {{ "name": "Child", "parent": 1, "image": "models/bg.json", "size": "800 800" }},
+                        {{
+                            "name": "Other", "image": "models/bg.json", "origin": "1920 720 0",
+                            "size": "400 400", "scale": {scale}
+                        }}
+                    ]
+                }}"#
+            )
+        };
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0Rotation;
+uniform vec2 g_Texture0Translation;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = g_Texture0Translation + a_TexCoord.x * g_Texture0Rotation.xy
+        + a_TexCoord.y * g_Texture0Rotation.zw;
+}
+"#;
+        let frag = br#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+}
+"#;
+        let load = |scale: &str| {
+            let scene = scene(scale);
+            let files: [(&str, &[u8]); 6] = [
+                ("shaders/genericimage2.vert", vert),
+                ("shaders/genericimage2.frag", frag),
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &sheet),
+            ];
+            let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+            SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((256, 144)))
+                .expect("load scene")
+        };
+        let sheets = |renderer: &SceneRenderer| -> Vec<Arc<SpriteSheet>> {
+            let sheet_of = |node: &SceneNode| match node {
+                SceneNode::Image(layer) => Some(Arc::clone(&layer.spritesheet.as_ref()?.sheet)),
+                _ => None,
+            };
+            renderer.nodes.iter().filter_map(sheet_of).collect()
+        };
+
+        // Both layers take 40x40 pixels.
+        let renderer = load(r#""1 1 1""#);
+        let shared = sheets(&renderer);
+        assert_eq!(shared.len(), 3);
+        assert!(shared.iter().all(|sheet| Arc::ptr_eq(sheet, &shared[0])));
+        assert_eq!(shared[0].page_sizes, [(100, 50)]);
+        for (time, expected) in [(0.1, [255, 0, 0]), (0.6, [0, 255, 0])] {
+            let rgba = renderer
+                .render_to_rgba(&gpu, 256, 144, time, None)
+                .expect("frame");
+            for x in [64 - 18, 64, 64 + 18, 192 - 18, 192 + 18] {
+                let at = (72 * 256 + x) * 4;
+                let color = [0, 1, 2].map(|c| i32::from(rgba[at + c]));
+                assert!(is_near(color, expected), "{color:?} at {x}");
+            }
+            assert_eq!(rgba[(72 * 256 + 128) * 4], 0);
+        }
+
+        // A script can make this one as large as it wants.
+        let grows = r#"{ "script": "export function update(v) { return v; }", "value": "1 1 1" }"#;
+        assert_eq!(sheets(&load(grows))[0].page_sizes, [(320, 160)]);
     }
 
     #[test]
@@ -12924,7 +13042,7 @@ void main() {
 
     #[test]
     fn spritesheet_anim_evaluates_multipage_uv_rects() {
-        let anim = SpriteSheetAnim {
+        let sheet = SpriteSheet {
             frames: vec![
                 frame_pkg::TexSpriteFrame {
                     image_id: 0,
@@ -12947,10 +13065,14 @@ void main() {
                     height: 256.0,
                 },
             ],
+            frame_size: [512.0, 256.0],
             total_duration: 1.0,
+            pages: Vec::new(),
             page_sizes: vec![(1024, 512), (1024, 512)],
+        };
+        let anim = SpriteSheetAnim {
+            sheet: Arc::new(sheet),
             frame_override: Cell::new(None),
-            _page_textures: Vec::new(),
         };
 
         let (t0, r0, p0) = anim.evaluate(0.1);
