@@ -622,7 +622,8 @@ globalThis.__weScene = {
         return globalThis.__weLayerList.length;
     },
     getLayerIndex(layer) {
-        const name = typeof layer === 'string' ? layer : (layer && layer.name);
+        // A layer object is looked up by its key: several layers can share a name.
+        const name = typeof layer === 'string' ? layer : (layer && (layer.__key || layer.name));
         const index = globalThis.__weLayerOrder.indexOf(name);
         if (index >= 0) return index;
         for (let i = 0; i < globalThis.__weLayerList.length; i++) {

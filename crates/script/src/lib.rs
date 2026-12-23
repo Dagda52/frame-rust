@@ -1358,6 +1358,34 @@ export function update() {
     }
 
     #[test]
+    fn a_layer_finds_its_own_place_among_layers_of_the_same_name() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        let second = format!("Spiral{LAYER_KEY_SEPARATOR}2");
+        engine.set_layer_order(["Spiral", "Bars", second.as_str()].into_iter());
+        let info = ScriptLayerInfo {
+            name: second.clone(),
+            ..Default::default()
+        };
+        let source = "
+            export function init() {
+                thisLayer.text = thisScene.getLayerIndex(thisLayer) + ' '
+                    + thisScene.getLayerIndex('Spiral');
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Spiral.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("script compiles");
+        assert_eq!(engine.take_layer_mutations()[&second].text, "2 0");
+    }
+
+    #[test]
     fn a_script_changes_its_own_layer_when_another_has_the_same_name() {
         let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
         let hidden = ScriptLayerInfo {
