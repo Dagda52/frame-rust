@@ -423,3 +423,9 @@ Needs two displays of the same aspect ratio.
 - [ ] Portrait display, and each scale mode (fill, fit, stretch, center).
 - [ ] Switching wallpapers is as quick as before, with no black flash.
 - [ ] Move the wallpaper to a larger display: it turns sharp again.
+
+## Scene memory: shared pipelines and fonts
+
+- [ ] Clocks and dates in scenes show every character, also CJK ones and symbols such as a moon, and keep doing so when the day changes.
+- [ ] Scenes with the same effect on many layers look as before.
+- [ ] Sounds in scenes play, loop and change tracks as before.
