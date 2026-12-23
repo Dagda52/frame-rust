@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-23)** — Merged `#124` (Seraph919, interactive wallpapers on Hyprland; Windows behaviour unchanged) and `#125` (Karahann, wallpaper windows follow their monitor when the desktop origin moves).
 - **Unreleased (`main`, 2026-12-23)** — `#91`: the reporter's logs show mpv playing while the picture is frozen. A wallpaper window that sinks behind Windows' own wallpaper layer is now moved back and logged; unconfirmed as the cause. `#122`: the Workshop resolution filter uses Steam's tag names (the old ultrawide, dual and portrait options found nothing).
 - **`v3.0.0` released (2026-12-23)** — everything marked unreleased below is in it. Still open: `#91` (waiting for the reporter to try the restart), `#110` (cause unknown, logging added), `#30`, `#117`, and `#85` (single-decode Clone is experimental until tried on two displays).
 - **Unreleased (`main`, 2026-12-23)** — `#85`: in Clone mode a video can be decoded once and shown on every display (`single_decode_clone`, a setting marked experimental, off by default, Windows). Checked with two test windows and with the real worker on one display; not yet on two displays.
