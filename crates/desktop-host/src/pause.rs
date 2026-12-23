@@ -195,6 +195,16 @@ pub fn evaluate_pause_states(
     signals: &PauseSignals,
     policy: &PausePolicy,
 ) -> Vec<(String, PauseReason)> {
+    evaluate_pause_states_with_fullscreen(monitors, signals, policy, &[])
+}
+
+/// The same policy evaluator with extra visible fullscreen monitors reported by Hyprland.
+pub(crate) fn evaluate_pause_states_with_fullscreen(
+    monitors: &[MonitorInfo],
+    signals: &PauseSignals,
+    policy: &PausePolicy,
+    fullscreen_monitors: &[isize],
+) -> Vec<(String, PauseReason)> {
     if policy.pause_on_session_lock && signals.session_locked {
         return monitors
             .iter()
@@ -229,15 +239,19 @@ pub fn evaluate_pause_states(
         None
     };
 
-    let any_borderless = policy.pause_on_fullscreen
-        && keep_running_fg_mon.is_none()
-        && signals.foreground_window.is_some_and(|(fg_mon, fg_rect)| {
-            monitors.iter().any(|m| {
-                m.handle == fg_mon
+    let covers_monitor = |m: &MonitorInfo| {
+        fullscreen_monitors.contains(&m.handle)
+            || signals.foreground_window.is_some_and(|(fg_mon, fg_rect)| {
+                fg_mon == m.handle
                     && m.bounds
                         .is_covered_by(fg_rect, policy.fullscreen_tolerance_px)
             })
-        });
+    };
+    let any_borderless = policy.pause_on_fullscreen
+        && (fullscreen_monitors
+            .iter()
+            .any(|h| Some(*h) != keep_running_fg_mon)
+            || (keep_running_fg_mon.is_none() && monitors.iter().any(covers_monitor)));
     let any_maximized = policy.pause_on_maximized
         && signals
             .maximized_monitors
@@ -272,11 +286,7 @@ pub fn evaluate_pause_states(
                 match policy.fullscreen_scope {
                     FullscreenPauseScope::AllMonitors => PauseReason::BorderlessFullscreen,
                     FullscreenPauseScope::PerMonitor => {
-                        if let Some((fg_mon, fg_rect)) = signals.foreground_window
-                            && fg_mon == m.handle
-                            && m.bounds
-                                .is_covered_by(fg_rect, policy.fullscreen_tolerance_px)
-                        {
+                        if covers_monitor(m) {
                             PauseReason::BorderlessFullscreen
                         } else if policy.pause_on_maximized
                             && signals.maximized_monitors.contains(&m.handle)

@@ -110,7 +110,7 @@ pub(crate) fn select_backend(
 pub(crate) fn create_backend(kind: BackendKind) -> Result<Box<dyn ShellBackend>> {
     match kind {
         BackendKind::GnomeShell => Ok(Box::new(gnome::connect_gnome_backend()?)),
-        BackendKind::WlrLayerShell => Ok(Box::new(LayerShellBackend)),
+        BackendKind::WlrLayerShell => Ok(Box::new(LayerShellBackend::new())),
     }
 }
 

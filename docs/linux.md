@@ -367,6 +367,9 @@ one 1920×1080 output at 60 Hz and 125% scale:
   The video remains behind application windows without blocking input.
 - Three consecutive color wallpaper runs, Ctrl+C shutdown, and a clear
   nonzero exit status for an unknown monitor.
+- On Hyprland 0.56.2, the host reported pause for fullscreen and maximized windows. Leaving the
+  fullscreen workspace or closing the window resumed it; returning to that workspace paused
+  it again. With Hyprland IPC disabled, focused fullscreen still paused through foreign-toplevel.
 
 Live2D, animated scene content, physical multi-monitor hotplug, mixed scales
 and live scale changes have not been verified on Hyprland.
@@ -377,9 +380,10 @@ and live scale changes have not been verified on Hyprland.
   through the desktop host above, with the auto-pause rules in
   [docs/linux/GNOME.md](linux/GNOME.md). Span mode and application wallpapers
   are unsupported, and clicks on the wallpaper are ignored.
-- On layer-shell compositors, global cursor tracking is unavailable and
-  auto-pause sees only the focused window. Hyprland support is experimental; see
-  the verification coverage above.
+- On layer-shell compositors, global cursor tracking is unavailable. Hyprland uses its read-only
+  compositor IPC sockets to detect visible fullscreen and explicitly maximized windows per output.
+  Without Hyprland IPC, auto-pause detects only a focused fullscreen window through foreign-toplevel.
+  Hyprland support is experimental; see the verification coverage above.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
 - No X11 integration.

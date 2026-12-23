@@ -11,6 +11,7 @@ mod backend;
 mod event;
 mod gnome;
 mod host;
+mod hyprland;
 mod layer_shell;
 mod monitor;
 mod process;

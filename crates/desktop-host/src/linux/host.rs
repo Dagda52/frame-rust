@@ -29,9 +29,10 @@ use super::system::SystemWatch;
 use super::wayland::{self, WaylandState};
 use super::window::WallpaperWindow;
 use super::{DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle};
+use crate::pause::evaluate_pause_states_with_fullscreen;
 use crate::{
     CursorSnapshot, DesktopHostConfig, DesktopHostError, HostFrameEvents, MonitorInfo,
-    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute, evaluate_pause_states,
+    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute,
 };
 
 /// How long startup (and window re-creation) waits for the first Wayland configure of each window.
@@ -522,20 +523,26 @@ impl DesktopHost {
     }
 
     /// Returns the window state of whichever source this compositor has.
-    fn window_state(&self) -> Option<ShellState> {
-        if !self.state.toplevels.available {
-            return self.backend.window_state();
+    fn window_state(&self) -> (Option<ShellState>, bool) {
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            let shell = self.backend.window_state();
+            if shell.is_some() || !self.state.toplevels.available {
+                return (shell, true);
+            }
+        } else if !self.state.toplevels.available {
+            return (self.backend.window_state(), false);
         }
         let outputs = self.state.output_state();
-        Some(self.state.toplevels.shell_state(|output| {
+        let shell = self.state.toplevels.shell_state(|output| {
             let info = outputs.info(output)?;
             Some(info.name.unwrap_or_else(|| format!("output-{}", info.id)))
-        }))
+        });
+        (Some(shell), false)
     }
 
     /// Re-evaluates the pause states and the app-rule mute from the cached signals.
     fn refresh_pause_states(&mut self) {
-        let shell = self.window_state();
+        let (shell, workspace_aware) = self.window_state();
         let app = shell
             .as_ref()
             .and_then(|s| s.focus.as_ref())
@@ -548,18 +555,38 @@ impl DesktopHost {
             let (_, names) = self.foreground_names.as_ref()?;
             signals::match_exe_name(names, rules)
         });
+        // A manager worker can target a single output, but AllMonitors policy still
+        // depends on coverage and foreground overrides from the other outputs.
+        let all_monitors;
+        let signal_monitors = if workspace_aware {
+            all_monitors = monitors_from_state(&self.state);
+            &all_monitors
+        } else {
+            &self.monitors_cache
+        };
         let signals = signals::pause_signals(
-            &self.monitors_cache,
+            signal_monitors,
             shell.as_ref(),
             self.system.state(),
             foreground_exe,
         );
+        let fullscreen = if workspace_aware {
+            shell.as_ref().map_or_else(Vec::new, |state| {
+                signals::fullscreen_monitors(signal_monitors, state)
+            })
+        } else {
+            Vec::new()
+        };
         let policy = &self.config.pause_policy;
         self.app_rule_mute = evaluate_app_rule_mute(&signals, policy);
-        let evaluated: HashMap<_, _> =
-            evaluate_pause_states(&self.monitors_cache, &signals, policy)
-                .into_iter()
-                .collect();
+        let evaluated: HashMap<_, _> = evaluate_pause_states_with_fullscreen(
+            &self.monitors_cache,
+            &signals,
+            policy,
+            &fullscreen,
+        )
+        .into_iter()
+        .collect();
         if *self.pause_states != evaluated {
             tracing::info!(states = ?evaluated, "wallpaper pause states changed");
             self.pause_states = Arc::new(evaluated);

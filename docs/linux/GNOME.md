@@ -129,11 +129,13 @@ Differences from Windows:
   tiling extension stretches over the work area pauses only if it is focused and covers the
   whole monitor.
 - There is no "exclusive fullscreen" on Wayland.
-- **wlr-layer-shell compositors** (Sway, Hyprland): the foreign-toplevel protocol does not
-  reliably say whether a window is on a hidden workspace. Only the focused window is used: it
-  pauses when fullscreen, and **maximized windows never pause**. App rules match the Wayland
-  `app_id`. Locking pauses only if the locker sets logind `LockedHint`. None of this has been run
-  on such a compositor.
+- **Hyprland**: the layer-shell backend reads compositor IPC window modes and monitor workspaces.
+  Visible fullscreen and explicitly maximized windows count on their own outputs, including
+  when they are unfocused. App rules match the window class. Locking requires the locker to set
+  logind `LockedHint`.
+- **Other wlr-layer-shell compositors** (or Hyprland with unavailable IPC): the foreign-toplevel
+  protocol cannot reliably identify hidden workspaces. Only a focused fullscreen window pauses;
+  maximized windows do not pause. App rules match the Wayland `app_id`.
 - A paused worker checks for changes every 50 ms (8 ms while rendering).
 - Once loaded, the worker lowers its own priority (nice 5). Linux applies this within one
   cgroup only, so it does not make the wallpaper yield to an application in another systemd scope.
