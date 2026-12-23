@@ -398,6 +398,8 @@ and live scale changes have not been verified on Hyprland.
   compositor IPC sockets to detect visible fullscreen and explicitly maximized windows per output.
   Without Hyprland IPC, auto-pause detects only a focused fullscreen window through foreign-toplevel.
   Hyprland support is experimental; see the verification coverage above.
+- Native scene, Live2D and Music input is sampled by the worker. Focus loss clears queued button
+  states, so a very quick tap followed by leaving the wallpaper before the next poll can be missed.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
 - No X11 integration.

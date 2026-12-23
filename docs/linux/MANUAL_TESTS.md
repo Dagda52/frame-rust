@@ -93,6 +93,14 @@ FRAME_POINTER_SECONDS=20 cargo test --locked -p frame-desktop-host --lib \
   layer_shell_pointer_click_and_release -- --ignored --nocapture
 ```
 
+With `gtk-layer-shell` available, use a scratch directory for the WebKit input routing check:
+
+```sh
+FRAME_WEB_TEST_DIR=$(mktemp -d) PULSE_PROP=state.restore-props=false \
+  cargo test --locked -p frame-web --lib interactive_layer_shell_suppresses_synthetic_clicks \
+  -- --ignored --nocapture
+```
+
 Use synthetic or locally owned interactive wallpapers for these manual checks.
 
 | Action | Expected behavior |
