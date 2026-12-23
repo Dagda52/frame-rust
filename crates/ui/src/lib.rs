@@ -16,6 +16,8 @@ pub mod catalog;
 #[cfg_attr(target_os = "linux", path = "linux/hotkeys.rs")]
 pub mod hotkeys;
 pub mod i18n;
+#[cfg(windows)]
+mod icons;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
 pub mod instance;

@@ -822,5 +822,12 @@
   "inspector.removeMusic": "إزالة",
   "inspector.ownMusicSub": "تُشغَّل بدلًا من صوت الخلفية",
   "dialog.musicTitle": "اختر الموسيقى",
-  "dialog.filter.music": "موسيقى (*.mp3, *.ogg, *.wav, *.flac)"
+  "dialog.filter.music": "موسيقى (*.mp3, *.ogg, *.wav, *.flac)",
+  "settings.hideIcons": "إخفاء أيقونات سطح المكتب عند الخمول",
+  "settings.hideIconsDesc": "تعود عند تحريك الفأرة أو الضغط على مفتاح. يعمل ما دام frame-rust قيد التشغيل.",
+  "settings.hideIconsNever": "أبدًا",
+  "settings.hideIcons1": "بعد دقيقة",
+  "settings.hideIcons5": "بعد 5 دقائق",
+  "settings.hideIcons10": "بعد 10 دقائق",
+  "settings.hideIcons30": "بعد 30 دقيقة"
 }

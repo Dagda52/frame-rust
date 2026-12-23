@@ -3632,6 +3632,7 @@
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
     document.getElementById("set-allow-web-redirects").checked = Boolean(state.settings.allowWebRedirects);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
+    document.getElementById("set-hide-icons").value = String(state.settings.hideDesktopIconsMinutes || 0);
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
     const syncDesktopEl = document.getElementById("set-sync-win-wallpaper");
     if (syncDesktopEl) syncDesktopEl.checked = Boolean(state.settings.syncWindowsWallpaper);
@@ -4924,6 +4925,7 @@
           ? document.getElementById("set-allow-web-redirects").checked
           : undefined,
         close_to_tray: document.getElementById("set-close-tray").checked,
+        hide_desktop_icons_minutes: Number(document.getElementById("set-hide-icons").value) || 0,
         start_with_windows: document.getElementById("set-start-windows").checked,
         sync_windows_wallpaper: Boolean(document.getElementById("set-sync-win-wallpaper") && document.getElementById("set-sync-win-wallpaper").checked),
         sync_windows_lockscreen: Boolean(document.getElementById("set-sync-win-lockscreen") && document.getElementById("set-sync-win-lockscreen").checked),

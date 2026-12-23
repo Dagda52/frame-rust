@@ -16,6 +16,8 @@ pub mod error;
 )]
 #[cfg(not(target_os = "linux"))]
 pub mod host;
+#[cfg(windows)]
+pub mod icons;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod input;
 #[cfg(any(windows, target_os = "linux"))]

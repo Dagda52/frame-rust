@@ -1387,6 +1387,22 @@
               <label class="win-toggle"><input type="checkbox" id="set-close-tray" /><span class="win-toggle-track"></span></label>
             </div>
 
+            <div class="win-setting-card" data-windows-only>
+              <div class="setting-lead">
+                <div>
+                  <div class="setting-title" data-i18n="settings.hideIcons">Hide desktop icons when idle</div>
+                  <div class="setting-desc" data-i18n="settings.hideIconsDesc">They come back when you move the mouse or press a key. Works while frame-rust is running.</div>
+                </div>
+              </div>
+              <select id="set-hide-icons" class="win-select">
+                <option value="0" data-i18n="settings.hideIconsNever">Never</option>
+                <option value="1" data-i18n="settings.hideIcons1">After 1 minute</option>
+                <option value="5" data-i18n="settings.hideIcons5">After 5 minutes</option>
+                <option value="10" data-i18n="settings.hideIcons10">After 10 minutes</option>
+                <option value="30" data-i18n="settings.hideIcons30">After 30 minutes</option>
+              </select>
+            </div>
+
             <div class="win-setting-card" data-linux-only hidden>
               <div class="setting-lead">
                 <div>

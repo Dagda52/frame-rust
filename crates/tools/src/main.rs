@@ -137,6 +137,8 @@ fn main() -> ExitCode {
         "run-app" => phase5::cmd_run_app(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
+        #[cfg(windows)]
+        "icon-guard" => cmd_icon_guard(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
         | "video-thumb" | "bench-video" | "run-scene" | "run-live2d" | "run-music" | "run-web"
@@ -909,6 +911,24 @@ fn linux_video_backend_label(backend: MpvRenderBackend) -> &'static str {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+/// `frame-tools icon-guard --pid <ui> --marker <file>`: shows the desktop icons again if the app
+/// that hid them exits while its marker file is still there (#113).
+#[cfg(windows)]
+fn cmd_icon_guard(args: &[String]) -> Result<(), String> {
+    let pid = parse_opt_u64_flag(args, "--pid")
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(|| "missing --pid for `icon-guard`".to_string())?;
+    let marker = parse_str_flag(args, "--marker")
+        .map(Path::new)
+        .ok_or_else(|| "missing --marker for `icon-guard`".to_string())?;
+    frame_desktop_host::icons::wait_for_process_exit(pid);
+    if marker.exists() {
+        frame_desktop_host::icons::set_desktop_icons_visible(true);
+        let _ = std::fs::remove_file(marker);
+    }
+    Ok(())
+}
+
 fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let input = args
         .first()

@@ -820,5 +820,12 @@
   "inspector.removeMusic": "Kaldır",
   "inspector.ownMusicSub": "Duvar kağıdının sesi yerine çalar",
   "dialog.musicTitle": "Müzik seç",
-  "dialog.filter.music": "Müzik (*.mp3, *.ogg, *.wav, *.flac)"
+  "dialog.filter.music": "Müzik (*.mp3, *.ogg, *.wav, *.flac)",
+  "settings.hideIcons": "Boştayken masaüstü simgelerini gizle",
+  "settings.hideIconsDesc": "Fareyi oynatınca ya da bir tuşa basınca geri gelirler. frame-rust çalışırken geçerlidir.",
+  "settings.hideIconsNever": "Hiçbir zaman",
+  "settings.hideIcons1": "1 dakika sonra",
+  "settings.hideIcons5": "5 dakika sonra",
+  "settings.hideIcons10": "10 dakika sonra",
+  "settings.hideIcons30": "30 dakika sonra"
 }

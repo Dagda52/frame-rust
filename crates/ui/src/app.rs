@@ -544,6 +544,8 @@ pub struct UiApp {
     previews: PreviewRegistry,
     supervisor: WallpaperSupervisor,
     tray: Option<SystemTrayIcon>,
+    #[cfg(windows)]
+    icons: crate::icons::IconAutoHider,
     hotkeys: Option<GlobalHotkeys>,
     playlist_cursors: BTreeMap<String, usize>,
     /// Start of each rotating display's running interval: its last wallpaper choice, rotation or
@@ -702,6 +704,11 @@ impl UiApp {
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
         let supervisor = WallpaperSupervisor::new();
+        #[cfg(windows)]
+        let icons = crate::icons::IconAutoHider::new(
+            config_path.with_file_name("desktop_icons_hidden"),
+            supervisor.worker_executable(),
+        );
         let tray = SystemTrayIcon::new_with_ui_and_icon_and_labels(
             "frame-rust",
             Some(TRAY_LOGO_PNG),
@@ -749,6 +756,8 @@ impl UiApp {
             previews,
             supervisor,
             tray,
+            #[cfg(windows)]
+            icons,
             hotkeys,
             playlist_cursors: BTreeMap::new(),
             playlist_last_cycles: BTreeMap::new(),
@@ -1430,6 +1439,18 @@ impl UiApp {
                 } else {
                     250
                 };
+            // Look again soon while the icons are hidden, so they come back at once.
+            #[cfg(windows)]
+            let timeout_ms = {
+                let minutes = self.settings.hide_desktop_icons_minutes;
+                let after =
+                    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes.min(1440)) * 60));
+                if self.icons.tick(after) {
+                    timeout_ms.min(100)
+                } else {
+                    timeout_ms
+                }
+            };
             let wake_handle = self
                 .single_instance
                 .as_ref()
@@ -1452,6 +1473,8 @@ impl UiApp {
         self.session = None;
         self.hotkeys = None;
         self.tray = None;
+        #[cfg(windows)]
+        self.icons.show();
         self.drop_trial();
         self.supervisor.stop();
         self.delete_doomed();
@@ -2646,6 +2669,7 @@ impl UiApp {
                 global_hotkeys_enabled,
                 high_perf_gpu,
                 close_to_tray,
+                hide_desktop_icons_minutes,
                 start_with_windows,
                 allow_web_redirects,
                 sync_windows_wallpaper,
@@ -2741,6 +2765,9 @@ impl UiApp {
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(v) = allow_web_redirects {
                     self.settings.allow_web_redirects = v;
+                }
+                if let Some(mins) = hide_desktop_icons_minutes {
+                    self.settings.hide_desktop_icons_minutes = mins.min(1440);
                 }
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;

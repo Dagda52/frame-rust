@@ -820,5 +820,12 @@
   "inspector.removeMusic": "移除",
   "inspector.ownMusicSub": "代替壁纸自带的声音播放",
   "dialog.musicTitle": "选择音乐",
-  "dialog.filter.music": "音乐 (*.mp3, *.ogg, *.wav, *.flac)"
+  "dialog.filter.music": "音乐 (*.mp3, *.ogg, *.wav, *.flac)",
+  "settings.hideIcons": "空闲时隐藏桌面图标",
+  "settings.hideIconsDesc": "移动鼠标或按键后图标会重新出现。仅在 frame-rust 运行时有效。",
+  "settings.hideIconsNever": "从不",
+  "settings.hideIcons1": "1 分钟后",
+  "settings.hideIcons5": "5 分钟后",
+  "settings.hideIcons10": "10 分钟后",
+  "settings.hideIcons30": "30 分钟后"
 }

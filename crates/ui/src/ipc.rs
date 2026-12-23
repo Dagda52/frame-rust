@@ -249,6 +249,9 @@ pub enum UiRequest {
         high_perf_gpu: bool,
         /// Close window to system tray instead of exiting (`default: true`).
         close_to_tray: Option<bool>,
+        /// Hide the desktop icons after this many idle minutes (`0` = never).
+        #[serde(default)]
+        hide_desktop_icons_minutes: Option<u32>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
         /// Let web wallpapers redirect to `https://` websites (Linux only; absent elsewhere).
@@ -835,6 +838,7 @@ pub struct UiSettingsDto {
     pub allow_web_redirects: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
+    pub hide_desktop_icons_minutes: u32,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
     /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
@@ -893,6 +897,7 @@ impl From<&AppSettings> for UiSettingsDto {
             high_perf_gpu: s.high_perf_gpu,
             allow_web_redirects: s.allow_web_redirects,
             close_to_tray: s.close_to_tray,
+            hide_desktop_icons_minutes: s.hide_desktop_icons_minutes,
             start_with_windows: s.start_with_windows,
             sync_windows_wallpaper: s.sync_windows_wallpaper,
             sync_windows_lockscreen: s.sync_windows_lockscreen,

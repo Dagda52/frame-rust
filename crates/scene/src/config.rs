@@ -385,6 +385,9 @@ pub struct AppSettings {
     pub allow_web_redirects: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
+    /// Hide the desktop icons after this many idle minutes (`0` = never, the default).
+    #[serde(default)]
+    pub hide_desktop_icons_minutes: u32,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
     pub start_with_windows: bool,
     /// Match the static Windows desktop wallpaper to a still of the active live wallpaper
@@ -481,6 +484,7 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             allow_web_redirects: false,
             close_to_tray: true,
+            hide_desktop_icons_minutes: 0,
             start_with_windows: false,
             sync_windows_wallpaper: true,
             sync_windows_lockscreen: false,
