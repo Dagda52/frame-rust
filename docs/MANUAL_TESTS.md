@@ -402,4 +402,4 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] Your own music: choose a file for a video, an image, a scene and a web wallpaper. It loops, replaces the wallpaper's sound, stops on mute and on a fullscreen pause, and Remove brings the old sound back.
 - [ ] Tray, with a playlist that has wallpapers: Next Playlist goes through the lists and back to all wallpapers.
 - [ ] Hide desktop icons (1 minute): they disappear when idle and return at the first mouse move. End `frame-rust` from Task Manager while they are hidden: they return. With "Show desktop icons" off in Explorer they never appear.
-
+- [ ] Apply a wallpaper (also the Music one), press Stop, quit from the tray and start again: nothing plays. Apply one: it is back after the next restart. With a playlist timer set, Stop stays stopped.

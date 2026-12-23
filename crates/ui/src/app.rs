@@ -1631,7 +1631,10 @@ impl UiApp {
             return;
         }
         self.monitors_due = None;
-        if self.supervisor.worker_keys().is_some() && !self.assignments.waiting {
+        if self.supervisor.worker_keys().is_some()
+            && !self.assignments.waiting
+            && !self.settings.wallpapers_stopped
+        {
             let connected = connected_monitors();
             let mut desired = crate::linux::monitors::desired_workers(
                 &self.settings.worker_assignments(&connected),
@@ -1671,6 +1674,9 @@ impl UiApp {
     }
 
     fn try_auto_resume(&mut self) -> bool {
+        if self.settings.wallpapers_stopped {
+            return true;
+        }
         let assignments = self.settings.worker_assignments(&connected_monitors());
         if assignments.is_empty() {
             return false;
@@ -2029,6 +2035,9 @@ impl UiApp {
             UiRequest::StopWallpaper => {
                 self.drop_trial();
                 self.supervisor.stop();
+                // Remembered, or the next start would bring the wallpaper back.
+                self.settings.wallpapers_stopped = true;
+                self.save_settings();
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
@@ -3723,8 +3732,7 @@ impl UiApp {
 
     /// Saves `path` as the wallpaper of `monitor_key`, keeping what the other monitors show.
     fn assign_wallpaper(&mut self, monitor_key: &str, path: PathBuf) {
-        self.settings
-            .assign_wallpaper(monitor_key, path, &connected_monitors());
+        record_assignment(&mut self.settings, monitor_key, path, &connected_monitors());
     }
 
     /// Starts the rotation interval of `target` again after a wallpaper was chosen for it.
@@ -3745,6 +3753,11 @@ impl UiApp {
         }
         self.rotation_check = now + ROTATION_CHECK_INTERVAL;
         let settings = &self.settings;
+        // A stopped wallpaper must not come back when a playlist timer runs out.
+        if settings.wallpapers_stopped {
+            self.playlist_last_cycles.clear();
+            return;
+        }
         if settings.playlist_interval_minutes == 0
             && !settings
                 .monitor_playlists
@@ -4002,6 +4015,21 @@ fn is_importable_file(path: &std::path::Path) -> bool {
 /// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
 fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
     interval_mins > 0 && since_choice >= Duration::from_secs(u64::from(interval_mins) * 60)
+}
+
+/// Records a chosen wallpaper. After Stop nothing shows, so what is chosen then is all that
+/// comes back on the next start.
+fn record_assignment(
+    settings: &mut AppSettings,
+    monitor_key: &str,
+    path: PathBuf,
+    connected: &BTreeSet<String>,
+) {
+    if std::mem::take(&mut settings.wallpapers_stopped) {
+        settings.monitors.clear();
+        settings.other_monitors = None;
+    }
+    settings.assign_wallpaper(monitor_key, path, connected);
 }
 
 /// The playlists that have something to show.
@@ -4344,6 +4372,19 @@ mod tests {
         assert!(!rotation_due(0, Duration::from_secs(3600)));
         assert!(!rotation_due(5, Duration::from_secs(299)));
         assert!(rotation_due(5, Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn choosing_a_wallpaper_after_stop_brings_back_only_that_one() {
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        let mut s = settings("per_monitor", D1, &[D1, D2]);
+        s.wallpapers_stopped = true;
+        record_assignment(&mut s, D2, PathBuf::from("new"), &both);
+        assert!(!s.wallpapers_stopped);
+        assert_eq!(s.monitors.keys().collect::<Vec<_>>(), [D2]);
+        // Without a Stop, the other display keeps its wallpaper.
+        record_assignment(&mut s, D1, PathBuf::from("other"), &both);
+        assert_eq!(s.monitors.len(), 2);
     }
 
     #[test]

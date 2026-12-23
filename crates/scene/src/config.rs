@@ -385,6 +385,10 @@ pub struct AppSettings {
     pub allow_web_redirects: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
+    /// Set by Stop: the assignments are kept, but nothing starts by itself until a wallpaper
+    /// is chosen again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wallpapers_stopped: bool,
     /// Hide the desktop icons after this many idle minutes (`0` = never, the default).
     #[serde(default)]
     pub hide_desktop_icons_minutes: u32,
@@ -484,6 +488,7 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             allow_web_redirects: false,
             close_to_tray: true,
+            wallpapers_stopped: false,
             hide_desktop_icons_minutes: 0,
             start_with_windows: false,
             sync_windows_wallpaper: true,
