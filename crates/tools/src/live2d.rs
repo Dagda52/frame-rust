@@ -527,6 +527,11 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 || (!ev.pause_states.is_empty() && ev.pause_states.values().all(|r| r.is_paused()));
             // Paint 1 initial frame before pausing so the desktop is never blank on maximized start.
             if all_paused && windows_revealed && unpainted.is_empty() {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = host.take_raw_left_button_events();
+                    prev_lbutton_down = host.poll_left_mouse_button().0;
+                }
                 if !was_all_paused {
                     was_all_paused = true;
                     bundle.gpu.wait_idle();
@@ -555,12 +560,18 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
 
         // Feed smooth cursor tracking & click hit-area triggers (borrow without cloning).
         let (raw_downs, _raw_ups) = host.take_raw_left_button_events();
-        let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+        let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
         if let Some(cur) = host.sample_cursor_now() {
             bundle
                 .renderer
                 .set_mouse_norm(cur.normalized_xy.0, cur.normalized_xy.1);
-            if cur.over_desktop {
+            if cur.over_desktop
+                && (!cfg!(target_os = "linux")
+                    || !ev
+                        .pause_states
+                        .get(&cur.monitor_device)
+                        .is_some_and(|r| r.is_paused()))
+            {
                 let triggered_down = raw_downs > 0
                     || (lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed);

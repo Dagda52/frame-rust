@@ -240,6 +240,17 @@ If the display you chose as default is not connected, the wallpaper covers the d
 - If two displays show the same wallpaper, only one plays its sound.
 - Web wallpapers can be muted, but their volume slider has no effect.
 
+## Interactive web wallpapers on layer-shell desktops
+
+Open **Settings**, **Playback & Rules** and enable **Interactive web wallpapers**, then
+**Save & Apply**. This lets web wallpapers receive mouse clicks and drags on exposed areas of
+a layer-shell desktop such as Hyprland. Windows above the wallpaper still receive their own
+input. The setting is off by default, and GNOME keeps its existing behavior.
+
+For a single run, use `frame-tools run-web <path> --interactive` (or
+`frame-tools run-wallpaper <path> --interactive`). Use `--no-interactive` to override the
+saved setting for a single run.
+
 ## When the wallpaper pauses
 
 A paused wallpaper uses much less power. Change these in **Settings**, **Playback & Rules**.

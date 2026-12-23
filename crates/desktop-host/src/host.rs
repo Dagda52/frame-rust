@@ -286,6 +286,12 @@ impl DesktopHost {
         register_raw_mouse_input(self.observer_hwnd.raw())
     }
 
+    /// Polls the current and latched primary-button state.
+    #[must_use]
+    pub fn poll_left_mouse_button(&self) -> (bool, bool) {
+        crate::input::poll_left_mouse_button()
+    }
+
     /// Drains hardware-latched primary mouse button `(downs, ups)` captured via `WM_INPUT`
     /// since the previous call so fast desktop clicks are never dropped or stolen by other apps.
     #[must_use]

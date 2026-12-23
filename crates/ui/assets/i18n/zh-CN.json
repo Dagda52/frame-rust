@@ -653,6 +653,8 @@
   "linux.toast.autostartDisabled": "已关闭登录时启动",
   "settings.allowWebRedirects": "允许网页壁纸打开网站",
   "settings.allowWebRedirectsDesc": "关闭更安全。仅当壁纸需要从 https 网站加载时才开启。",
+  "settings.allowWebPointerInput": "交互式网页壁纸",
+  "settings.allowWebPointerInputDesc": "允许在 layer-shell 桌面中对露出的网页壁纸进行鼠标点击和拖动。",
   "linux.drop.subtitle": "支持 MP4、MKV、WebM、GIF、PNG、JPG、HTML 及壁纸项目文件夹",
   "settings.hotkey.gnomeNote": "在 GNOME 上，全局快捷键需要 48 或更高版本。",
   "linux.header.importTitle": "添加本地视频、图片、网页、场景或 Live2D (.model3.json) 壁纸",

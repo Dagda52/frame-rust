@@ -659,7 +659,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     let host_cfg = DesktopHostConfig {
         composition_hint,
         pause_policy,
-        enable_raw_mouse_input: true,
+        enable_raw_mouse_input: cfg!(windows),
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
         ..DesktopHostConfig::default()
@@ -732,6 +732,9 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         }
 
         let elapsed_sec = start.elapsed().as_secs_f32();
+        #[cfg(target_os = "linux")]
+        let cursor = host.sample_cursor_now().cloned();
+        #[cfg(windows)]
         let cursor = host.last_cursor().cloned();
 
         for win in host.windows() {
@@ -1998,14 +2001,14 @@ fn print_help() {
           video-thumb <video> <out.jpg>
           probe-libmpv [--mpv-dll <path>]
         Desktop commands (Wayland, see docs/linux.md):
-          run-wallpaper [id-or-title-or-path] [--monitor NAME] [--fps N] [--volume 0..100] [--mute|--unmute] [--high-perf] [--we-assets <path>] [--config <path>] [--save] [--seconds N]
+          run-wallpaper [id-or-title-or-path] [--monitor NAME] [--fps N] [--volume 0..100] [--mute|--unmute] [--high-perf] [--we-assets <path>] [--config <path>] [--save] [--seconds N] [--interactive|--no-interactive]
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-music [--source all|spotify|apple_music] [--fps N] [--seconds N] [--monitor NAME] [--no-visualizer] [--viz-style bars|mirror|wave] [--backdrop blur|gradient|minimal] [--exclude-browsers]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--scale fill|fit|stretch|center] [--backend software] [--unmute] [--volume 0..100] [--no-pause]
           run-stream <stream-project-dir> [--monitor NAME] [--unmute] [--seconds N] (needs yt-dlp)
-          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
+          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--no-pause] [--interactive|--no-interactive]
           test-web-shim [--seconds N]
           probe-desktop
           bench-video <video> [--seconds N] [--monitor NAME]

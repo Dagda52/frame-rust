@@ -41,8 +41,7 @@ pub struct CursorSnapshot {
     pub local_px: (i32, i32),
     /// Normalized cursor position in `[0.0, 1.0] x [0.0, 1.0]`.
     pub normalized_xy: (f32, f32),
-    /// Whether the window directly under the cursor belongs to the desktop shell
-    /// (`SysListView32`, `SHELLDLL_DefView`, `WorkerW`, `Progman`).
+    /// Whether the pointer is over the desktop shell or a focused wallpaper background surface.
     pub over_desktop: bool,
 }
 

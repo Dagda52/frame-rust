@@ -10,8 +10,9 @@
 //! non-blocking reads, never blocking on the shared socket, so it cannot starve the Vulkan
 //! presenter that reads the same `wl_display`.
 //! Pause states come from cached window state (GNOME extension or foreign toplevels), logind and
-//! UPower, evaluated by the shared [`evaluate_pause_states`]. Wallpaper clicks are ignored.
+//! UPower, evaluated by the shared [`evaluate_pause_states`].
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
@@ -22,8 +23,10 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::{Connection, EventQueue};
 
 use super::backend::{BackendKind, ShellBackend, create_backend, select_backend};
+use super::cursor::CursorWatch;
 use super::gnome::{StageMonitor, apply_primary, cursor_snapshot_from_signal, stage_monitors};
 use super::monitor::monitors_from_state;
+use super::pointer::focused_cursor_snapshot;
 use super::signals::{self, AppIdentity, ShellState};
 use super::system::SystemWatch;
 use super::wayland::{self, WaylandState};
@@ -64,6 +67,7 @@ pub struct DesktopHost {
     config: DesktopHostConfig,
     target: DesktopEmbedTarget,
     windows: Vec<WallpaperWindow>,
+    pointer_enabled: Cell<bool>,
     /// Windows of removed monitors, kept alive until the next [`Self::poll_events`] so the
     /// caller can drop its renderer surfaces first.
     retired: Vec<WallpaperWindow>,
@@ -75,6 +79,7 @@ pub struct DesktopHost {
     stage: Vec<Option<StageMonitor>>,
     last_cursor: Option<CursorSnapshot>,
     last_cursor_report: Option<(i32, i32, i32)>,
+    cursor_watch: Option<CursorWatch>,
     pause_states: Arc<HashMap<String, PauseReason>>,
     app_rule_mute: bool,
     /// Names of the last focused application, so `/proc` is read once per focus change.
@@ -158,6 +163,7 @@ impl DesktopHost {
             config,
             target,
             windows,
+            pointer_enabled: Cell::new(false),
             retired: Vec::new(),
             stage: stage_monitors(&layout, &monitors),
             pause_states: Arc::default(),
@@ -168,6 +174,7 @@ impl DesktopHost {
             closed_outputs: HashSet::new(),
             last_cursor: None,
             last_cursor_report: None,
+            cursor_watch: None,
             connection_dead: false,
             hidden: false,
             backend,
@@ -175,6 +182,9 @@ impl DesktopHost {
             state,
             conn,
         };
+        if host.config.enable_raw_mouse_input {
+            host.enable_raw_mouse_input_now()?;
+        }
         host.refresh_pause_states();
         Ok(host)
     }
@@ -206,21 +216,68 @@ impl DesktopHost {
         self.last_cursor.as_ref()
     }
 
-    /// Refreshes the cursor from the extension's latest report and returns the snapshot.
+    /// Starts optional layer-shell tracking on demand and returns the latest cursor snapshot.
     pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            self.cursor_watch
+                .get_or_insert_with(CursorWatch::start)
+                .request();
+        }
         self.refresh_cursor();
         self.last_cursor.as_ref()
     }
 
-    /// Returns `Ok(())`: cursor reports need no registration on Linux.
+    /// Enables pointer input on exposed layer-shell wallpaper surfaces.
     pub fn enable_raw_mouse_input_now(&self) -> Result<()> {
+        if self.backend.kind() == BackendKind::WlrLayerShell && !self.pointer_enabled.replace(true)
+        {
+            for window in &self.windows {
+                window.enable_pointer_input();
+            }
+        }
         Ok(())
     }
 
-    /// Returns `(0, 0)`: wallpaper clicks are ignored on Linux, as on Windows' desktop.
+    /// Polls state and latched presses received by this wallpaper host.
+    #[must_use]
+    pub fn poll_left_mouse_button(&self) -> (bool, bool) {
+        self.state.pointer_input.poll_left()
+    }
+
+    /// Drains primary-button edges delivered to this wallpaper host.
     #[must_use]
     pub fn take_raw_left_button_events(&self) -> (u32, u32) {
-        (0, 0)
+        self.state.pointer_input.take_events()
+    }
+
+    fn focused_pointer_window(&self) -> Option<(&WallpaperWindow, (f64, f64))> {
+        let (id, position) = self.state.pointer_input.focus()?;
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.pointer_surface_id() == Some(id))?;
+        Some((window, position))
+    }
+
+    fn focused_pointer_cursor(&self) -> Option<CursorSnapshot> {
+        let (window, position) = self.focused_pointer_window()?;
+        Some(focused_cursor_snapshot(
+            position,
+            window.logical_size(),
+            window.monitor(),
+        ))
+    }
+
+    fn sanitize_pointer_input(&mut self) {
+        if self.connection_dead || self.focused_pointer_window().is_none() {
+            self.state.pointer_input.clear();
+        } else if self.focused_pointer_window().is_some_and(|(window, _)| {
+            self.pause_states
+                .get(&window.monitor().device_name)
+                .is_some_and(|reason| reason.is_paused())
+        }) {
+            self.state.pointer_input.clear_buttons();
+        }
     }
 
     /// Waits up to `timeout_ms` for Wayland events, returning early once events are queued or a
@@ -294,6 +351,9 @@ impl DesktopHost {
     /// Window creation for a newly connected output can fail; a dead connection is reported as
     /// `quit_requested` instead.
     pub fn poll_events(&mut self, check_pause_now: bool) -> Result<HostFrameEvents> {
+        if self.pointer_enabled.get() && !self.connection_dead {
+            self.state.request_pointer(&self.queue.handle());
+        }
         // Windows retired by the previous poll: the caller has had a full frame to drop them.
         self.retired.clear();
         if !self.connection_dead
@@ -346,14 +406,18 @@ impl DesktopHost {
             self.retire_closed_layers(&mut out.topology_diff);
         }
         merge_resized(&mut out.topology_diff, resized);
-        out.cursor = self.refresh_cursor();
         // Take every flag (no short-circuit), or a stale one would end the next wait at once.
         let signals_changed = self.system.take_changed()
             | self.backend.take_window_state_changed()
             | self.state.toplevels.take_changed();
+        // Discard input arriving while the previous policy was paused, including
+        // the poll that resumes rendering.
+        self.sanitize_pointer_input();
         if check_pause_now || signals_changed || !out.topology_diff.is_empty() {
             self.refresh_pause_states();
         }
+        self.sanitize_pointer_input();
+        out.cursor = self.refresh_cursor();
         out.pause_states = Arc::clone(&self.pause_states);
         out.app_rule_mute = self.app_rule_mute;
         out.quit_requested = quit_requested(
@@ -402,8 +466,12 @@ impl DesktopHost {
             std::slice::from_ref(&window),
             false,
         )?;
+        if self.pointer_enabled.get() {
+            window.enable_pointer_input();
+        }
         self.retired
             .push(std::mem::replace(&mut self.windows[index], window));
+        self.sanitize_pointer_input();
         self.windows[index].sync();
         Ok(())
     }
@@ -468,13 +536,17 @@ impl DesktopHost {
             let first_new = self.windows.len();
             let qh = self.queue.handle();
             for added in &diff.added {
-                self.windows.push(WallpaperWindow::create(
+                let window = WallpaperWindow::create(
                     &mut self.state,
                     &qh,
                     &self.conn,
                     added.clone(),
                     self.backend.kind(),
-                )?);
+                )?;
+                if self.pointer_enabled.get() {
+                    window.enable_pointer_input();
+                }
+                self.windows.push(window);
             }
             wait_configured(
                 &self.conn,
@@ -600,6 +672,18 @@ impl DesktopHost {
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
     fn refresh_cursor(&mut self) -> Option<CursorSnapshot> {
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            let snapshot = self.focused_pointer_cursor().or_else(|| {
+                self.cursor_watch
+                    .as_ref()
+                    .and_then(|watch| watch.snapshot(&self.state, &self.monitors_cache))
+            });
+            if self.last_cursor == snapshot {
+                return None;
+            }
+            self.last_cursor.clone_from(&snapshot);
+            return snapshot;
+        }
         let report = self.backend.latest_cursor()?;
         if self.last_cursor_report == Some(report) {
             return None;
@@ -1032,6 +1116,83 @@ mod tests {
                 assert!(!host.poll_events(false).expect("poll").quit_requested);
             }
         }
+    }
+
+    /// Maps one temporary background surface. Click and release on the exposed blue
+    /// wallpaper during the diagnostic; no foreground applications are targeted.
+    #[test]
+    #[ignore = "manual input on an isolated or live layer-shell desktop"]
+    fn layer_shell_pointer_click_and_release() {
+        use crate::PausePolicy;
+        use smithay_client_toolkit::shm::slot::SlotPool;
+        use wayland_client::protocol::wl_shm;
+
+        let monitor = crate::enumerate_monitors()
+            .expect("enumerate outputs")
+            .into_iter()
+            .next()
+            .expect("output");
+        let mut host = DesktopHost::new(DesktopHostConfig {
+            target_monitor: Some(monitor.device_name),
+            enable_raw_mouse_input: true,
+            pause_policy: PausePolicy::disabled(),
+            ..DesktopHostConfig::default()
+        })
+        .expect("host");
+        assert_eq!(host.embed_target().mode, EmbeddingMode::WlrLayerShell);
+        let window = &host.windows()[0];
+        let (width, height) = window.physical_size();
+        let mut pool = SlotPool::new(
+            width as usize * height as usize * 4,
+            host.state.shm.as_ref().expect("wl_shm"),
+        )
+        .expect("buffer pool");
+        let (buffer, canvas) = pool
+            .create_buffer(
+                width as i32,
+                height as i32,
+                (width * 4) as i32,
+                wl_shm::Format::Xrgb8888,
+            )
+            .expect("wallpaper buffer");
+        for pixel in canvas.as_chunks_mut::<4>().0 {
+            *pixel = 0xff224488_u32.to_ne_bytes();
+        }
+        let surface = window.test_surface();
+        buffer.attach_to(surface).expect("attach");
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit(); // The test owns this shm surface; no Vulkan renderer is involved.
+        let seconds = std::env::var("FRAME_POINTER_SECONDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(15_u64);
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut saw_down = false;
+        let mut saw_up = false;
+        let mut last_cursor = None;
+        while Instant::now() < deadline {
+            assert!(!host.poll_events(false).expect("poll").quit_requested);
+            let (downs, ups) = host.take_raw_left_button_events();
+            let (held, pressed) = host.poll_left_mouse_button();
+            let cursor = host
+                .sample_cursor_now()
+                .filter(|cursor| cursor.over_desktop)
+                .cloned();
+            if downs != 0 || ups != 0 || last_cursor != cursor {
+                println!("pointer {cursor:?}; down={downs} up={ups} held={held} pressed={pressed}");
+            }
+            last_cursor = cursor;
+            saw_down |= downs > 0;
+            saw_up |= ups > 0;
+            if saw_down && saw_up {
+                break;
+            }
+            host.wait_for_events(25);
+        }
+        assert!(
+            saw_down && saw_up,
+            "click/release did not reach the wallpaper"
+        );
     }
 
     /// Diagnostic: prints every change of the pause states of a real host for

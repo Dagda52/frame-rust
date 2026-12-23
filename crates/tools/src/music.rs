@@ -373,7 +373,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let mut outdated = OutdatedDisplays::default();
     // Drain any pre-existing latched mouse clicks before entering the event loop.
     let _ = host.take_raw_left_button_events();
-    let (mut prev_lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
+    let (mut prev_lbutton_down, _) = host.poll_left_mouse_button();
 
     while !stop_flag.load(Ordering::Acquire) {
         let ev = loop {
@@ -464,7 +464,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 }
                 // Discard mouse clicks made inside fullscreen games/apps while paused.
                 let _ = host.take_raw_left_button_events();
-                let (down, _) = frame_desktop_host::poll_left_mouse_button();
+                let (down, _) = host.poll_left_mouse_button();
                 prev_lbutton_down = down;
             }
 
@@ -491,7 +491,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             // Lightweight desktop transport button hover & click hit-testing (zero extra threads).
             if render_cfg.show_controls {
                 let (raw_downs, _) = host.take_raw_left_button_events();
-                let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+                let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
                 let clicked = raw_downs > 0
                     || (lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed);
@@ -500,7 +500,14 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 let mut hovered = None;
                 let cursor_info = host
                     .sample_cursor_now()
-                    .filter(|c| c.over_desktop)
+                    .filter(|c| {
+                        c.over_desktop
+                            && (!cfg!(target_os = "linux")
+                                || !ev
+                                    .pause_states
+                                    .get(&c.monitor_device)
+                                    .is_some_and(|r| r.is_paused()))
+                    })
                     .map(|c| (c.monitor_device.clone(), c.local_px));
                 if let Some((mon_dev, local_px)) = cursor_info
                     && let Some(win) = host
