@@ -107,7 +107,7 @@ The builds are not code signed yet, so Windows SmartScreen may ask before the fi
 
 ## Linux and macOS
 
-**Linux** is experimental and built from source: a desktop app with a `.deb` package, an AppImage script and an Arch `PKGBUILD`. Start with the [Linux user guide](docs/linux/USER_GUIDE.md).
+**Linux** is experimental: download the `.deb` from [Releases](https://github.com/aliumutidiz/frame-rust/releases/latest), or build the [Arch package](linux/packaging/arch/README.md). An AppImage build script is also available. Start with the [Linux user guide](docs/linux/USER_GUIDE.md).
 
 **macOS** (Apple Silicon, macOS 14.2+) has a community port, developed and maintained by [@ExorTek](https://github.com/ExorTek) in **[ExorTek/frame-rust-for-mac](https://github.com/ExorTek/frame-rust-for-mac)**. Download the DMG from its [releases](https://github.com/ExorTek/frame-rust-for-mac/releases) and report macOS issues there.
 

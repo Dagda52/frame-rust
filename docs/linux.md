@@ -38,7 +38,7 @@ display that has its own wallpaper.
 | Global shortcuts | Through the desktop portal; GNOME 48 or newer |
 | Media information for visualisers | Through MPRIS, without album art |
 | Volume slider of web wallpapers | No effect (the same as on Windows) |
-| Ready-made package | None published yet; build the `.deb` |
+| Packages | `.deb` on Releases; Arch `PKGBUILD` for local builds |
 | Tested desktops | GNOME 50 mainly; GNOME 51 in a virtual machine; Hyprland basics only |
 
 ## Ubuntu dependencies
