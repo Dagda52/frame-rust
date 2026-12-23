@@ -2682,6 +2682,7 @@ impl UiApp {
                 hide_desktop_icons_minutes,
                 start_with_windows,
                 allow_web_redirects,
+                allow_web_pointer_input,
                 sync_windows_wallpaper,
                 sync_windows_lockscreen,
                 check_for_updates,
@@ -2775,6 +2776,9 @@ impl UiApp {
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(v) = allow_web_redirects {
                     self.settings.allow_web_redirects = v;
+                }
+                if let Some(v) = allow_web_pointer_input {
+                    self.settings.allow_web_pointer_input = v;
                 }
                 if let Some(single) = single_decode_clone {
                     self.settings.single_decode_clone = single;

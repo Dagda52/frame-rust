@@ -60,6 +60,7 @@ fn view(root: &Path, allow_web_redirects: bool) -> WebWallpaperView {
         connector: "Meta-0".to_string(),
         logical_origin: (0, 0),
         layer_shell: false,
+        interactive: false,
         allow_web_redirects,
     };
     let config = WebWallpaperConfig {

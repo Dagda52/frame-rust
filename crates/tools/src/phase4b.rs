@@ -701,6 +701,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut stalls = PresentStalls::default();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
+    #[cfg(target_os = "linux")]
+    let mut active_cursor_down: Option<(f32, f32)> = None;
     // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
     // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
     if !synthetic
@@ -711,7 +713,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         let _ = host.enable_raw_mouse_input_now();
     }
     // Clear any latched primary-button state from before the wallpaper started.
-    let _ = frame_desktop_host::poll_left_mouse_button();
+    let _ = host.poll_left_mouse_button();
     let _ = host.take_raw_left_button_events();
 
     'run_loop: while !stop_flag.load(Ordering::Acquire) {
@@ -853,6 +855,18 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 unpainted = crate::unpainted_monitors(&host);
             }
             if manual_paused || ev.all_monitors_paused() {
+                #[cfg(target_os = "linux")]
+                {
+                    if !was_all_paused && let Some(ref b) = bundle_opt {
+                        b.renderer.set_pointer_buttons(false, false);
+                        if let Some((x, y)) = active_cursor_down.take() {
+                            b.renderer.dispatch_cursor_up(x, y);
+                        }
+                    }
+                    let _ = host.take_raw_left_button_events();
+                    prev_lbutton_down = host.poll_left_mouse_button().0;
+                    prev_cursor_xy = None;
+                }
                 let since = *paused_since.get_or_insert(now);
                 if !windows_revealed || !unpainted.is_empty() {
                     // Paint one initial frame even if another window is maximized so the
@@ -1002,11 +1016,23 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         } else {
             None
         };
+        let cursor_xy = cursor.as_ref().map(|c| {
+            if cfg!(target_os = "linux") {
+                c.screen_xy
+            } else {
+                c.local_px
+            }
+        });
         if bundle.renderer.needs_pointer_buttons() {
             let (raw_downs, raw_ups) = host.take_raw_left_button_events();
-            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+            let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
             if let Some(ref c) = cursor
                 && c.over_desktop
+                && (!cfg!(target_os = "linux")
+                    || !events
+                        .pause_states
+                        .get(&c.monitor_device)
+                        .is_some_and(|r| r.is_paused()))
             {
                 let triggered_down = raw_downs > 0
                     || (lbutton_down && !prev_lbutton_down)
@@ -1020,32 +1046,61 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         .renderer
                         .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
                 }
-                if prev_cursor_xy != Some(c.local_px) {
+                #[cfg(target_os = "linux")]
+                if triggered_down || active_cursor_down.is_some() {
+                    active_cursor_down = Some(c.normalized_xy);
+                }
+                if prev_cursor_xy != cursor_xy {
                     bundle
                         .renderer
                         .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
-                    prev_cursor_xy = Some(c.local_px);
+                    prev_cursor_xy = cursor_xy;
                 }
                 if triggered_up {
+                    #[cfg(windows)]
                     bundle
                         .renderer
                         .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
+                    #[cfg(target_os = "linux")]
+                    if active_cursor_down.take().is_some() {
+                        bundle
+                            .renderer
+                            .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
+                    }
                 }
                 prev_lbutton_down = lbutton_down;
             } else {
                 bundle.renderer.set_pointer_buttons(false, false);
+                #[cfg(windows)]
                 if !lbutton_down {
                     prev_lbutton_down = false;
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some((x, y)) = active_cursor_down.take() {
+                        bundle.renderer.dispatch_cursor_up(x, y);
+                    }
+                    prev_lbutton_down = lbutton_down;
+                    if let Some(ref c) = cursor
+                        && prev_cursor_xy != cursor_xy
+                    {
+                        bundle
+                            .renderer
+                            .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+                        prev_cursor_xy = cursor_xy;
+                    } else if cursor.is_none() {
+                        prev_cursor_xy = None;
+                    }
+                }
             }
         } else if let Some(ref c) = cursor
-            && c.over_desktop
-            && prev_cursor_xy != Some(c.local_px)
+            && (c.over_desktop || cfg!(target_os = "linux"))
+            && prev_cursor_xy != cursor_xy
         {
             bundle
                 .renderer
                 .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
-            prev_cursor_xy = Some(c.local_px);
+            prev_cursor_xy = cursor_xy;
         }
         let mut any_rendered = false;
         let mut all_rendered = !host.windows().is_empty();

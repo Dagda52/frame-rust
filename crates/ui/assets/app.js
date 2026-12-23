@@ -3636,6 +3636,7 @@
     document.getElementById("set-volume-val").textContent = `${state.settings.masterVolume}%`;
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
     document.getElementById("set-allow-web-redirects").checked = Boolean(state.settings.allowWebRedirects);
+    document.getElementById("set-allow-web-pointer-input").checked = Boolean(state.settings.allowWebPointerInput);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-single-decode").checked = Boolean(state.settings.singleDecodeClone);
     document.getElementById("set-hide-icons").value = String(state.settings.hideDesktopIconsMinutes || 0);
@@ -4929,6 +4930,9 @@
         // Linux-only setting; omitted elsewhere so the backend keeps its value.
         allow_web_redirects: document.documentElement.dataset.platform === "linux"
           ? document.getElementById("set-allow-web-redirects").checked
+          : undefined,
+        allow_web_pointer_input: document.documentElement.dataset.platform === "linux"
+          ? document.getElementById("set-allow-web-pointer-input").checked
           : undefined,
         close_to_tray: document.getElementById("set-close-tray").checked,
         single_decode_clone: document.getElementById("set-single-decode").checked,

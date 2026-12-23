@@ -742,6 +742,8 @@
   "linux.toast.autostartDisabled": "تم تعطيل التشغيل عند تسجيل الدخول",
   "settings.allowWebRedirects": "السماح لخلفيات الويب بفتح المواقع",
   "settings.allowWebRedirectsDesc": "تركه معطّلًا أكثر أمانًا. فعّله للخلفيات التي تُحمَّل من موقع https.",
+  "settings.allowWebPointerInput": "خلفيات ويب تفاعلية",
+  "settings.allowWebPointerInputDesc": "السماح بالنقر والسحب بالفأرة على خلفيات الويب المكشوفة في أسطح مكتب layer-shell.",
   "linux.drop.subtitle": "يدعم MP4 وMKV وWebM وGIF وPNG وJPG وHTML ومجلدات مشاريع الخلفيات",
   "settings.hotkey.gnomeNote": "في GNOME، تتطلب الاختصارات العامة الإصدار 48 أو أحدث.",
   "linux.header.importTitle": "إضافة خلفية محلية: فيديو أو صورة أو ويب أو مشهد أو Live2D (.model3.json)",

@@ -477,6 +477,16 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 fwd.push("--preset-dir".into());
                 fwd.push(pdir.to_string_lossy().into_owned());
             }
+            #[cfg(target_os = "linux")]
+            fwd.push(
+                if has_flag(flag_args, "--no-interactive")
+                    || (!has_flag(flag_args, "--interactive") && !settings.allow_web_pointer_input)
+                {
+                    "--no-interactive".into()
+                } else {
+                    "--interactive".into()
+                },
+            );
             forward_common_flags(flag_args, &mut fwd);
             run_web(&fwd)
         }

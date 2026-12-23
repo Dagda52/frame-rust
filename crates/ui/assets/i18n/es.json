@@ -759,6 +759,8 @@
   "linux.toast.autostartDisabled": "Inicio al iniciar sesión desactivado",
   "settings.allowWebRedirects": "Permitir que los fondos web abran sitios",
   "settings.allowWebRedirectsDesc": "Desactivado es más seguro. Actívalo para fondos que se cargan desde un sitio https.",
+  "settings.allowWebPointerInput": "Fondos web interactivos",
+  "settings.allowWebPointerInputDesc": "Permite hacer clic y arrastrar con el ratón sobre los fondos web visibles en escritorios layer-shell.",
   "linux.drop.subtitle": "Admite MP4, MKV, WebM, GIF, PNG, JPG, HTML y carpetas de proyectos de fondos",
   "settings.hotkey.gnomeNote": "En GNOME, los atajos globales requieren la versión 48 o posterior.",
   "linux.header.importTitle": "Añadir un fondo local de vídeo, imagen, web, escena o Live2D (.model3.json)",

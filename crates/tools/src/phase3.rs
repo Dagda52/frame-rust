@@ -86,6 +86,9 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         crate::build_pause_policy(&saved_settings, fullscreen_scope)
     };
     let watch_other_audio = !synthetic && saved_settings.mute_on_other_audio;
+    let interactive = !synthetic
+        && !has_flag(flag_args, "--no-interactive")
+        && (has_flag(flag_args, "--interactive") || saved_settings.allow_web_pointer_input);
 
     // Apply any Workshop preset overrides and saved per-wallpaper user property overrides.
     let preset_dir = parse_str_flag(flag_args, "--preset-dir").map(std::path::PathBuf::from);
@@ -159,7 +162,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             css_filter: css_filter.clone(),
             css_transform: css_transform.clone(),
         };
-        let view = build_view(&host, win, cfg).map_err(|e| e.to_string())?;
+        let view = build_view(&host, win, cfg, interactive).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
     }
 
@@ -217,6 +220,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         project.as_ref(),
         target_fps,
         devtools,
+        interactive,
         muted,
         render_scale_percent,
         high_perf_gpu,
@@ -336,6 +340,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             css_filter: None,
             css_transform: None,
         },
+        false,
     )
     .map_err(|e| e.to_string())?;
     view.bind_directory_property("bg_folder", tmp.clone());
@@ -435,6 +440,7 @@ fn build_view(
     _host: &DesktopHost,
     win: &WallpaperWindow,
     cfg: WebWallpaperConfig,
+    _interactive: bool,
 ) -> frame_web::error::Result<WebWallpaperView> {
     WebWallpaperView::build_for_window(win, cfg)
 }
@@ -446,6 +452,7 @@ fn build_view(
     host: &DesktopHost,
     win: &WallpaperWindow,
     cfg: WebWallpaperConfig,
+    interactive: bool,
 ) -> frame_web::error::Result<WebWallpaperView> {
     let monitor = win.monitor();
     let logical = |v: i32| (f64::from(v) * 96.0 / f64::from(monitor.dpi_x.max(48))).round() as i32;
@@ -456,6 +463,7 @@ fn build_view(
         connector: monitor.device_name.clone(),
         logical_origin: (logical(monitor.bounds.left), logical(monitor.bounds.top)),
         layer_shell: host.embed_target().mode == frame_desktop_host::EmbeddingMode::WlrLayerShell,
+        interactive,
         allow_web_redirects: settings.allow_web_redirects,
     };
     WebWallpaperView::build_for_monitor(&target, cfg)
@@ -550,6 +558,7 @@ fn run_web_event_loop(
     project: Option<&frame_scene::WallpaperProject>,
     target_fps: u32,
     devtools: bool,
+    interactive: bool,
     muted: bool,
     render_scale_percent: u8,
     high_perf_gpu: bool,
@@ -651,7 +660,8 @@ fn run_web_event_loop(
                             .ok()
                             .and_then(|s| s.display_override_for_path(root_dir).to_css_transform()),
                         };
-                        let view = build_view(host, win, cfg).map_err(|e| e.to_string())?;
+                        let view =
+                            build_view(host, win, cfg, interactive).map_err(|e| e.to_string())?;
                         views.insert(added.device_name.clone(), view);
                     }
                 }
@@ -736,7 +746,7 @@ fn run_web_event_loop(
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+            let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
             let pressed_down = cursor.over_desktop
                 && ((lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed));
@@ -796,7 +806,7 @@ fn run_web_event_loop(
             }
             prev_lbutton_down = lbutton_down;
         } else {
-            let (lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
+            let (lbutton_down, _) = host.poll_left_mouse_button();
             if !lbutton_down {
                 active_drag_monitor = None;
             }

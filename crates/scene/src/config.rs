@@ -383,6 +383,9 @@ pub struct AppSettings {
     /// Linux web host reads this; it is omitted from the settings file while `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_web_redirects: bool,
+    /// Permit native mouse input on exposed layer-shell web wallpaper windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_web_pointer_input: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
     /// In Clone mode, decode a video once and show it on every display (experimental,
@@ -491,6 +494,7 @@ impl Default for AppSettings {
             app_rules: Vec::new(),
             high_perf_gpu: false,
             allow_web_redirects: false,
+            allow_web_pointer_input: false,
             close_to_tray: true,
             single_decode_clone: false,
             wallpapers_stopped: false,
@@ -1151,6 +1155,20 @@ pub fn normalize_wallpaper_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_pointer_input_is_opt_in_and_persists() {
+        let default = serde_json::to_value(AppSettings::default()).unwrap();
+        assert!(default.get("allow_web_pointer_input").is_none());
+        let config: AppSettings = serde_json::from_value(serde_json::json!({
+            "allow_web_pointer_input": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["allow_web_pointer_input"],
+            true
+        );
+    }
 
     #[test]
     fn web_redirect_setting_is_off_by_default_and_round_trips() {

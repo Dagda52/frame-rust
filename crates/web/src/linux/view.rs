@@ -235,6 +235,8 @@ pub struct LinuxMonitorTarget {
     pub logical_origin: (i32, i32),
     /// `true` places the window with `wlr-layer-shell` instead of as an `xdg_toplevel`.
     pub layer_shell: bool,
+    /// Allow pointer input on the exposed layer-shell wallpaper.
+    pub interactive: bool,
     /// Lets the wallpaper navigate itself to an `https://` website
     /// (`AppSettings::allow_web_redirects`). The remote page gets no IPC, host data or assets.
     pub allow_web_redirects: bool,
@@ -397,6 +399,8 @@ pub struct WebWallpaperView {
     _assets: Arc<AssetServer>,
     window: gtk::Window,
     freezer: Freezer,
+    native_pointer_input: bool,
+    native_pointer_down: Rc<Cell<bool>>,
     /// Physical size of the monitor, the space cursor positions are in.
     width: Cell<u32>,
     height: Cell<u32>,
@@ -539,10 +543,36 @@ impl WebWallpaperView {
             .load_url(&assets.entry_url(&config.entry_file))
             .map_err(|e| WebError::WebView(e.to_string()))?;
 
+        let native_pointer_input = target.layer_shell && target.interactive;
+        let native_pointer_down = Rc::new(Cell::new(false));
+        if native_pointer_input {
+            let button_state = Rc::clone(&native_pointer_down);
+            webview
+                .webview()
+                .connect_button_press_event(move |_, event| {
+                    if event.button() == 1 {
+                        button_state.set(true);
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+            let button_state = Rc::clone(&native_pointer_down);
+            webview
+                .webview()
+                .connect_button_release_event(move |_, event| {
+                    if event.button() == 1 {
+                        button_state.set(false);
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+            let button_state = Rc::clone(&native_pointer_down);
+            webview.webview().connect_grab_broken_event(move |_, _| {
+                button_state.set(false);
+                gtk::glib::Propagation::Proceed
+            });
+        }
         window.show_all();
-        // Synthetic events carry the input, so real pointer events pass through to the desktop.
-        // With DevTools enabled the view stays clickable, to reach "Inspect Element".
-        if !config.devtools {
+        // Opt-in layer-shell views and DevTools receive native input.
+        if !native_pointer_input && !config.devtools {
             window.input_shape_combine_region(Some(&gtk::cairo::Region::create()));
         }
         pump_events_for(Duration::ZERO);
@@ -562,6 +592,8 @@ impl WebWallpaperView {
             _assets: assets,
             window,
             freezer,
+            native_pointer_input,
+            native_pointer_down,
             width: Cell::new(config.width.max(1)),
             height: Cell::new(config.height.max(1)),
             dpi_scale,
@@ -604,6 +636,15 @@ impl WebWallpaperView {
         // Carries no host data, so it may also reach a redirected page to pause its audio.
         self.run_script(&pause_js(paused))?;
         self.freezer.set_paused(paused);
+        if self.native_pointer_input {
+            self.native_pointer_down.set(false);
+            if paused {
+                self.window
+                    .input_shape_combine_region(Some(&gtk::cairo::Region::create()));
+            } else {
+                self.window.input_shape_combine_region(None);
+            }
+        }
         self.paused = paused;
         if !paused {
             self.needs_media_resync = true;
@@ -822,6 +863,9 @@ impl WebWallpaperView {
         local_y: i32,
         buttons: u8,
     ) -> Result<()> {
+        if self.native_pointer_input && self.native_pointer_owns_motion() {
+            return Ok(());
+        }
         let (x, y) = self.shim_position(local_x, local_y);
         self.eval(&format!(
             "window.__frameBridge && window.__frameBridge.dispatchMouseMove({x}, {y}, {buttons});"
@@ -830,10 +874,32 @@ impl WebWallpaperView {
 
     /// Forwards a primary button press or release (plus `click` on release).
     pub fn forward_mouse_button(&self, local_x: i32, local_y: i32, is_down: bool) -> Result<()> {
+        if self.native_pointer_input {
+            return Ok(());
+        }
         let (x, y) = self.shim_position(local_x, local_y);
         self.eval(&format!(
             "window.__frameBridge && window.__frameBridge.dispatchMouseButton({x}, {y}, {is_down});"
         ))
+    }
+
+    fn native_pointer_owns_motion(&self) -> bool {
+        if self.native_pointer_down.get() {
+            return true;
+        }
+        let Some(window) = self.window.window() else {
+            return false;
+        };
+        let Some(pointer) = self
+            .window
+            .display()
+            .default_seat()
+            .and_then(|seat| seat.pointer())
+        else {
+            return false;
+        };
+        let (focused, _, _) = pointer.window_at_position();
+        focused.is_some_and(|focus| focus.toplevel() == window)
     }
 
     fn shim_position(&self, local_x: i32, local_y: i32) -> (i32, i32) {
