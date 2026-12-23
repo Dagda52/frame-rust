@@ -656,6 +656,8 @@ pub struct UiWallpaperItem {
     pub audio_volume: Option<u8>,
     /// File name of the music added to this wallpaper.
     pub music_name: Option<String>,
+    /// Whether music can be added: not for streams, applications or Live2D models.
+    pub can_add_music: bool,
     /// Per-wallpaper display alignment (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
     pub alignment: String,
     /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
@@ -1133,6 +1135,7 @@ fn imported_path_to_ui(
             key: key.to_string(),
             id: format!("local:{}", title.to_ascii_lowercase().replace(' ', "_")),
             title,
+            can_add_music: can_add_music(&wallpaper_type, path),
             wallpaper_type,
             source: "Imported".to_string(),
             path: path.to_string_lossy().into_owned(),
@@ -1244,6 +1247,7 @@ fn imported_path_to_ui(
         audio_muted: settings.audio_override_for_path(path).muted,
         audio_volume: settings.audio_override_for_path(path).volume,
         music_name: music_name(settings, path),
+        can_add_music: can_add_music(wallpaper_type, path),
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         saturation: disp.saturation,
@@ -1315,6 +1319,7 @@ fn wallpaper_entry_to_ui(
         audio_muted: audio_ov.muted,
         audio_volume: audio_ov.volume,
         music_name: file_name_of(audio_ov.music_path.as_deref()),
+        can_add_music: can_add_music(entry.type_label(), &entry.dir),
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         saturation: disp.saturation,
@@ -1646,6 +1651,11 @@ pub fn resolve_existing_dir(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn can_add_music(wallpaper_type: &str, path: &std::path::Path) -> bool {
+    matches!(wallpaper_type, "Scene" | "Video" | "Web" | "Image" | "GIF")
+        && !frame_scene::is_stream_wallpaper_dir(path)
 }
 
 fn file_name_of(path: Option<&std::path::Path>) -> Option<String> {

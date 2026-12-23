@@ -3123,8 +3123,13 @@
   function renderWallpaperAudioControl(wp) {
     const card = document.getElementById("wp-audio-card");
     const supportsAudio = wp.wallpaperType === "Scene" || wp.wallpaperType === "Video" || wp.wallpaperType === "Web";
-    card.hidden = !supportsAudio;
-    if (!supportsAudio) return;
+    card.hidden = !supportsAudio && !wp.canAddMusic;
+    if (card.hidden) return;
+    // A picture has no sound of its own: switch and volume appear once music is added.
+    const hasSound = supportsAudio || Boolean(wp.musicName);
+    document.getElementById("wp-audio-row").hidden = !hasSound;
+    document.getElementById("wp-audio-vol-row").hidden = !hasSound;
+    document.getElementById("wp-music-row").hidden = !wp.canAddMusic;
 
     const enabledInp = document.getElementById("wp-audio-enabled");
     const subEl = document.getElementById("wp-audio-sub");
