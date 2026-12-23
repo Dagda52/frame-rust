@@ -6,6 +6,7 @@
 //! maximized window, Battery Saver, or lock screen).
 
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -56,9 +57,12 @@ pub struct SoundLayerSpec {
     pub delay_range: (f32, f32),
 }
 
+/// An encoded sound file, shared by the layer and every voice that is playing it.
+type Track = Arc<[u8]>;
+
 /// Picks what a layer plays next, and when.
 struct TrackCycle {
-    tracks: Vec<Vec<u8>>,
+    tracks: Vec<Track>,
     /// Pause between plays in seconds; `(0.0, 0.0)` for looping layers with several tracks.
     delay_range: (f32, f32),
     /// Seconds left before the next play, once the current track has ended.
@@ -67,7 +71,7 @@ struct TrackCycle {
 }
 
 impl TrackCycle {
-    fn new(tracks: Vec<Vec<u8>>, delay_range: (f32, f32), seed: u64) -> Self {
+    fn new(tracks: Vec<Track>, delay_range: (f32, f32), seed: u64) -> Self {
         Self {
             tracks,
             delay_range,
@@ -105,14 +109,14 @@ impl TrackCycle {
 }
 
 /// Whether `bytes` is a sound file `rodio` can read.
-fn decodes(bytes: &[u8], layer: &str) -> bool {
-    Decoder::new(Cursor::new(bytes.to_vec()))
+fn decodes(bytes: &Track, layer: &str) -> bool {
+    Decoder::new(Cursor::new(Arc::clone(bytes)))
         .inspect_err(|err| tracing::warn!(layer, error = %err, "skipping scene sound track"))
         .is_ok()
 }
 
-fn append_track(player: &Player, bytes: &[u8], repeat: bool, layer: &str) -> bool {
-    match Decoder::new(Cursor::new(bytes.to_vec())) {
+fn append_track(player: &Player, bytes: &Track, repeat: bool, layer: &str) -> bool {
+    match Decoder::new(Cursor::new(Arc::clone(bytes))) {
         Ok(src) if repeat => player.append(src.repeat_infinite()),
         Ok(src) => player.append(src),
         Err(err) => {
@@ -129,7 +133,7 @@ const MAX_VOICES: usize = 4;
 /// One `kind=Sound` layer and what it is doing now.
 struct SoundLayer {
     name: String,
-    tracks: Vec<Vec<u8>>,
+    tracks: Vec<Track>,
     base_volume: f32,
     mode: SoundPlaybackMode,
     start_silent: bool,
@@ -176,7 +180,7 @@ pub struct SceneSoundPlayer {
 /// Adds a voice for `bytes` to the mixer, at `volume` and paused if `paused`.
 fn new_voice(
     mixer: &Mixer,
-    bytes: &[u8],
+    bytes: &Track,
     repeat: bool,
     volume: f32,
     paused: bool,
@@ -232,25 +236,26 @@ impl SceneSoundPlayer {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
-        for (idx, mut spec) in specs.into_iter().enumerate() {
+        for (idx, spec) in specs.into_iter().enumerate() {
             // One broken track must not silence its layer, nor be decoded again on every `play()`.
-            spec.tracks.retain(|bytes| decodes(bytes, &spec.name));
-            if spec.tracks.is_empty() {
+            let mut tracks: Vec<Track> = spec.tracks.into_iter().map(Track::from).collect();
+            tracks.retain(|bytes| decodes(bytes, &spec.name));
+            if tracks.is_empty() {
                 continue;
             }
             // Looping one track is gapless; anything that has to choose goes through a cycle.
             let cycle = match spec.mode {
                 SoundPlaybackMode::Random => Some(spec.delay_range),
-                SoundPlaybackMode::Loop if spec.tracks.len() > 1 => Some((0.0, 0.0)),
+                SoundPlaybackMode::Loop if tracks.len() > 1 => Some((0.0, 0.0)),
                 SoundPlaybackMode::Loop | SoundPlaybackMode::Single => None,
             }
             .map(|delay| {
                 let layer_seed = (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                TrackCycle::new(spec.tracks.clone(), delay, seed ^ layer_seed)
+                TrackCycle::new(tracks.clone(), delay, seed ^ layer_seed)
             });
             player.layers.push(SoundLayer {
                 name: spec.name,
-                tracks: spec.tracks,
+                tracks,
                 base_volume: spec.volume.clamp(0.0, 1.0),
                 mode: spec.mode,
                 start_silent: spec.start_silent,
@@ -636,7 +641,13 @@ mod tests {
 
     #[test]
     fn random_layers_wait_between_plays_and_use_every_track() {
-        let mut cycle = TrackCycle::new(vec![vec![0], vec![1], vec![2]], (13.0, 40.0), 7);
+        let mut cycle = TrackCycle::new(
+            [[0], [1], [2]]
+                .map(|byte| Track::from(byte.to_vec()))
+                .to_vec(),
+            (13.0, 40.0),
+            7,
+        );
         let mut played = [0usize; 3];
         let (mut elapsed, mut last) = (0.0f32, 0.0f32);
         while played.iter().sum::<usize>() < 60 {
@@ -661,7 +672,11 @@ mod tests {
 
     #[test]
     fn looping_layers_with_several_tracks_never_pause() {
-        let mut cycle = TrackCycle::new(vec![vec![0], vec![1]], (0.0, 0.0), 3);
+        let mut cycle = TrackCycle::new(
+            [[0], [1]].map(|byte| Track::from(byte.to_vec())).to_vec(),
+            (0.0, 0.0),
+            3,
+        );
         assert!((0..50).all(|_| cycle.advance(0.0).is_some()));
     }
 }
