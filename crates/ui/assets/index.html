@@ -4,9 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>frame-rust</title>
-  <link rel="stylesheet" href="https://frameui.localhost/styles.css" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="picker.css" />
 </head>
 <body>
+  <div id="app-backdrop" class="app-backdrop" aria-hidden="true"><i></i><i></i></div>
   <div id="app" class="app-shell">
     <!-- Single-Row Wallpaper Engine Folder-Tab Header (Zero Duplicate Logo!) -->
     <header class="we-header">
@@ -111,6 +113,12 @@
                 </svg>
               </button>
               <div class="import-menu" id="import-menu" hidden role="menu">
+                <button class="import-item" id="btn-browse-folder" role="menuitem">
+                  <svg class="import-item-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <rect x="2" y="2.5" width="5" height="4.5" rx="0.8"/><rect x="9" y="2.5" width="5" height="4.5" rx="0.8"/><rect x="2" y="9" width="5" height="4.5" rx="0.8"/><rect x="9" y="9" width="5" height="4.5" rx="0.8"/>
+                  </svg>
+                  <span data-i18n="header.browseFolder">Browse Folder…</span>
+                </button>
                 <button class="import-item" id="btn-import-file" role="menuitem">
                   <svg class="import-item-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
                     <path d="M3.5 2.2H9.2L12.5 5.5V13.8H3.5V2.2Z" stroke-linejoin="round"/>
@@ -156,6 +164,7 @@
         </div>
       </div>
     </header>
+    <div class="setup-notice" data-setup-notice role="status" hidden><span></span><button type="button" class="win-btn win-btn-accent" data-setup-enable hidden data-i18n="setup.enable">Enable</button></div>
 
     <!-- Main Content Surface -->
     <div class="content-frame">
@@ -238,6 +247,7 @@
               <div class="empty-state" id="empty-state" hidden>
                 <div class="empty-title" id="empty-title" data-i18n="library.emptyTitle">No wallpapers found</div>
                 <div class="empty-sub" id="empty-sub" data-i18n="library.emptySub">Adjust your filters or click Import to add local wallpapers.</div>
+                <button type="button" class="win-btn win-btn-accent btn-empty-add" id="btn-empty-add" data-i18n="picker.addWallpapers" hidden>Add wallpapers</button>
               </div>
             </div>
           </div>
@@ -292,6 +302,7 @@
                   </svg>
                 </button>
               </div>
+              <button class="win-btn btn-try" id="btn-try" data-i18n="try.button">Try on desktop</button>
             </div>
 
             <div class="we-assets-warn" id="wp-we-assets-warn" hidden>
@@ -488,9 +499,7 @@
             </select>
 
             <div class="pager" id="ws-pager">
-              <button class="win-btn btn-sm" id="ws-prev" disabled data-i18n="common.prev">Prev</button>
-              <span class="pager-label" id="ws-page-label" data-i18n="common.pagePlaceholder">Page 1</span>
-              <button class="win-btn btn-sm" id="ws-next" disabled data-i18n="common.next">Next</button>
+              <span class="pager-label" id="ws-page-label" aria-live="polite"></span>
             </div>
           </div>
 
@@ -549,8 +558,12 @@
             </aside>
 
             <div class="grid-scroll" id="ws-grid-scroll">
-              <div class="ws-loading" id="ws-loading" hidden data-i18n="workshop.loading">Loading Steam Workshop catalog…</div>
+              <div class="visually-hidden" id="ws-loading" role="status" hidden data-i18n="workshop.loading">Loading Steam Workshop catalog…</div>
               <div class="wallpaper-grid is-medium" id="ws-grid"></div>
+              <div class="ws-more" id="ws-more" role="status" hidden>
+                <span id="ws-more-text"></span>
+                <button class="win-btn btn-sm" id="ws-more-btn" hidden></button>
+              </div>
               <div class="empty-state" id="ws-empty" hidden>
                 <div class="empty-title" id="ws-empty-title" data-i18n="workshop.emptyTitle">No Workshop results</div>
                 <div class="empty-sub" id="ws-empty-sub" data-i18n="workshop.emptySub">Try a different keyword or reset filters.</div>
@@ -588,6 +601,7 @@
                 <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser" data-i18n-title="workshop.browserTitle" data-i18n="workshop.browser">Browser</button>
                 <button class="win-btn" id="ws-btn-steam-downloads" title="Open Steam Downloads queue if Steam paused Workshop downloads" data-i18n-title="workshop.downloadsTitle" data-i18n="workshop.downloads">Downloads</button>
               </div>
+              <button class="win-btn btn-try" id="ws-btn-try" data-i18n="try.button" hidden>Try on desktop</button>
               <div class="ws-dl-progress" id="ws-dl-progress" hidden>
                 <div class="ws-dl-top">
                   <span class="ws-dl-stage-wrap">
@@ -675,9 +689,9 @@
                 <strong data-i18n="music.excludeBrowsersLabel">Ignore Web Browsers</strong>
                 <span data-i18n="music.excludeBrowsersHint">Skips Brave, Chrome, Edge, and Firefox when set to Any App (prevents YouTube tabs from hijacking the wallpaper).</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-exclude-browsers" />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
           </div>
@@ -689,9 +703,9 @@
                 <strong data-i18n="music.vizToggleLabel">Audio Visualizer</strong>
                 <span data-i18n="music.vizToggleHint">When disabled, WASAPI loopback capture and FFT analysis are completely stopped for lowest CPU usage.</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-viz-enabled" checked />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
 
@@ -727,9 +741,9 @@
                 <strong data-i18n="music.showArtLabel">Show Album Art</strong>
                 <span data-i18n="music.showArtHint">Displays SMTC cover art directly from the player (no external cover lookup).</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-show-art" checked />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
 
@@ -738,9 +752,9 @@
                 <strong data-i18n="music.showInfoLabel">Show Track Info</strong>
                 <span data-i18n="music.showInfoHint">Displays title, artist, album, and source badge. Re-rendered only when the track changes.</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-show-info" checked />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
 
@@ -749,20 +763,20 @@
                 <strong data-i18n="music.showProgressLabel">Show Progress Bar</strong>
                 <span data-i18n="music.showProgressHint">Updates timeline bar and tabular timestamps smoothly while playing.</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-show-progress" checked />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
 
-            <div class="win-setting-card">
+            <div class="win-setting-card" data-windows-only>
               <div class="setting-lead">
                 <strong data-i18n="music.showControlsLabel">Desktop Playback Controls</strong>
                 <span data-i18n="music.showControlsHint">Shows minimal Prev / Play-Pause / Next buttons directly on your desktop background (clickable when uncovered).</span>
               </div>
-              <label class="win-switch">
+              <label class="win-toggle">
                 <input type="checkbox" id="music-show-controls" checked />
-                <span class="win-switch-track"></span>
+                <span class="win-toggle-track"></span>
               </label>
             </div>
           </div>
@@ -911,6 +925,7 @@
                 <button class="win-seg" data-display-mode="span" data-i18n="displays.spanAll">Span All</button>
               </div>
               <button class="win-btn" id="btn-refresh-displays" data-i18n="common.refresh">Refresh</button>
+              <button class="win-btn" id="btn-arrange-displays" data-i18n="displays.arrange">Arrange displays…</button>
             </div>
           </div>
 
@@ -1106,6 +1121,19 @@
                 </div>
               </div>
               <select id="set-default-monitor" class="win-select"></select>
+            </div>
+
+            <div class="win-setting-card" data-linux-only hidden>
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="6.5"/><path d="M2.5 9H15.5M9 2.5C11 4.5 11 13.5 9 15.5C7 13.5 7 4.5 9 2.5"/>
+                </svg>
+                <div>
+                  <div class="setting-title" data-i18n="settings.allowWebRedirects">Allow web wallpapers to open websites</div>
+                  <div class="setting-desc" data-i18n="settings.allowWebRedirectsDesc">Off is safer. Turn on for wallpapers that load from an https website.</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-allow-web-redirects" /><span class="win-toggle-track"></span></label>
             </div>
           </div>
 
@@ -1343,6 +1371,7 @@
               <div class="hotkey-row"><span data-i18n="settings.hotkey.pause">Pause / Resume wallpaper</span><kbd class="kbd-badge">Ctrl + Alt + P</kbd></div>
               <div class="hotkey-row"><span data-i18n="settings.hotkey.mute">Mute / Unmute wallpaper audio</span><kbd class="kbd-badge">Ctrl + Alt + M</kbd></div>
               <div class="hotkey-row"><span data-i18n="settings.hotkey.next">Next wallpaper in playlist</span><kbd class="kbd-badge">Ctrl + Alt + N</kbd></div>
+              <div class="setting-desc" data-linux-only hidden data-i18n="settings.hotkey.gnomeNote">On GNOME, global shortcuts need version 48 or newer.</div>
             </div>
           </div>
           </section>
@@ -1385,6 +1414,16 @@
               <label class="win-toggle"><input type="checkbox" id="set-close-tray" /><span class="win-toggle-track"></span></label>
             </div>
 
+            <div class="win-setting-card" data-linux-only hidden>
+              <div class="setting-lead">
+                <div>
+                  <div class="setting-title" data-i18n="settings.quit">Quit frame-rust</div>
+                  <div class="setting-desc" data-i18n="settings.quitDesc">Stops the wallpaper and closes the app</div>
+                </div>
+              </div>
+              <button type="button" class="win-btn" id="btn-quit-app" data-i18n="settings.quitButton">Quit</button>
+            </div>
+
             <div class="win-setting-card">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
@@ -1398,7 +1437,7 @@
               <label class="win-toggle"><input type="checkbox" id="set-start-windows" /><span class="win-toggle-track"></span></label>
             </div>
 
-            <div class="win-setting-card">
+            <div class="win-setting-card" data-windows-only>
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
                   <rect x="2.2" y="3" width="13.6" height="9.4" rx="1.5"/>
@@ -1412,7 +1451,7 @@
               <label class="win-toggle"><input type="checkbox" id="set-sync-win-wallpaper" /><span class="win-toggle-track"></span></label>
             </div>
 
-            <div class="win-setting-card">
+            <div class="win-setting-card" data-windows-only>
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
                   <rect x="3.5" y="8" width="11" height="7.5" rx="1.6"/>
@@ -1499,6 +1538,16 @@
           </section>
         </div>
       </main>
+
+      <!-- The wallpaper being tried: keep it or go back -->
+      <div class="try-bar" id="try-bar" role="region" tabindex="-1" aria-label="Try on desktop" data-i18n-aria-label="try.button" hidden>
+        <div class="try-bar-text">
+          <strong id="try-title" aria-live="polite"></strong>
+          <span id="try-sub"></span>
+        </div>
+        <button type="button" class="win-btn-accent" id="try-keep" data-i18n="try.keep">Keep</button>
+        <button type="button" class="win-btn" id="try-back">Go back</button>
+      </div>
 
       <!-- Subtle Native Status Strip -->
       <footer class="statusbar">
@@ -1597,7 +1646,7 @@
 
       <div class="ob-head">
         <div class="ob-brand">
-          <img class="ob-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <img class="ob-logo" src="logo.png" alt="frame-rust" />
           <div>
             <h2 class="ob-title" id="ob-title" data-i18n="ob.title">Initial Setup</h2>
             <div class="ob-sub" id="ob-sub" data-i18n="ob.subtitle">Configure performance and startup defaults</div>
@@ -1609,6 +1658,8 @@
           <span class="ob-step-pill" data-ob-dot="3"><span class="ob-step-num">3</span><span data-i18n="ob.step.library">Library</span></span>
         </div>
       </div>
+
+      <div class="setup-notice" data-setup-notice role="status" hidden><span></span><button type="button" class="win-btn win-btn-accent" data-setup-enable hidden data-i18n="setup.enable">Enable</button></div>
 
       <div class="ob-body">
         <!-- Step 1: Quality Preset & FPS -->
@@ -1704,13 +1755,13 @@
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-start-windows" /><span class="win-toggle-track"></span></label>
             </div>
-            <div class="win-setting-card">
+            <div class="win-setting-card" data-windows-only>
               <div>
                 <div class="setting-title" data-i18n="ob.syncWindowsWallpaper">Match Windows desktop wallpaper</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-sync-win-wallpaper" checked /><span class="win-toggle-track"></span></label>
             </div>
-            <div class="win-setting-card">
+            <div class="win-setting-card" data-windows-only>
               <div>
                 <div class="setting-title" data-i18n="ob.syncWindowsLockscreen">Match Windows lock screen</div>
               </div>
@@ -1738,7 +1789,7 @@
           </div>
 
           <div class="ob-info-note" id="ob-sources-note" data-i18n-html="ob.sourcesNote">
-            You can browse <strong>Steam Workshop</strong> (if you own Wallpaper Engine on Steam), download directly from <strong>Wallhaven</strong>, <strong>NASA Live</strong>, <strong>Wikimedia</strong>, <strong>MotionBGs</strong>, <strong>Wallsflow</strong>, and <strong>Free Catalog</strong> in <strong>Discover</strong>, or drag local files (MP4, Web, Live2D, Scene) onto the window.
+            You can browse <strong>Steam Workshop</strong> (if you own Wallpaper Engine on Steam), download directly from <strong>Wallhaven</strong>, <strong>NASA Live</strong>, <strong>Wikimedia</strong>, <strong>MotionBGs</strong>, and <strong>Free Catalog</strong> in <strong>Discover</strong>, browse <strong>Wallsflow</strong> there, or drag local files (MP4, Web, Live2D, Scene) onto the window.
           </div>
         </section>
       </div>
@@ -1759,7 +1810,7 @@
     <div class="upd-dialog">
       <div class="upd-dialog-head">
         <div class="upd-dialog-brand">
-          <img class="upd-dialog-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <img class="upd-dialog-logo" src="logo.png" alt="frame-rust" />
           <div>
             <h2 class="upd-dialog-title" id="upd-modal-title" data-i18n="update.title">Update available</h2>
             <div class="upd-version-row">
@@ -1830,8 +1881,10 @@
     </div>
   </div>
 
-  <script src="https://frameui.localhost/app.js"></script>
-  <script src="https://frameui.localhost/music.js"></script>
-  <script src="https://frameui.localhost/youtube.js"></script>
+  <script src="app.js"></script>
+  <script src="music.js"></script>
+  <script src="previews.js"></script>
+  <script src="picker.js"></script>
+  <script src="youtube.js"></script>
 </body>
 </html>

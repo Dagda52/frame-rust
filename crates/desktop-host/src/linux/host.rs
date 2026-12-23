@@ -9,11 +9,13 @@
 //! was closed or the connection died. [`DesktopHost::wait_for_events`] waits in short sleeps with
 //! non-blocking reads, never blocking on the shared socket, so it cannot starve the Vulkan
 //! presenter that reads the same `wl_display`.
-//! Wallpaper clicks are ignored (design D10) and every monitor is always [`PauseReason::Active`].
+//! Pause states come from cached window state (GNOME extension or foreign toplevels), logind and
+//! UPower, evaluated by the shared [`evaluate_pause_states`]. Wallpaper clicks are ignored.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -22,18 +24,39 @@ use wayland_client::{Connection, EventQueue};
 use super::backend::{BackendKind, ShellBackend, create_backend, select_backend};
 use super::gnome::{StageMonitor, apply_primary, cursor_snapshot_from_signal, stage_monitors};
 use super::monitor::monitors_from_state;
+use super::signals::{self, AppIdentity, ShellState};
+use super::system::SystemWatch;
 use super::wayland::{self, WaylandState};
 use super::window::WallpaperWindow;
 use super::{DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle};
 use crate::{
     CursorSnapshot, DesktopHostConfig, DesktopHostError, HostFrameEvents, MonitorInfo,
-    MonitorTopologyDiff, PauseReason, Result,
+    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute, evaluate_pause_states,
 };
 
 /// How long startup (and window re-creation) waits for the first Wayland configure of each window.
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest sleep between non-blocking socket checks in [`DesktopHost::wait_for_events`].
 const EVENT_WAIT_SLICE: Duration = Duration::from_millis(8);
+/// Longer sleep while every monitor is paused; it bounds the wake-up delay and the idle cost.
+const PAUSED_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// How long the shell extension may be gone before the wallpaper is hidden. Without it the
+/// windows are ordinary windows that cover the desktop; a shell reloading its extensions (at a
+/// screen lock) is back within milliseconds.
+const ABSENCE_GRACE: Duration = Duration::from_secs(1);
+
+/// Set once any host's Wayland connection has failed.
+static CONNECTION_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when a [`DesktopHost`] lost its connection to the compositor.
+///
+/// The host reports this as `quit_requested`; a worker reads this to tell it apart from a
+/// requested quit and exit with an error.
+#[must_use]
+pub fn compositor_connection_lost() -> bool {
+    CONNECTION_LOST.load(Ordering::Relaxed)
+}
 
 /// Multi-monitor Wayland desktop host owning one wallpaper window per monitor.
 pub struct DesktopHost {
@@ -52,7 +75,13 @@ pub struct DesktopHost {
     last_cursor: Option<CursorSnapshot>,
     last_cursor_report: Option<(i32, i32, i32)>,
     pause_states: Arc<HashMap<String, PauseReason>>,
+    app_rule_mute: bool,
+    /// Names of the last focused application, so `/proc` is read once per focus change.
+    foreground_names: Option<(AppIdentity, Vec<String>)>,
+    system: SystemWatch,
     connection_dead: bool,
+    /// The windows were removed because the shell backend has been absent.
+    hidden: bool,
     backend: Box<dyn ShellBackend>,
     // The Wayland objects come last so they are dropped after the windows.
     queue: EventQueue<WaylandState>,
@@ -64,12 +93,15 @@ impl DesktopHost {
     /// Connects to the compositor, selects and verifies the shell backend, and creates one
     /// wallpaper window per monitor (or only `config.target_monitor`).
     ///
-    /// `start_hidden` is accepted: Linux windows are not mapped until the renderer presents.
-    /// `span_all_monitors` is not supported yet.
+    /// `start_hidden` needs no work: a Wayland window is not mapped before the renderer's first
+    /// present, so it appears with that frame. `span_all_monitors` is not implemented: each
+    /// monitor keeps its own window, showing its own copy of the wallpaper, and a warning is
+    /// logged. (A client cannot position a window across outputs itself; the GNOME extension
+    /// could, which is left for later.)
     ///
     /// # Errors
     ///
-    /// `Unsupported("span mode")`, `Unsupported("this Wayland compositor")`, `GnomeExtensionMissing`
+    /// `Unsupported("this Wayland compositor")`, `GnomeExtensionMissing`
     /// (before any window is created), `Wayland(..)` for connection problems and
     /// `NoMonitorsFound` when no (matching) output exists.
     pub fn new(config: DesktopHostConfig) -> Result<Self> {
@@ -82,9 +114,6 @@ impl DesktopHost {
         config: DesktopHostConfig,
         presence: impl FnOnce() -> Result<Box<dyn ShellBackend>>,
     ) -> Result<Self> {
-        if config.span_all_monitors {
-            return Err(DesktopHostError::Unsupported("span mode"));
-        }
         let backend = presence()?;
         let (conn, mut queue, mut state) = wayland::connect()?;
 
@@ -94,6 +123,11 @@ impl DesktopHost {
         let monitors = filter_target(monitors, config.target_monitor.as_deref());
         if monitors.is_empty() {
             return Err(DesktopHostError::NoMonitorsFound);
+        }
+        if config.span_all_monitors && config.target_monitor.is_none() && monitors.len() > 1 {
+            tracing::warn!(
+                "span mode is not implemented on Linux yet; each monitor shows its own copy"
+            );
         }
 
         let qh = queue.handle();
@@ -119,23 +153,29 @@ impl DesktopHost {
             insert_after_hwnd: None,
             snapshot: DesktopHierarchySnapshot::new(describe(kind)),
         };
-        Ok(Self {
+        let mut host = Self {
             config,
             target,
             windows,
             retired: Vec::new(),
             stage: stage_monitors(&layout, &monitors),
-            pause_states: Arc::new(active_pause_states(&monitors)),
+            pause_states: Arc::default(),
+            app_rule_mute: false,
+            foreground_names: None,
+            system: SystemWatch::start(),
             monitors_cache: monitors,
             closed_outputs: HashSet::new(),
             last_cursor: None,
             last_cursor_report: None,
             connection_dead: false,
+            hidden: false,
             backend,
             queue,
             state,
             conn,
-        })
+        };
+        host.refresh_pause_states();
+        Ok(host)
     }
 
     /// Returns the slice of active per-monitor wallpaper windows.
@@ -144,7 +184,7 @@ impl DesktopHost {
         &self.windows
     }
 
-    /// No-op on Linux: windows are not mapped until the renderer presents their first frame.
+    /// No-op on Linux: a window is mapped by its first present, already showing that frame.
     pub fn reveal_windows(&self) {}
 
     /// Returns the active embedding target metadata.
@@ -153,7 +193,7 @@ impl DesktopHost {
         &self.target
     }
 
-    /// Returns the per-monitor pause states (always `Active` in this slice).
+    /// Returns the last evaluated per-monitor pause states.
     #[must_use]
     pub fn pause_states(&self) -> &HashMap<String, PauseReason> {
         &self.pause_states
@@ -182,7 +222,8 @@ impl DesktopHost {
         (0, 0)
     }
 
-    /// Waits up to `timeout_ms` for Wayland events, returning early once events are queued.
+    /// Waits up to `timeout_ms` for Wayland events, returning early once events are queued or a
+    /// pause signal changed.
     ///
     /// Returns immediately when events are already queued. Arrived data is read into the queue
     /// and dispatched by the next [`Self::poll_events`].
@@ -197,18 +238,28 @@ impl DesktopHost {
             tracing::warn!(error = %err, "flushing the Wayland connection failed");
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let all_paused =
+            !self.pause_states.is_empty() && self.pause_states.values().all(|r| r.is_paused());
+        let slice = if all_paused || self.hidden {
+            PAUSED_WAIT_SLICE
+        } else {
+            EVENT_WAIT_SLICE
+        };
         loop {
+            if self.system.pending() || self.backend.window_state_pending() {
+                return;
+            }
             // Errors resurface in the next dispatch, which reports them as `quit_requested`.
             let _ = wait_and_read(&self.conn, &self.queue, Some(Duration::ZERO));
             // `prepare_read` fails exactly when events are already queued for the host.
-            if self.queue.prepare_read().is_none() {
+            if self.queue.prepare_read().is_none() || self.state.toplevels.pending() {
                 return;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return;
             }
-            std::thread::sleep(remaining.min(EVENT_WAIT_SLICE));
+            std::thread::sleep(remaining.min(slice));
         }
     }
 
@@ -223,15 +274,20 @@ impl DesktopHost {
     /// reflects the configured physical size. A window whose configured physical size changed
     /// (a new compositor configure or preferred scale, not necessarily an output change) is
     /// reported in `topology_diff.updated` with its synced [`MonitorInfo`], so renderers can
-    /// resize; the host's output-derived monitor cache is not affected. The `check_pause_now`
-    /// flag is ignored: pause states are constant.
+    /// resize; the host's output-derived monitor cache is not affected. Pause states are
+    /// re-evaluated from cached signals when one changed, the topology changed or
+    /// `check_pause_now` is set; no IPC happens here.
+    ///
+    /// **Extension gone:** once the backend has been absent for one second, every monitor is
+    /// reported in `topology_diff.removed` (so the caller drops its renderers and the windows are
+    /// destroyed), and in `topology_diff.added` again when the backend is back. A window cannot
+    /// just be unmapped, since the renderers would go on presenting to it.
     ///
     /// # Errors
     ///
     /// Window creation for a newly connected output can fail; a dead connection is reported as
     /// `quit_requested` instead.
     pub fn poll_events(&mut self, check_pause_now: bool) -> Result<HostFrameEvents> {
-        let _ = check_pause_now;
         // Windows retired by the previous poll: the caller has had a full frame to drop them.
         self.retired.clear();
         if !self.connection_dead
@@ -244,6 +300,7 @@ impl DesktopHost {
         {
             tracing::warn!(error = %err, "the Wayland connection failed; requesting quit");
             self.connection_dead = true;
+            CONNECTION_LOST.store(true, Ordering::Relaxed);
         }
         let sizes_before: Vec<(String, (u32, u32))> = self
             .windows
@@ -263,7 +320,18 @@ impl DesktopHost {
         let layout_changed = self.backend.take_layout_changed();
         let layer_closed = self.backend.kind() == BackendKind::WlrLayerShell
             && self.windows.iter().any(WallpaperWindow::close_requested);
-        if !self.connection_dead && (outputs_changed || layout_changed || layer_closed) {
+        let hide = self
+            .backend
+            .absent_for()
+            .is_some_and(|gone| gone >= ABSENCE_GRACE);
+        let visibility_changed = hide != self.hidden;
+        self.hidden = hide;
+        if visibility_changed {
+            tracing::info!(hidden = hide, "wallpaper visibility changed with the shell");
+        }
+        if !self.connection_dead
+            && (outputs_changed || layout_changed || layer_closed || visibility_changed)
+        {
             out.topology_diff = self.reconcile(layout_changed)?;
         }
         // Waiting for a new layer surface can dispatch close events for other
@@ -273,7 +341,15 @@ impl DesktopHost {
         }
         merge_resized(&mut out.topology_diff, resized);
         out.cursor = self.refresh_cursor();
+        // Take every flag (no short-circuit), or a stale one would end the next wait at once.
+        let signals_changed = self.system.take_changed()
+            | self.backend.take_window_state_changed()
+            | self.state.toplevels.take_changed();
+        if check_pause_now || signals_changed || !out.topology_diff.is_empty() {
+            self.refresh_pause_states();
+        }
         out.pause_states = Arc::clone(&self.pause_states);
+        out.app_rule_mute = self.app_rule_mute;
         out.quit_requested = quit_requested(
             self.windows.iter().map(WallpaperWindow::close_requested),
             self.connection_dead,
@@ -281,12 +357,64 @@ impl DesktopHost {
         Ok(out)
     }
 
+    /// Replaces the window of the monitor with connector name `name` by a new one, for a surface
+    /// the compositor stopped updating. Unknown names are ignored.
+    ///
+    /// GNOME (seen on 50 and 51) can leave a `wl_surface` with a `wp_fifo_v1` commit that it never
+    /// applies after a monitor layout change. Later commits queue behind it, so a new swapchain on
+    /// the same surface does not help; a new `wl_surface` does.
+    ///
+    /// The old window stays alive until the next [`Self::poll_events`], so the caller can drop
+    /// its renderer surface first and then make one for the new window in [`Self::windows`].
+    ///
+    /// # Errors
+    ///
+    /// Window creation or the wait for the first configure can fail.
+    pub fn recreate_window(&mut self, name: &str) -> Result<()> {
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|w| w.monitor().device_name == name)
+        else {
+            return Ok(());
+        };
+        let Some(monitor) = self.monitors_cache.iter().find(|m| m.device_name == name) else {
+            return Ok(());
+        };
+        let qh = self.queue.handle();
+        let window = WallpaperWindow::create(
+            &mut self.state,
+            &qh,
+            &self.conn,
+            monitor.clone(),
+            self.backend.kind(),
+        )?;
+        wait_configured(
+            &self.conn,
+            &mut self.queue,
+            &mut self.state,
+            std::slice::from_ref(&window),
+            false,
+        )?;
+        self.retired
+            .push(std::mem::replace(&mut self.windows[index], window));
+        self.windows[index].sync();
+        Ok(())
+    }
+
     /// Re-reads outputs and the extension layout, creates windows for added monitors, drops
     /// windows of removed ones, and refreshes updated ones in place.
     fn reconcile(&mut self, layout_changed: bool) -> Result<MonitorTopologyDiff> {
-        let layout = layout_or_empty(self.backend.as_ref());
+        let layout = if self.hidden {
+            Vec::new()
+        } else {
+            layout_or_empty(self.backend.as_ref())
+        };
         let mut current = monitors_from_state(&self.state);
         apply_primary(&mut current, &layout);
+        if self.hidden {
+            current.clear();
+        }
         if self.backend.kind() == BackendKind::WlrLayerShell {
             // A close can precede registry removal. Retire just that output, and do
             // not recreate a surface the compositor closed while its global is live.
@@ -352,7 +480,6 @@ impl DesktopHost {
             for window in &mut self.windows {
                 window.sync();
             }
-            self.pause_states = Arc::new(active_pause_states(&current));
         }
         if !diff.is_empty() || layout_changed {
             self.stage = stage_monitors(&layout, &current);
@@ -383,7 +510,6 @@ impl DesktopHost {
         self.retired.extend(retired);
         self.monitors_cache
             .retain(|monitor| !names.contains(&monitor.device_name));
-        self.pause_states = Arc::new(active_pause_states(&self.monitors_cache));
         for name in names {
             let newly_added = diff.added.iter().any(|monitor| monitor.device_name == name);
             diff.added.retain(|monitor| monitor.device_name != name);
@@ -393,6 +519,51 @@ impl DesktopHost {
             }
         }
         self.state.defer_outputs();
+    }
+
+    /// Returns the window state of whichever source this compositor has.
+    fn window_state(&self) -> Option<ShellState> {
+        if !self.state.toplevels.available {
+            return self.backend.window_state();
+        }
+        let outputs = self.state.output_state();
+        Some(self.state.toplevels.shell_state(|output| {
+            let info = outputs.info(output)?;
+            Some(info.name.unwrap_or_else(|| format!("output-{}", info.id)))
+        }))
+    }
+
+    /// Re-evaluates the pause states and the app-rule mute from the cached signals.
+    fn refresh_pause_states(&mut self) {
+        let shell = self.window_state();
+        let app = shell
+            .as_ref()
+            .and_then(|s| s.focus.as_ref())
+            .map(|focus| focus.app.clone());
+        let rules = &self.config.pause_policy.app_rules;
+        let foreground_exe = app.filter(|_| !rules.is_empty()).and_then(|app| {
+            if self.foreground_names.as_ref().map(|(last, _)| last) != Some(&app) {
+                self.foreground_names = Some((app.clone(), signals::app_names(&app)));
+            }
+            let (_, names) = self.foreground_names.as_ref()?;
+            signals::match_exe_name(names, rules)
+        });
+        let signals = signals::pause_signals(
+            &self.monitors_cache,
+            shell.as_ref(),
+            self.system.state(),
+            foreground_exe,
+        );
+        let policy = &self.config.pause_policy;
+        self.app_rule_mute = evaluate_app_rule_mute(&signals, policy);
+        let evaluated: HashMap<_, _> =
+            evaluate_pause_states(&self.monitors_cache, &signals, policy)
+                .into_iter()
+                .collect();
+        if *self.pause_states != evaluated {
+            tracing::info!(states = ?evaluated, "wallpaper pause states changed");
+            self.pause_states = Arc::new(evaluated);
+        }
     }
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
@@ -545,14 +716,6 @@ fn merge_resized(diff: &mut MonitorTopologyDiff, resized: Vec<MonitorInfo>) {
     }
 }
 
-/// Builds the constant pause map: every monitor is active.
-fn active_pause_states(monitors: &[MonitorInfo]) -> HashMap<String, PauseReason> {
-    monitors
-        .iter()
-        .map(|m| (m.device_name.clone(), PauseReason::Active))
-        .collect()
-}
-
 /// Returns `true` when any toplevel asked to close or the connection is gone.
 fn quit_requested(close_flags: impl IntoIterator<Item = bool>, connection_dead: bool) -> bool {
     connection_dead || close_flags.into_iter().any(|closed| closed)
@@ -671,19 +834,6 @@ mod tests {
         assert!(matches!(
             result,
             Err(DesktopHostError::GnomeExtensionMissing)
-        ));
-    }
-
-    #[test]
-    fn span_mode_is_rejected_without_touching_anything() {
-        let config = DesktopHostConfig {
-            span_all_monitors: true,
-            ..DesktopHostConfig::default()
-        };
-        let result = DesktopHost::new_with(config, || panic!("presence must not run"));
-        assert!(matches!(
-            result,
-            Err(DesktopHostError::Unsupported("span mode"))
         ));
     }
 
@@ -826,13 +976,6 @@ mod tests {
         assert_eq!(names, ["DP-1", "DP-2"]);
     }
 
-    #[test]
-    fn pause_states_are_active_for_every_monitor() {
-        let states = active_pause_states(&[monitor("DP-1", 0, 1920), monitor("DP-2", 1920, 3840)]);
-        assert_eq!(states.len(), 2);
-        assert!(states.values().all(|reason| *reason == PauseReason::Active));
-    }
-
     /// Protocol smoke test, without attaching a renderer or mapping the wallpaper.
     #[test]
     #[ignore = "needs a running wlr-layer-shell compositor (WAYLAND_DISPLAY)"]
@@ -856,6 +999,56 @@ mod tests {
                 assert!(width > 0 && height > 0);
                 assert!(!host.poll_events(false).expect("poll").quit_requested);
             }
+        }
+    }
+
+    /// Diagnostic: prints every change of the pause states of a real host for
+    /// `FRAME_PAUSE_SECONDS` seconds (default 10). `FRAME_PAUSE_RULES` is a comma-separated
+    /// list of `name=pause|keep|mute` app rules.
+    #[test]
+    #[ignore = "diagnostic: needs a compositor, see docs/linux/GNOME.md"]
+    fn print_pause_states() {
+        use crate::{AppPauseRule, AppRuleBehavior, PausePolicy};
+        let seconds = std::env::var("FRAME_PAUSE_SECONDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+        let app_rules = std::env::var("FRAME_PAUSE_RULES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|rule| {
+                let (name, behavior) = rule.split_once('=')?;
+                let behavior = match behavior {
+                    "pause" => AppRuleBehavior::Pause,
+                    "keep" => AppRuleBehavior::KeepRunning,
+                    _ => AppRuleBehavior::Mute,
+                };
+                Some(AppPauseRule {
+                    exe_name: name.to_owned(),
+                    behavior,
+                })
+            })
+            .collect();
+        let mut host = DesktopHost::new(DesktopHostConfig {
+            pause_policy: PausePolicy {
+                app_rules,
+                ..PausePolicy::default()
+            },
+            ..DesktopHostConfig::default()
+        })
+        .expect("host");
+        let started = Instant::now();
+        let mut last = None;
+        while started.elapsed() < Duration::from_secs(seconds) {
+            let events = host.poll_events(false).expect("poll");
+            let mut states: Vec<_> = events.pause_states.iter().collect();
+            states.sort_by_key(|(name, _)| name.as_str());
+            let line = format!("{states:?} mute={}", events.app_rule_mute);
+            if last.as_ref() != Some(&line) {
+                println!("{:7.2}s {line}", started.elapsed().as_secs_f32());
+                last = Some(line);
+            }
+            host.wait_for_events(500);
         }
     }
 

@@ -7,6 +7,8 @@
 # running shell is never replaced.
 #
 #   headless-gnome.sh start NAME [--monitor WxH]... [--no-extension] [--no-helper]
+#                     [--enable UUID]... [--enable-first UUID]...   # also enable installed
+#                                          # extensions, after (or before) frame-rust's
 #   headless-gnome.sh env    NAME        # print VAR=value lines for the isolated session
 #   headless-gnome.sh run    NAME -- CMD...   # run CMD with the isolated bus, display and runtime dir
 #   headless-gnome.sh helper NAME METHOD [ARG...]   # call a test-helper method (gdbus syntax for ARGs)
@@ -21,6 +23,11 @@
 # ROOT with mode 700 and
 # refuses to run if ROOT is a symlink or is not owned by the current user with mode 700, because the
 # extensions and session-mode files in it are executed by the test shell.
+#
+# `DBUS_SYSTEM_BUS_ADDRESS` of the shell, of everything the private session bus activates and of
+# `run` commands is a second private dbus-daemon (`$RUNTIME/system-bus`), never the real system
+# bus: locking the test shell would otherwise write `LockedHint` on the live logind session.
+# That bus has no services; `dbus-mock-system.py` can stand in for logind and UPower on it.
 #
 # Safety: every command that can open a Wayland or session-bus connection must go through `run`
 # (or set WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS itself). `stop` only kills the
@@ -83,7 +90,7 @@ paths() {
 session_pids() {
     local p
     for p in $(pgrep -u "$(id -u)" 2>/dev/null || true); do
-        if { tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$RUNTIME"; then
+        if grep -qx "XDG_RUNTIME_DIR=$RUNTIME" < <({ tr '\0' '\n' <"/proc/$p/environ"; } 2>/dev/null); then
             echo "$p"
         fi
     done
@@ -110,7 +117,7 @@ in_session() {
     # live compositor: always unset it.
     env -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY="$DISPLAY_NAME" XDG_RUNTIME_DIR="$RUNTIME" \
         XDG_CURRENT_DESKTOP=GNOME \
-        DBUS_SESSION_BUS_ADDRESS="$addr" HOME="$ENVDIR/home" XDG_CONFIG_HOME="$ENVDIR/config" \
+        DBUS_SESSION_BUS_ADDRESS="$addr" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$RUNTIME/system-bus" HOME="$ENVDIR/home" XDG_CONFIG_HOME="$ENVDIR/config" \
         XDG_CACHE_HOME="$ENVDIR/cache" XDG_DATA_HOME="$ENVDIR/userdata" GSETTINGS_BACKEND=memory "$@"
 }
 
@@ -118,12 +125,14 @@ cmd_start() {
     need_name "${1:-}"
     paths "$1"
     shift
-    local monitors=() with_ext=1 with_helper=1
+    local monitors=() with_ext=1 with_helper=1 first=() extra=()
     while (($#)); do
         case "$1" in
             --monitor) monitors+=("${2:?--monitor needs WxH}"); shift 2 ;;
             --no-extension) with_ext=0; shift ;;
             --no-helper) with_helper=0; shift ;;
+            --enable) extra+=("\"${2:?--enable needs a UUID}\""); shift 2 ;;
+            --enable-first) first+=("\"${2:?--enable-first needs a UUID}\""); shift 2 ;;
             *) die "unknown option $1" ;;
         esac
     done
@@ -137,14 +146,20 @@ cmd_start() {
     # Only ever delete the env directory of this run, inside the verified private root.
     [[ ! -L "$DIR" && ! -L "$ENVDIR" ]] || die "$DIR or $ENVDIR is a symlink; refusing"
     [[ "$ENVDIR" == "$ROOT"/headless-*/env ]] || die "unexpected env directory $ENVDIR"
-    rm -rf -- "$ENVDIR"
-    mkdir -p -m 700 "$DIR"
+    # A session that was killed leaves its FUSE mounts behind.
+    local mount
+    for mount in gvfs doc; do
+        ! grep -qF " $RUNTIME/$mount " /proc/self/mounts || fusermount3 -uz "$RUNTIME/$mount" || true
+    done
+    rm -rf --one-file-system -- "$ENVDIR"
+    mkdir -p "$DIR"
+    chmod 700 "$DIR"
     mkdir -p "$ENVDIR"/{home,config,userdata,cache,runtime} \
         "$ENVDIR/data/gnome-shell/modes" "$ENVDIR/data/gnome-shell/extensions" "$DIR/shots" "$DIR/logs"
     chmod 700 "$RUNTIME"
     mkdir -p "$ENVDIR/home/Desktop"
 
-    local enabled=()
+    local enabled=("${first[@]}")
     if ((with_ext)); then
         ln -s "$EXT_SRC" "$ENVDIR/data/gnome-shell/extensions/$EXT_UUID"
         enabled+=("\"$EXT_UUID\"")
@@ -153,6 +168,7 @@ cmd_start() {
         ln -s "$HELPER_SRC" "$ENVDIR/data/gnome-shell/extensions/$HELPER_UUID"
         enabled+=("\"$HELPER_UUID\"")
     fi
+    enabled+=("${extra[@]}")
     local list
     list="$(IFS=,; echo "${enabled[*]:-}")"
     # Session modes are read only from the system data dirs, hence XDG_DATA_DIRS below.
@@ -168,10 +184,14 @@ cmd_start() {
     rm -f "$RUNTIME/gnome-shell-disable-extensions"
     (
         cd "$DIR"
+        # shellcheck disable=SC2016  # expanded by the inner `sh`, on purpose
         setsid env -i PATH=/usr/bin:/bin HOME="$ENVDIR/home" XDG_CONFIG_HOME="$ENVDIR/config" \
             XDG_DATA_HOME="$ENVDIR/userdata" XDG_DATA_DIRS="$ENVDIR/data:/usr/share" \
             XDG_CACHE_HOME="$ENVDIR/cache" XDG_RUNTIME_DIR="$RUNTIME" GSETTINGS_BACKEND=memory \
-            dbus-run-session -- gnome-shell --headless "${vm[@]}" \
+            DBUS_SYSTEM_BUS_ADDRESS="unix:path=$RUNTIME/system-bus" \
+            dbus-run-session -- sh -c \
+            'dbus-daemon --session --fork --address="$DBUS_SYSTEM_BUS_ADDRESS" && exec gnome-shell "$@"' \
+            gnome-shell --headless "${vm[@]}" \
             --wayland-display="$DISPLAY_NAME" --mode="frame-headless-$NAME" \
             >"$DIR/logs/shell.log" 2>&1 &
         echo $! >"$PIDFILE"
@@ -179,9 +199,9 @@ cmd_start() {
 
     local i
     for i in $(seq 1 60); do
-        if bus_address >/dev/null 2>&1 && in_session gdbus call --session --dest org.freedesktop.DBus \
-            --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner \
-            local.FrameRustTestHelper 2>/dev/null | grep -q true; then
+        if bus_address >/dev/null 2>&1 && grep -q true < <(in_session gdbus call --session \
+            --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner local.FrameRustTestHelper 2>/dev/null); then
             break
         fi
         if ((!with_helper)) && bus_address >/dev/null 2>&1 && ((i > 12)); then break; fi
@@ -232,7 +252,7 @@ cmd_stop() {
     if [[ -f "$PIDFILE" ]]; then
         local pid
         pid="$(cat "$PIDFILE")"
-        if [[ -d "/proc/$pid" ]] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- "--wayland-display=$DISPLAY_NAME"; then
+        if [[ -d "/proc/$pid" ]] && grep -q -- "--wayland-display=$DISPLAY_NAME" < <(tr '\0' ' ' <"/proc/$pid/cmdline"); then
             kill "$pid" 2>/dev/null || true
         elif [[ -d "/proc/$pid" ]]; then
             echo "pid $pid does not belong to $DISPLAY_NAME, not touching it" >&2
@@ -244,7 +264,7 @@ cmd_stop() {
         for p in $(session_pids); do kill "-$sig" "$p" 2>/dev/null || true; done
         sleep 2
     done
-    rm -f "$PIDFILE" "$RUNTIME/gnome-shell-disable-extensions" "$RUNTIME/$DISPLAY_NAME" "$RUNTIME/$DISPLAY_NAME.lock"
+    rm -f "$PIDFILE" "$RUNTIME/system-bus" "$RUNTIME/gnome-shell-disable-extensions" "$RUNTIME/$DISPLAY_NAME" "$RUNTIME/$DISPLAY_NAME.lock"
     echo "stopped $NAME (remaining processes: $(session_pids | wc -l))"
 }
 

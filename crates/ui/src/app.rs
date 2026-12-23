@@ -2,8 +2,10 @@
 //! native Windows system tray icon, library scanner, persistent settings, and
 //! [`WallpaperSupervisor`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,33 +22,41 @@ use frame_scene::{
     ensure_music_wallpaper_dir, is_single_wallpaper_project_dir, normalize_wallpaper_key,
     scan_wallpaper_library,
 };
+#[cfg(windows)]
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+#[cfg(windows)]
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{
-    DragDropEvent, MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder,
-    WebViewBuilderExtWindows, WebViewExtWindows,
-};
+use wry::{DragDropEvent, Rect, Theme, WebContext, WebView, WebViewBuilder};
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
 use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::i18n::{tr_fmt, tr_or};
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
-    UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
-    build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
+    UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiTrial, UiWallpaperItem,
+    build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
-use crate::protocol::{
-    PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
-};
+#[cfg(target_os = "linux")]
+use crate::protocol::is_trusted_ui_url;
+#[cfg(windows)]
+use crate::protocol::serve_ui_request;
+use crate::protocol::{PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME};
 use crate::sources::{
     ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
     fetch_external_source_page,
 };
 use crate::supervisor::WallpaperSupervisor;
+use crate::supervisor::connected_monitors;
 use crate::updater::{
     CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
+};
+#[cfg(target_os = "linux")]
+use crate::window::{
+    ComApartmentGuard, MemoryUsageLevel, WebViewBuilderCompat as _, WebViewCompat as _,
 };
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
@@ -62,6 +72,14 @@ use crate::youtube::{
     YouTubeToolStatus, check_ytdlp_status, download_youtube_wallpaper_with_progress,
     probe_youtube_url, save_youtube_stream_wallpaper,
 };
+
+#[path = "app_browse.rs"]
+mod picker;
+#[path = "app_trial.rs"]
+mod trying;
+
+/// Longest time between two looks at the rotation timers; listing the monitors has a cost.
+const ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Startup configuration for [`UiApp`].
 #[derive(Debug, Clone)]
@@ -93,10 +111,12 @@ impl Default for UiAppConfig {
 /// RAII OLE STA apartment guard required by WebView2 and native Win32 OLE Drag & Drop
 /// (`RegisterDragDrop` inside `wry`'s `with_drag_drop_handler` requires `OleInitialize`,
 /// not plain `CoInitializeEx`, or drag-and-drop silently fails with `E_OUTOFMEMORY`).
+#[cfg(windows)]
 struct ComApartmentGuard {
     uninit: bool,
 }
 
+#[cfg(windows)]
 impl ComApartmentGuard {
     fn init_sta() -> Self {
         // SAFETY: Initializing single-threaded OLE/COM apartment on the UI thread.
@@ -105,6 +125,7 @@ impl ComApartmentGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.uninit {
@@ -133,6 +154,16 @@ struct UiSession {
     drag_dirty: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
+fn ui_webview_data_dir() -> PathBuf {
+    let base = frame_scene::linux_paths::cache_home().unwrap_or_else(|| {
+        tracing::warn!("HOME is not set; keeping web view data under the temporary directory");
+        std::env::temp_dir()
+    });
+    base.join("frame-rust").join("ui-webview")
+}
+
+#[cfg(windows)]
 fn ui_webview_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -195,11 +226,6 @@ impl UiSession {
             .with_theme(Theme::Dark)
             .with_https_scheme(true)
             .with_additional_browser_args(ui_browser_args)
-            .with_custom_protocol(UI_PROTOCOL_SCHEME.to_string(), move |_id, req| {
-                let language_guard = language.read().ok();
-                let language_code = language_guard.as_ref().map_or("en", |guard| guard.as_str());
-                serve_ui_request(&previews, language_code, &req)
-            })
             .with_drag_drop_handler(move |ev| {
                 match ev {
                     DragDropEvent::Enter { .. } => {
@@ -220,7 +246,7 @@ impl UiSession {
                         if !str_paths.is_empty()
                             && let Ok(mut guard) = ipc_for_drop.lock()
                         {
-                            guard.push(UiRequest::ImportDroppedPaths { paths: str_paths });
+                            guard.push(picker::drop_request(str_paths));
                         }
                     }
                     _ => {}
@@ -229,6 +255,10 @@ impl UiSession {
             })
             .with_ipc_handler(
                 move |req| match serde_json::from_str::<UiRequest>(req.body()) {
+                    #[cfg(target_os = "linux")]
+                    _ if !is_trusted_ui_url(&req.uri().to_string()) => {
+                        tracing::warn!("ignoring UI IPC from an untrusted page");
+                    }
                     Ok(parsed) => {
                         if let Ok(mut guard) = ipc_inbox.lock() {
                             guard.push(parsed);
@@ -239,9 +269,49 @@ impl UiSession {
                     }
                 },
             )
-            .with_url(UI_ENTRY_URL)
-            .build_as_child(&window)
-            .map_err(|e| format!("failed to initialize WebView2 UI: {e}"))?;
+            .with_url(UI_ENTRY_URL);
+
+        #[cfg(windows)]
+        let webview = webview.with_asynchronous_custom_protocol(
+            UI_PROTOCOL_SCHEME.to_string(),
+            move |_id, req, responder| {
+                let code = language
+                    .read()
+                    .ok()
+                    .map_or_else(|| "en".to_string(), |guard| guard.clone());
+                // A folder preview can read hundreds of megabytes or build a video thumbnail;
+                // the window must not wait for that.
+                if req.uri().path().starts_with("/browse/") {
+                    let previews = previews.clone();
+                    std::thread::spawn(move || {
+                        responder.respond(serve_ui_request(&previews, &code, &req));
+                    });
+                } else {
+                    responder.respond(serve_ui_request(&previews, &code, &req));
+                }
+            },
+        );
+        // Served off the GTK thread: an uncached thumbnail can take seconds.
+        #[cfg(target_os = "linux")]
+        let webview = webview
+            .with_asynchronous_custom_protocol(
+                UI_PROTOCOL_SCHEME.to_string(),
+                move |_id, req, responder| {
+                    let code = language
+                        .read()
+                        .ok()
+                        .map_or_else(|| "en".to_string(), |guard| guard.clone());
+                    crate::window::serve_ui_request_async(previews.clone(), code, req, responder);
+                },
+            )
+            .with_navigation_handler(|url| is_trusted_ui_url(&url))
+            .with_clipboard(true);
+
+        #[cfg(windows)]
+        let webview = webview.build_as_child(&window);
+        #[cfg(target_os = "linux")]
+        let webview = window.build_webview(webview);
+        let webview = webview.map_err(|e| format!("failed to initialize WebView2 UI: {e}"))?;
 
         let webview = Rc::new(webview);
         let wv_resize = Rc::clone(&webview);
@@ -307,6 +377,23 @@ impl UiSession {
             return;
         };
         let script = format!("window.__frameReceiveState && window.__frameReceiveState({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn push_setup(&self, notice: crate::linux::setup::SetupNotice) {
+        let Ok(json) = serde_json::to_string(&notice) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveSetup && window.__frameReceiveSetup({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn push_trial(&self, trial: Option<&UiTrial>) {
+        let Ok(json) = serde_json::to_string(&trial) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveTrial && window.__frameReceiveTrial({json});");
         let _ = self.webview.evaluate_script(&script);
     }
 
@@ -426,15 +513,31 @@ impl UiSession {
 struct ExternalDownloadOutcome {
     id: String,
     title: String,
-    apply: bool,
     result: Result<PathBuf, String>,
+}
+
+/// Notes that `id` is being downloaded; `false` if it already is, as two downloads would write
+/// the same files. The one on its way then also applies the wallpaper if `apply` asks for it.
+fn start_download(running: &mut BTreeMap<String, bool>, id: &str, apply: bool) -> bool {
+    if let Some(applies) = running.get_mut(id) {
+        *applies |= apply;
+        return false;
+    }
+    running.insert(id.to_string(), apply);
+    true
 }
 
 /// Top-level `frame-ui` desktop manager controller.
 pub struct UiApp {
     config: UiAppConfig,
     config_path: PathBuf,
+    /// Why the last save failed, until the window has shown it.
+    save_error: RefCell<Option<String>>,
     settings: AppSettings,
+    /// A message for the window's first state: what had to be done during startup.
+    startup_toast: Option<UiToast>,
+    /// When [`Self::rotate_due_displays`] next looks at the timers.
+    rotation_check: Instant,
     language: Arc<RwLock<String>>,
     library: Vec<UiWallpaperItem>,
     scanned_roots: Vec<String>,
@@ -443,10 +546,14 @@ pub struct UiApp {
     tray: Option<SystemTrayIcon>,
     hotkeys: Option<GlobalHotkeys>,
     playlist_cursors: BTreeMap<String, usize>,
+    /// Start of each rotating display's running interval: its last wallpaper choice, rotation or
+    /// interval change, or when it started rotating.
     playlist_last_cycles: BTreeMap<String, Instant>,
     shuffle_nonce: u64,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
+    picker: picker::PickerState,
+    trial: trying::TrialState,
     workshop_tx: Sender<WorkshopPageResult>,
     workshop_rx: Receiver<WorkshopPageResult>,
     external_tx: Sender<ExternalSourcePageResult>,
@@ -455,7 +562,8 @@ pub struct UiApp {
     external_dl_prog_rx: Receiver<ExternalDownloadProgress>,
     external_dl_tx: Sender<ExternalDownloadOutcome>,
     external_dl_rx: Receiver<ExternalDownloadOutcome>,
-    active_external_downloads: usize,
+    /// Discover and Workshop downloads on their way by item ID, and whether to apply each one.
+    active_external_downloads: BTreeMap<String, bool>,
     yt_status_tx: Sender<YouTubeToolStatus>,
     yt_status_rx: Receiver<YouTubeToolStatus>,
     yt_probe_tx: Sender<Result<YouTubePreview, String>>,
@@ -480,6 +588,19 @@ pub struct UiApp {
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
     single_instance: Option<SingleInstanceGuard>,
+    #[cfg(target_os = "linux")]
+    setup: Option<crate::linux::setup::SetupWatcher>,
+    #[cfg(target_os = "linux")]
+    assignments: crate::linux::setup::AssignmentHistory,
+    /// The reported failure that the extension's state explains, to reword or clear with it.
+    #[cfg(target_os = "linux")]
+    setup_failure: Option<String>,
+    /// When to match the workers to the monitors again after they changed.
+    #[cfg(target_os = "linux")]
+    monitors_due: Option<Instant>,
+    /// Whether the display map already shows that change while the wallpapers are paused.
+    #[cfg(target_os = "linux")]
+    monitors_shown: bool,
     pending_auto_resume: Option<(u8, Instant)>,
     auto_resume_retries_used: u8,
     running: bool,
@@ -487,6 +608,7 @@ pub struct UiApp {
     _com: ComApartmentGuard,
 }
 
+#[cfg(windows)]
 fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
@@ -497,6 +619,34 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn detect_system_language() -> &'static str {
+    language_from_locale(|name| std::env::var(name).ok())
+}
+
+/// UI language from the gettext variables: `LANGUAGE` (a priority list) unless the locale is
+/// `C`, then `LC_ALL`, `LC_MESSAGES`, `LANG`.
+#[cfg(target_os = "linux")]
+fn language_from_locale(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|name| var(name).filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    let preferred = var("LANGUAGE")
+        .filter(|v| !v.is_empty() && locale != "C" && locale != "POSIX")
+        .unwrap_or(locale);
+    for entry in preferred.split(':') {
+        match entry.split(['_', '.', '@', '-']).next() {
+            Some("zh") => return "zh-CN",
+            Some("tr") => return "tr",
+            Some("en" | "C" | "POSIX") => return "en",
+            _ => {}
+        }
+    }
+    "en"
+}
+
+#[cfg(windows)]
 fn detect_system_language() -> &'static str {
     // SAFETY: `GetUserDefaultUILanguage` reads the current user's configured UI language.
     let lang_id = unsafe { GetUserDefaultUILanguage() };
@@ -540,7 +690,7 @@ impl UiApp {
             .config_path
             .clone()
             .unwrap_or_else(AppSettings::default_path);
-        let mut settings = AppSettings::load_or_default(&config_path)?;
+        let (mut settings, recovered_from) = AppSettings::load_or_recover(&config_path)?;
         if settings.language == "auto" {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
@@ -588,7 +738,10 @@ impl UiApp {
         let mut app = Self {
             config,
             config_path,
+            save_error: RefCell::new(None),
             settings,
+            startup_toast: None,
+            rotation_check: Instant::now(),
             language,
             library: Vec::new(),
             scanned_roots: Vec::new(),
@@ -601,6 +754,8 @@ impl UiApp {
             shuffle_nonce: 0,
             session: None,
             ipc_inbox,
+            picker: Default::default(),
+            trial: Default::default(),
             workshop_tx,
             workshop_rx,
             external_tx,
@@ -609,7 +764,7 @@ impl UiApp {
             external_dl_prog_rx,
             external_dl_tx,
             external_dl_rx,
-            active_external_downloads: 0,
+            active_external_downloads: BTreeMap::new(),
             yt_status_tx,
             yt_status_rx,
             yt_probe_tx,
@@ -634,6 +789,16 @@ impl UiApp {
             watcher,
             accent,
             single_instance: None,
+            #[cfg(target_os = "linux")]
+            setup: crate::linux::setup::SetupWatcher::start(),
+            #[cfg(target_os = "linux")]
+            assignments: Default::default(),
+            #[cfg(target_os = "linux")]
+            setup_failure: None,
+            #[cfg(target_os = "linux")]
+            monitors_due: None,
+            #[cfg(target_os = "linux")]
+            monitors_shown: false,
             pending_auto_resume: None,
             auto_resume_retries_used: 0,
             running: true,
@@ -648,8 +813,33 @@ impl UiApp {
             });
         }
 
+        if let Some(backup) = recovered_from {
+            tracing::warn!("settings were unreadable; kept as {}", backup.display());
+            let path = backup.display().to_string();
+            app.startup_toast = Some(UiToast {
+                kind: "error".into(),
+                message: app.tr_ui_fmt(
+                    "toast.settingsRecovered",
+                    "Settings were damaged and have been reset. The old file is at {path}",
+                    &[("path", path.as_str())],
+                ),
+            });
+        }
+
+        // Smoke runs skip the single-instance guard and could delete a running app's trial.
+        if app.config.max_seconds.is_none() {
+            app.trial.clear_leftovers();
+        }
         app.rescan_library();
         trim_process_working_set();
+        #[cfg(target_os = "linux")]
+        {
+            app.assignments =
+                crate::linux::setup::AssignmentHistory::new(app.settings.monitors.clone());
+        }
+
+        #[cfg(target_os = "linux")]
+        crate::linux::monitors::watch();
 
         if app.config.auto_resume {
             let had_assignments = !app.settings.monitors.is_empty();
@@ -709,7 +899,28 @@ impl UiApp {
                 session.reconcile_window_state();
                 session.flush_drag_indicator();
                 if session.window.take_close_requested() {
-                    if self.settings.close_to_tray && self.tray.is_some() {
+                    #[cfg(windows)]
+                    let tray_reachable = self.tray.is_some();
+                    // A second launch brings the window back when no panel shows the icon.
+                    #[cfg(target_os = "linux")]
+                    let tray_reachable = self.tray.as_ref().is_some_and(|tray| {
+                        let has_host = tray.has_host();
+                        if !has_host && self.single_instance.is_some() {
+                            tracing::info!("no tray host; launch frame-rust again to reopen");
+                        }
+                        has_host || self.single_instance.is_some()
+                    });
+                    if self.settings.close_to_tray && tray_reachable {
+                        #[cfg(target_os = "linux")]
+                        if !self.tray.as_ref().is_some_and(SystemTrayIcon::has_host) {
+                            crate::linux::notify::show_close_hint_once(
+                                self.tr_ui("notify.stillRunningTitle", "frame-rust is still running"),
+                                self.tr_ui(
+                                    "notify.stillRunningBody",
+                                    "Open frame-rust again to show the window. To quit, use Settings, Quit frame-rust.",
+                                ),
+                            );
+                        }
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
                         self.session = None;
                         trim_process_working_set();
@@ -733,6 +944,7 @@ impl UiApp {
             for req in pending_ipc {
                 self.handle_ipc(req);
             }
+            self.poll_picker();
 
             // 3. Poll system tray menu commands and global hotkeys.
             let tray_cmds = self
@@ -785,21 +997,23 @@ impl UiApp {
                     session.push_external_download_progress(prog);
                 }
             }
+            self.tick_trial();
             while let Ok(outcome) = self.external_dl_rx.try_recv() {
-                self.active_external_downloads = self.active_external_downloads.saturating_sub(1);
+                let apply = self
+                    .active_external_downloads
+                    .remove(&outcome.id)
+                    .unwrap_or(false);
                 let (ok, toast) = match outcome.result {
                     Ok(dir) => {
                         self.rescan_library();
-                        let toast = if outcome.apply {
+                        // Already announced here, so the folder watcher must not repeat it.
+                        let _ = self.watcher.poll_changes();
+                        let toast = if apply {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
-                            if target_mon == "default" {
-                                self.settings.monitors.clear();
-                            } else {
-                                self.settings.monitors.remove("default");
-                            }
-                            self.settings
-                                .set_monitor_wallpaper(target_mon.clone(), dir.clone());
-                            let _ = self.settings.save(&self.config_path);
+                            self.yield_trial(&target_mon);
+                            self.restart_rotation(&target_mon);
+                            self.assign_wallpaper(&target_mon, dir.clone());
+                            self.save_settings();
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
                                 dir,
@@ -894,14 +1108,10 @@ impl UiApp {
                         };
                         if outcome.apply {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
-                            if target_mon == "default" {
-                                self.settings.monitors.clear();
-                            } else {
-                                self.settings.monitors.remove("default");
-                            }
-                            self.settings
-                                .set_monitor_wallpaper(target_mon.clone(), dir.clone());
-                            let _ = self.settings.save(&self.config_path);
+                            self.yield_trial(&target_mon);
+                            self.restart_rotation(&target_mon);
+                            self.assign_wallpaper(&target_mon, dir.clone());
+                            self.save_settings();
                             match self.supervisor.apply_on_monitor(
                                 &target_mon,
                                 dir.clone(),
@@ -1085,41 +1295,32 @@ impl UiApp {
             }
 
             // 6. Automatic per-display / global Playlist rotation when enabled in Settings (#78).
-            if !self.supervisor.is_paused() {
-                let connected = enumerate_monitors().ok().map(|ms| {
-                    ms.into_iter()
-                        .map(|m| m.device_name)
-                        .collect::<BTreeSet<_>>()
-                });
-                let now = Instant::now();
-                let mut due_targets: Vec<String> = Vec::new();
-                for target in rotation_targets(&self.settings, connected.as_ref()) {
-                    let mins = effective_monitor_interval_minutes(&self.settings, &target);
-                    if mins == 0 {
-                        continue;
-                    }
-                    let last = *self
-                        .playlist_last_cycles
-                        .entry(target.clone())
-                        .or_insert(started);
-                    if now.duration_since(last) >= Duration::from_secs(u64::from(mins) * 60) {
-                        self.playlist_last_cycles.insert(target.clone(), now);
-                        due_targets.push(target);
-                    }
-                }
-                if !due_targets.is_empty() {
-                    self.advance_playlist_for_targets(&due_targets, false);
-                }
+            if !self.supervisor.is_paused() && !self.trying() {
+                self.rotate_due_displays();
             }
 
-            // 7. Poll background wallpaper worker liveness + frame-1 readiness (#86).
-            if self.supervisor.poll() {
+            #[cfg(target_os = "linux")]
+            self.follow_setup();
+            #[cfg(target_os = "linux")]
+            self.follow_monitors();
+
+            // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
+            // While trying, `tick_trial` polls: a failure there goes back instead of
+            // rolling back the saved assignments.
+            if !self.trial_playing() && self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 let ready_titles = self.supervisor.take_ready_titles();
                 let status = self.supervisor.status(&self.settings);
+                // A failed change or a missing extension is reported at once, not retried.
+                #[cfg(target_os = "linux")]
+                let retry = !self.handle_failed_worker(status.last_error.is_some());
+                #[cfg(windows)]
+                let retry = true;
                 // If an auto-resumed worker fails right after Windows logon (e.g. Explorer
                 // `Progman` not ready yet or transient WebView2 lock), schedule a quiet retry.
-                if status.last_error.is_some()
+                if retry
+                    && !self.trying()
+                    && status.last_error.is_some()
                     && self.config.auto_resume
                     && !self.settings.monitors.is_empty()
                     && started.elapsed() < Duration::from_secs(90)
@@ -1143,14 +1344,17 @@ impl UiApp {
                     self.pending_auto_resume =
                         Some((attempt, Instant::now() + Duration::from_millis(delay_ms)));
                 } else if let Some(msg) = status.last_error {
-                    self.push_state_to_ui(Some(UiToast {
+                    let err_toast = Some(UiToast {
                         kind: "error".into(),
                         message: self.tr_ui_fmt(
                             "toast.wallpaperFailed",
                             "Wallpaper failed: {error}",
                             &[("error", msg.as_str())],
                         ),
-                    }));
+                    });
+                    #[cfg(target_os = "linux")]
+                    let err_toast = self.explain_setup_failure().or(err_toast);
+                    self.push_state_to_ui(err_toast);
                 } else if !ready_titles.is_empty() {
                     let joined = ready_titles.join(", ");
                     self.push_state_to_ui(Some(UiToast {
@@ -1165,6 +1369,7 @@ impl UiApp {
                     self.push_state_to_ui(None);
                 }
             } else if let Some((attempt, due)) = self.pending_auto_resume
+                && !self.trying()
                 && Instant::now() >= due
             {
                 if self.supervisor.status(&self.settings).worker_count > 0 {
@@ -1212,7 +1417,11 @@ impl UiApp {
             let timeout_ms =
                 if self.supervisor.has_retiring() || self.supervisor.has_pending_ready() {
                     25
-                } else if self.active_external_downloads > 0 || self.yt_task_active {
+                } else if !self.active_external_downloads.is_empty()
+                    || self.yt_task_active
+                    || self.trial_downloading()
+                    || self.picker.is_scanning()
+                {
                     50
                 } else if self.session.is_none() && self.pending_auto_resume.is_none() {
                     1000
@@ -1241,7 +1450,9 @@ impl UiApp {
         self.session = None;
         self.hotkeys = None;
         self.tray = None;
+        self.drop_trial();
         self.supervisor.stop();
+        self.delete_doomed();
         self.single_instance = None;
 
         // If shutting down for an auto-update, spawn the detached MSI upgrade helper AFTER all
@@ -1259,23 +1470,191 @@ impl UiApp {
         Ok(())
     }
 
+    /// Applies the wallpaper that was waiting for the extension and updates the notice.
+    #[cfg(target_os = "linux")]
+    fn follow_setup(&mut self) {
+        if crate::window::take_accent_update() {
+            self.accent = read_windows_accent_palette();
+            self.push_state_to_ui(None);
+        }
+        self.assignments.observe(&self.settings.monitors);
+        let Some(notice) = self.setup.as_ref().and_then(|s| s.take_change()) else {
+            return;
+        };
+        use crate::linux::setup::SetupState;
+        let reworded = self.reword_setup_failure(notice.state);
+        // Without the extension a running wallpaper is an ordinary fullscreen window covering
+        // the desktop, so stop it until the extension is back.
+        let unloaded = matches!(
+            notice.state,
+            SetupState::Disabled
+                | SetupState::AllDisabled
+                | SetupState::Unsupported
+                | SetupState::Error
+        );
+        if unloaded {
+            // Going back first, so that the assignment to resume later is the saved one.
+            self.end_trial();
+        }
+        if unloaded && self.supervisor.status(&self.settings).worker_count > 0 {
+            self.supervisor.stop();
+            self.assignments.waiting = true;
+            self.sync_tray_tooltip();
+            self.push_state_to_ui(None);
+        } else if notice.state.shows_wallpapers() && std::mem::take(&mut self.assignments.waiting) {
+            self.try_auto_resume();
+            self.sync_tray_tooltip();
+            self.push_state_to_ui(None);
+        } else if reworded {
+            self.push_state_to_ui(None);
+        } else if let Some(session) = &self.session {
+            session.push_setup(notice);
+        }
+    }
+
+    /// What to tell the user about the extension in `state`, if it is the reason for a failure.
+    #[cfg(target_os = "linux")]
+    fn setup_failure_message(&self, state: crate::linux::setup::SetupState) -> Option<String> {
+        crate::linux::setup::failure_text(state).map(|(key, text)| self.tr_ui(key, text))
+    }
+
+    /// Replaces a worker's extension error with the actual state and the next step, in the
+    /// status and in the returned toast.
+    #[cfg(target_os = "linux")]
+    fn explain_setup_failure(&mut self) -> Option<UiToast> {
+        let error = self.supervisor.last_error()?;
+        let from_extension = error
+            .contains(&frame_desktop_host::DesktopHostError::GnomeExtensionMissing.to_string())
+            || self.setup_failure.as_deref() == Some(error);
+        if !from_extension {
+            return None;
+        }
+        let message = self.setup_failure_message(self.setup.as_ref()?.notice().state)?;
+        self.supervisor.set_last_error(Some(message.clone()));
+        self.setup_failure = Some(message.clone());
+        // The page removes a "setup" toast as soon as the extension's state moves on.
+        Some(UiToast {
+            kind: "setup".into(),
+            message: self.tr_ui_fmt(
+                "toast.wallpaperFailed",
+                "Wallpaper failed: {error}",
+                &[("error", message.as_str())],
+            ),
+        })
+    }
+
+    /// Keeps an explained failure true for the new `state`, and removes it once the extension
+    /// is ready. Returns `true` if the status changed.
+    #[cfg(target_os = "linux")]
+    fn reword_setup_failure(&mut self, state: crate::linux::setup::SetupState) -> bool {
+        let Some(shown) = self.setup_failure.take() else {
+            return false;
+        };
+        if self.supervisor.last_error() != Some(shown.as_str()) {
+            return false;
+        }
+        self.setup_failure = self.setup_failure_message(state);
+        self.supervisor.set_last_error(self.setup_failure.clone());
+        true
+    }
+
+    /// Keeps the assignment when the extension is the problem, and otherwise restores the one
+    /// from before a change that failed. Returns `true` if the failure was handled.
+    #[cfg(target_os = "linux")]
+    fn handle_failed_worker(&mut self, failed: bool) -> bool {
+        if !failed {
+            return false;
+        }
+        if self
+            .setup
+            .as_ref()
+            .is_some_and(|s| !s.notice().state.shows_wallpapers())
+        {
+            self.assignments.waiting = true;
+            return true;
+        }
+        if !self.assignments.recently_changed() {
+            return false;
+        }
+        self.settings.monitors = self.assignments.roll_back();
+        self.supervisor.forget_exited();
+        if let Err(err) = self.settings.save(&self.config_path) {
+            tracing::warn!("could not restore the previous wallpaper assignment: {err}");
+        }
+        true
+    }
+
+    /// Starts the wallpapers of monitors that were plugged in and stops those of monitors that
+    /// are gone, without changing the saved assignments.
+    #[cfg(target_os = "linux")]
+    fn follow_monitors(&mut self) {
+        use crate::linux::monitors::SharedWorker;
+
+        if crate::linux::monitors::take_change() {
+            // The outputs settle shortly after the signal.
+            self.monitors_due = Some(Instant::now() + Duration::from_millis(500));
+            self.monitors_shown = false;
+        }
+        if self.monitors_due.is_none_or(|due| Instant::now() < due) {
+            return;
+        }
+        if self.supervisor.is_paused() {
+            // The workers follow after the pause; the display map updates now.
+            if !std::mem::replace(&mut self.monitors_shown, true) {
+                self.push_state_to_ui(None);
+            }
+            return;
+        }
+        self.monitors_due = None;
+        if self.supervisor.worker_keys().is_some() && !self.assignments.waiting {
+            let connected = connected_monitors();
+            let mut desired = crate::linux::monitors::desired_workers(
+                &self.settings.worker_assignments(&connected),
+                self.settings.resolved_default_monitor(),
+                &connected,
+            );
+            if let Some(shared) = self.supervisor.shared_wallpaper()
+                && !desired.is_empty()
+            {
+                match crate::linux::monitors::plan_shared_worker(shared, &desired, &connected) {
+                    SharedWorker::Keep => {
+                        desired = BTreeMap::from([("default".to_string(), shared.to_path_buf())]);
+                    }
+                    SharedWorker::StopFirst => self.supervisor.stop_monitor("default"),
+                    SharedWorker::Split => {}
+                }
+            }
+            let running = self.supervisor.worker_keys().unwrap_or_default();
+            for (key, path) in desired.iter().filter(|(k, _)| !running.contains(k)) {
+                let title = self.find_title_for_path(path);
+                if let Err(err) =
+                    self.supervisor
+                        .apply_on_monitor(key, path.clone(), title, &self.settings)
+                {
+                    tracing::warn!("could not start the wallpaper on {key}: {err}");
+                }
+            }
+            for key in self.supervisor.worker_keys().unwrap_or_default() {
+                if !desired.contains_key(&key) {
+                    self.supervisor.stop_monitor(&key);
+                }
+            }
+            self.supervisor.restore_audio(&self.settings);
+            self.sync_tray_tooltip();
+        }
+        self.push_state_to_ui(None);
+    }
+
     fn try_auto_resume(&mut self) -> bool {
-        let assignments: Vec<(String, PathBuf)> = self
-            .settings
-            .monitors
-            .iter()
-            .filter(|(_, a)| a.wallpaper_path.exists())
-            .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
-            .collect();
+        let assignments = self.settings.worker_assignments(&connected_monitors());
         if assignments.is_empty() {
             return false;
         }
         let mut all_ok = true;
-        if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
-            let target_mon = self.settings.resolved_default_monitor().to_string();
+        if let Some(default_path) = assignments.get("default") {
             let title = self.find_title_for_path(default_path);
             if let Err(err) = self.supervisor.apply_on_monitor(
-                &target_mon,
+                "default",
                 default_path.clone(),
                 title,
                 &self.settings,
@@ -1382,10 +1761,19 @@ impl UiApp {
         }
     }
 
+    /// Saves the settings; the next [`Self::push_state_to_ui`] says so if that failed.
+    fn save_settings(&self) {
+        if let Err(err) = self.settings.save(&self.config_path) {
+            tracing::error!("{err}");
+            self.save_error.replace(Some(err));
+        }
+    }
+
     fn push_state_to_ui(&self, toast: Option<UiToast>) {
         let Some(ref session) = self.session else {
             return;
         };
+        let toast = toast_with_save_error(toast, self.save_error.take());
         let monitors = enumerate_monitors().unwrap_or_default();
         let installed_ids: BTreeSet<String> = self.library.iter().map(|w| w.id.clone()).collect();
         let snapshot = UiStateSnapshot {
@@ -1404,6 +1792,11 @@ impl UiApp {
             toast,
         };
         session.push_state(&snapshot);
+        self.push_trial();
+        #[cfg(target_os = "linux")]
+        if let Some(setup) = &self.setup {
+            session.push_setup(setup.notice());
+        }
     }
 
     fn handle_tray(&mut self, cmd: TrayCommand) {
@@ -1438,7 +1831,7 @@ impl UiApp {
             }
             TrayCommand::ToggleMute => {
                 self.settings.muted = !self.settings.muted;
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 let _ = self.supervisor.reload(&self.settings);
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
@@ -1472,10 +1865,30 @@ impl UiApp {
         }
     }
 
+    /// Whether `settings.json` can hold `path`; says so if not. One path that is not Unicode
+    /// would make every later save fail.
+    fn can_store_path(&mut self, path: &std::path::Path) -> bool {
+        if path.to_str().is_some() {
+            return true;
+        }
+        let shown = path.display().to_string();
+        let message = self.tr_ui_fmt(
+            "toast.pathNotUnicode",
+            "This name is not valid Unicode, so it cannot be added: {path}",
+            &[("path", shown.as_str())],
+        );
+        self.push_state_to_ui(Some(UiToast {
+            kind: "error".into(),
+            message,
+        }));
+        false
+    }
+
     fn handle_ipc(&mut self, req: UiRequest) {
         match req {
             UiRequest::Bootstrap => {
-                self.push_state_to_ui(None);
+                let toast = self.startup_toast.take();
+                self.push_state_to_ui(toast);
             }
             UiRequest::SetLanguage { language } => {
                 self.settings.language = match language.as_str() {
@@ -1490,7 +1903,7 @@ impl UiApp {
                     *guard = self.settings.language.clone();
                 }
                 self.sync_tray_language();
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.push_state_to_ui(None);
             }
             UiRequest::RefreshLibrary => {
@@ -1516,15 +1929,11 @@ impl UiApp {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
+                self.yield_trial(&target_mon);
+                self.restart_rotation(&target_mon);
                 let mut save_res = Ok(());
                 if save_default.unwrap_or(true) {
-                    if target_mon == "default" {
-                        self.settings.monitors.clear();
-                    } else {
-                        self.settings.monitors.remove("default");
-                    }
-                    self.settings
-                        .set_monitor_wallpaper(target_mon.clone(), wp_path.clone());
+                    self.assign_wallpaper(&target_mon, wp_path.clone());
                     save_res = self.settings.save(&self.config_path);
                 }
                 let res = self.supervisor.apply_on_monitor(
@@ -1554,7 +1963,16 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            #[cfg(target_os = "linux")]
+            UiRequest::QuitApp => self.running = false,
+            #[cfg(target_os = "linux")]
+            UiRequest::EnableGnomeExtension => {
+                if let Some(setup) = &self.setup {
+                    setup.request_enable();
+                }
+            }
             UiRequest::StopWallpaper => {
+                self.drop_trial();
                 self.supervisor.stop();
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
@@ -1610,7 +2028,7 @@ impl UiApp {
                 let wp_path = PathBuf::from(&path);
                 self.settings
                     .set_property_overrides_for_path(&wp_path, BTreeMap::new());
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.sync_library_overrides();
                 if apply_now.unwrap_or(true)
                     && self
@@ -1753,15 +2171,14 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             UiRequest::SetDisplayMode { mode } => {
+                self.end_trial();
                 self.settings.display_mode = mode;
                 self.settings.sanitize();
                 let mut reload_err = None;
                 if self.settings.display_mode == "span" || self.settings.display_mode == "clone" {
                     if let Some(active) = self.supervisor.active_path().map(PathBuf::from) {
                         let title = self.find_title_for_path(&active);
-                        self.settings.monitors.clear();
-                        self.settings
-                            .set_monitor_wallpaper("default", active.clone());
+                        self.assign_wallpaper("default", active.clone());
                         if let Err(e) = self.supervisor.apply(active, title, &self.settings) {
                             reload_err = Some(e);
                         }
@@ -1796,12 +2213,15 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             UiRequest::SetDefaultMonitor { monitor_key } => {
+                self.end_trial();
                 let prev_default = self.settings.resolved_default_monitor().to_string();
                 self.settings.default_monitor = monitor_key;
                 self.settings.sanitize();
                 let new_default = self.settings.resolved_default_monitor().to_string();
                 let mut reload_err = None;
+                // Leaving "All Displays" only changes where the next wallpaper goes.
                 if prev_default != new_default
+                    && prev_default != "default"
                     && self.settings.display_mode == "per_monitor"
                     && let Some(active) = self
                         .settings
@@ -1811,15 +2231,11 @@ impl UiApp {
                         .filter(|p| p.exists())
                 {
                     let title = self.find_title_for_path(&active);
-                    if new_default == "default" {
-                        self.settings.monitors.clear();
-                    } else {
+                    if new_default != "default" {
                         self.settings.monitors.remove(&prev_default);
-                        self.settings.monitors.remove("default");
                     }
-                    self.settings
-                        .set_monitor_wallpaper(new_default.clone(), active.clone());
-                    if prev_default != "default" && new_default != "default" {
+                    self.assign_wallpaper(&new_default, active.clone());
+                    if new_default != "default" {
                         self.supervisor.stop_monitor(&prev_default);
                     }
                     if let Err(e) = self.supervisor.apply_on_monitor(
@@ -1952,15 +2368,12 @@ impl UiApp {
             UiRequest::HideWallpaper { path } => {
                 let wp_path = PathBuf::from(&path);
                 let norm = normalize_wallpaper_key(&wp_path);
-                if self.supervisor.has_active_path(&norm) {
-                    self.supervisor.stop();
-                    self.sync_tray_tooltip();
-                }
+                self.end_trial_using(&norm);
+                self.supervisor.stop_wallpaper(&norm);
+                self.sync_tray_tooltip();
                 self.settings.hide_wallpaper(&wp_path);
-                self.settings
-                    .monitors
-                    .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
-                let _ = self.settings.save(&self.config_path);
+                self.unassign_wallpaper(&norm);
+                self.save_settings();
                 self.rescan_library();
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
@@ -1972,7 +2385,7 @@ impl UiApp {
             }
             UiRequest::RestoreHiddenWallpapers => {
                 let restored = self.settings.clear_hidden_wallpapers();
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.rescan_library();
                 let count_s = restored.to_string();
                 self.push_state_to_ui(Some(UiToast {
@@ -1986,7 +2399,7 @@ impl UiApp {
             }
             UiRequest::DeleteDownloadedWallpaper { path } => {
                 let wp_path = PathBuf::from(&path);
-                if !is_managed_deletable_path(&wp_path) {
+                if !is_managed_deletable_path(&wp_path, &self.settings) {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "error".into(),
                         message: self.tr_ui(
@@ -1996,10 +2409,9 @@ impl UiApp {
                     }));
                 } else {
                     let norm = normalize_wallpaper_key(&wp_path);
-                    if self.supervisor.has_active_path(&norm) {
-                        self.supervisor.stop();
-                        self.sync_tray_tooltip();
-                    }
+                    self.end_trial_using(&norm);
+                    let stopped = self.supervisor.stop_wallpaper(&norm);
+                    self.sync_tray_tooltip();
                     let del_res = if wp_path.is_dir() {
                         std::fs::remove_dir_all(&wp_path)
                     } else {
@@ -2008,14 +2420,8 @@ impl UiApp {
                     match del_res {
                         Ok(()) => {
                             self.settings.remove_imported_wallpaper(&wp_path);
-                            self.settings.favorites.retain(|k| k != &norm);
-                            for pl in &mut self.settings.playlists {
-                                pl.items.retain(|k| k != &norm);
-                            }
-                            self.settings
-                                .monitors
-                                .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
-                            let _ = self.settings.save(&self.config_path);
+                            self.forget_wallpaper(&norm);
+                            self.save_settings();
                             self.rescan_library();
                             self.push_state_to_ui(Some(UiToast {
                                 kind: "ok".into(),
@@ -2024,6 +2430,22 @@ impl UiApp {
                             }));
                         }
                         Err(e) => {
+                            // Whatever is left decides: a wallpaper that is still whole plays on.
+                            self.rescan_library();
+                            if let Some(wp) = self.library.iter().find(|w| w.norm_key == norm) {
+                                let title = wp.title.clone();
+                                for key in &stopped {
+                                    if let Err(err) = self.supervisor.apply_on_monitor(
+                                        key,
+                                        wp_path.clone(),
+                                        Some(title.clone()),
+                                        &self.settings,
+                                    ) {
+                                        tracing::warn!("could not restart the wallpaper: {err}");
+                                    }
+                                }
+                                self.sync_tray_tooltip();
+                            }
                             self.push_state_to_ui(Some(UiToast {
                                 kind: "error".into(),
                                 message: self.tr_ui_fmt(
@@ -2036,10 +2458,13 @@ impl UiApp {
                     }
                 }
             }
+            UiRequest::Picker { action } => self.handle_picker(action),
+            UiRequest::PickerDrop { paths } => self.open_dropped(paths),
             UiRequest::ImportDroppedPaths { paths } => {
                 let mut added = 0usize;
                 let mut added_folders = 0usize;
                 let mut last_name = String::new();
+                let mut failed = None;
                 for raw in paths {
                     let chosen = PathBuf::from(&raw);
                     if !chosen.exists() {
@@ -2068,10 +2493,7 @@ impl UiApp {
                                 continue;
                             }
                             Err(err) => {
-                                self.push_state_to_ui(Some(UiToast {
-                                    kind: "err".into(),
-                                    message: err,
-                                }));
+                                failed = Some(err);
                                 continue;
                             }
                         }
@@ -2091,25 +2513,7 @@ impl UiApp {
                                 .parent()
                                 .map(std::path::Path::to_path_buf)
                                 .unwrap_or(chosen)
-                        } else if fname.ends_with(".model3.json")
-                            || matches!(
-                                ext.as_str(),
-                                "mp4"
-                                    | "mkv"
-                                    | "webm"
-                                    | "mov"
-                                    | "avi"
-                                    | "gif"
-                                    | "png"
-                                    | "jpg"
-                                    | "jpeg"
-                                    | "webp"
-                                    | "bmp"
-                                    | "html"
-                                    | "htm"
-                                    | "exe"
-                            )
-                        {
+                        } else if is_importable_file(&chosen) {
                             chosen
                         } else {
                             continue;
@@ -2122,8 +2526,8 @@ impl UiApp {
                         added += 1;
                     }
                 }
-                if added > 0 || added_folders > 0 {
-                    let _ = self.settings.save(&self.config_path);
+                let toast = if added > 0 || added_folders > 0 {
+                    self.save_settings();
                     let before_count = self.library.len();
                     self.rescan_library();
                     let delta = self.library.len().saturating_sub(before_count);
@@ -2153,19 +2557,27 @@ impl UiApp {
                             &[("count", count.as_str())],
                         )
                     };
-                    self.push_state_to_ui(Some(UiToast {
+                    UiToast {
                         kind: "ok".into(),
                         message: msg,
-                    }));
+                    }
                 } else {
-                    self.push_state_to_ui(Some(UiToast {
+                    UiToast {
                         kind: "info".into(),
                         message: self.tr_ui(
                             "toast.dropNoNew",
                             "No new supported wallpaper files found in drop",
                         ),
-                    }));
-                }
+                    }
+                };
+                // One message fits on screen, and the one about a broken archive matters most.
+                self.push_state_to_ui(Some(match failed {
+                    Some(message) => UiToast {
+                        kind: "error".into(),
+                        message,
+                    },
+                    None => toast,
+                }));
             }
             UiRequest::SaveSettings {
                 quality_preset,
@@ -2190,6 +2602,7 @@ impl UiApp {
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
+                allow_web_redirects,
                 sync_windows_wallpaper,
                 sync_windows_lockscreen,
                 check_for_updates,
@@ -2202,6 +2615,16 @@ impl UiApp {
             } => {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
+                // Either change saves what runs now as an assignment.
+                if display_mode
+                    .as_ref()
+                    .is_some_and(|m| *m != self.settings.display_mode)
+                    || default_monitor
+                        .as_ref()
+                        .is_some_and(|m| m.trim() != self.settings.resolved_default_monitor())
+                {
+                    self.end_trial();
+                }
                 let old_sync_desktop = self.settings.sync_windows_wallpaper;
                 let old_sync_lockscreen = self.settings.sync_windows_lockscreen;
 
@@ -2251,6 +2674,7 @@ impl UiApp {
                     self.settings.sanitize();
                     let new_default = self.settings.resolved_default_monitor().to_string();
                     if prev_default != new_default
+                        && prev_default != "default"
                         && self.settings.display_mode == "per_monitor"
                         && let Some(active) = self
                             .settings
@@ -2259,14 +2683,10 @@ impl UiApp {
                             .map(|a| a.wallpaper_path.clone())
                             .filter(|p| p.exists())
                     {
-                        if new_default == "default" {
-                            self.settings.monitors.clear();
-                        } else {
+                        if new_default != "default" {
                             self.settings.monitors.remove(&prev_default);
-                            self.settings.monitors.remove("default");
                         }
-                        self.settings
-                            .set_monitor_wallpaper(new_default.clone(), active.clone());
+                        self.assign_wallpaper(&new_default, active.clone());
                         rescoped_monitor = Some((prev_default, new_default, active));
                     }
                 }
@@ -2274,6 +2694,9 @@ impl UiApp {
                     self.settings.global_hotkeys_enabled = hk;
                 }
                 self.settings.high_perf_gpu = high_perf_gpu;
+                if let Some(v) = allow_web_redirects {
+                    self.settings.allow_web_redirects = v;
+                }
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;
                 }
@@ -2296,7 +2719,15 @@ impl UiApp {
                     self.settings.check_for_updates = upd_chk;
                 }
                 if let Some(mins) = playlist_interval_minutes {
-                    self.settings.playlist_interval_minutes = mins.min(1440);
+                    let mins = mins.min(1440);
+                    // Saving the form resends the interval; only a change restarts it.
+                    if mins != self.settings.playlist_interval_minutes {
+                        let own = &self.settings.monitor_playlists;
+                        self.playlist_last_cycles.retain(|key, _| {
+                            own.get(key).is_some_and(|c| c.interval_minutes.is_some())
+                        });
+                    }
+                    self.settings.playlist_interval_minutes = mins;
                 }
                 if let Some(fav_only) = playlist_favorites_only {
                     self.settings.playlist_favorites_only = fav_only;
@@ -2332,7 +2763,7 @@ impl UiApp {
                 }
                 let reload_res = if let Some((prev_mon, new_mon, active)) = rescoped_monitor {
                     let title = self.find_title_for_path(&active);
-                    if prev_mon != "default" && new_mon != "default" {
+                    if new_mon != "default" {
                         self.supervisor.stop_monitor(&prev_mon);
                     }
                     self.supervisor
@@ -2495,7 +2926,7 @@ impl UiApp {
                         let tm_disabled =
                             enabled && crate::autostart::is_task_manager_startup_disabled();
                         self.settings.start_with_windows = enabled && !tm_disabled;
-                        let _ = self.settings.save(&self.config_path);
+                        self.save_settings();
                         if tm_disabled {
                             UiToast {
                                 kind: "info".into(),
@@ -2530,7 +2961,7 @@ impl UiApp {
             }
             UiRequest::DismissWorkshopNotice => {
                 self.settings.workshop_notice_dismissed = true;
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 self.push_state_to_ui(None);
             }
             UiRequest::FetchExternalSource { query } => {
@@ -2540,24 +2971,24 @@ impl UiApp {
                 std::thread::spawn(move || {
                     let result = fetch_external_source_page(&query, &installed_ids);
                     let _ = tx.send(result);
+                    // Show the page now, not at the loop's next timed wake-up.
+                    #[cfg(target_os = "linux")]
+                    crate::window::wake_main_loop();
                 });
             }
             UiRequest::DownloadExternalWallpaper { item, apply } => {
+                if !start_download(&mut self.active_external_downloads, &item.id, apply) {
+                    return;
+                }
                 let tx = self.external_dl_tx.clone();
                 let ptx = self.external_dl_prog_tx.clone();
                 let id = item.id.clone();
                 let title = item.title.clone();
-                self.active_external_downloads = self.active_external_downloads.saturating_add(1);
                 std::thread::spawn(move || {
                     let result = download_external_wallpaper_with_progress(&item, |prog| {
                         let _ = ptx.send(prog);
                     });
-                    let _ = tx.send(ExternalDownloadOutcome {
-                        id,
-                        title,
-                        apply,
-                        result,
-                    });
+                    let _ = tx.send(ExternalDownloadOutcome { id, title, result });
                 });
             }
             UiRequest::CheckYtdlp => {
@@ -2688,13 +3119,9 @@ impl UiApp {
                             .unwrap_or_else(|| {
                                 self.settings.resolved_default_monitor().to_string()
                             });
-                        if target_mon == "default" {
-                            self.settings.monitors.clear();
-                        } else {
-                            self.settings.monitors.remove("default");
-                        }
-                        self.settings
-                            .set_monitor_wallpaper(target_mon.clone(), dir.clone());
+                        self.yield_trial(&target_mon);
+                        self.restart_rotation(&target_mon);
+                        self.assign_wallpaper(&target_mon, dir.clone());
                         let save_res = self.settings.save(&self.config_path);
                         let res = self.supervisor.apply_on_monitor(
                             &target_mon,
@@ -2724,10 +3151,19 @@ impl UiApp {
                     }
                 }
             }
+            UiRequest::TryWallpaper {
+                path,
+                title,
+                monitor_key,
+            } => self.try_wallpaper(&path, title, monitor_key),
+            UiRequest::TryExternalWallpaper { item } => self.try_external(item),
+            UiRequest::TryCatalogItem { id } => self.try_catalog(&id),
+            UiRequest::TryKeep { id } => self.keep_trial(id),
+            UiRequest::TryGoBack { id } => self.go_back(id),
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);
                 let now_fav = self.settings.toggle_favorite(&wp_path);
-                let _ = self.settings.save(&self.config_path);
+                self.save_settings();
                 let norm = normalize_wallpaper_key(&wp_path);
                 for item in &mut self.library {
                     if item.norm_key == norm {
@@ -2759,13 +3195,15 @@ impl UiApp {
                         "Select Wallpaper Library folder",
                     )
                 };
-                if let Some(chosen) = pick_folder_dialog(owner, title) {
+                if let Some(chosen) = pick_folder_dialog(owner, title)
+                    && self.can_store_path(&chosen)
+                {
                     if target == "weAssets" {
                         self.settings.we_assets_override = Some(chosen.clone());
                     } else if !self.settings.extra_library_dirs.contains(&chosen) {
                         self.settings.extra_library_dirs.push(chosen.clone());
                     }
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     let selected = chosen.display().to_string();
                     self.push_state_to_ui(Some(UiToast {
@@ -2782,6 +3220,21 @@ impl UiApp {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 let language = self.settings.language.clone();
                 if let Some(chosen) = pick_wallpaper_file_dialog(owner, &language) {
+                    // GTK hands back whatever was typed, even if there is no such file.
+                    #[cfg(target_os = "linux")]
+                    if !chosen.is_file() {
+                        let path = chosen.display().to_string();
+                        let message = self.tr_ui_fmt(
+                            "toast.importMissing",
+                            "No such file: {path}",
+                            &[("path", path.as_str())],
+                        );
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message,
+                        }));
+                        return;
+                    }
                     if crate::archive::is_supported_archive(&chosen) {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
                             Ok(extracted) => {
@@ -2801,11 +3254,30 @@ impl UiApp {
                             }
                             Err(err) => {
                                 self.push_state_to_ui(Some(UiToast {
-                                    kind: "err".into(),
+                                    kind: "error".into(),
                                     message: err,
                                 }));
                             }
                         }
+                        return;
+                    }
+                    if !is_importable_file(&chosen) {
+                        let name = chosen
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let message = self.tr_ui_fmt(
+                            "toast.importUnsupported",
+                            "Unsupported file type: {name}",
+                            &[("name", name.as_str())],
+                        );
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message,
+                        }));
+                        return;
+                    }
+                    if !self.can_store_path(&chosen) {
                         return;
                     }
                     // If user picked `project.json` or `scene.pkg` inside a wallpaper folder, import the parent folder.
@@ -2834,7 +3306,7 @@ impl UiApp {
                         .unwrap_or("wallpaper")
                         .to_string();
                     self.settings.add_imported_wallpaper(import_target);
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     self.push_state_to_ui(Some(UiToast {
                         kind: "ok".into(),
@@ -2850,7 +3322,9 @@ impl UiApp {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 let language = self.settings.language.clone();
                 let title = tr_or(&language, "dialog.importFolder", "Import Wallpaper Folder");
-                if let Some(chosen) = pick_folder_dialog(owner, title) {
+                if let Some(chosen) = pick_folder_dialog(owner, title)
+                    && self.can_store_path(&chosen)
+                {
                     let name = chosen
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -2868,7 +3342,7 @@ impl UiApp {
                     } else {
                         self.settings.add_imported_wallpaper(chosen);
                     }
-                    let _ = self.settings.save(&self.config_path);
+                    self.save_settings();
                     self.rescan_library();
                     let msg = if is_collection {
                         let added = self.library.len().saturating_sub(before_count);
@@ -2902,19 +3376,12 @@ impl UiApp {
             UiRequest::RemoveImported { path } => {
                 let wp_path = PathBuf::from(&path);
                 let norm = normalize_wallpaper_key(&wp_path);
-                if self.supervisor.has_active_path(&norm) {
-                    self.supervisor.stop();
-                    self.sync_tray_tooltip();
-                }
+                self.end_trial_using(&norm);
+                self.supervisor.stop_wallpaper(&norm);
+                self.sync_tray_tooltip();
                 if self.settings.remove_imported_wallpaper(&wp_path) {
-                    self.settings.favorites.retain(|k| k != &norm);
-                    for pl in &mut self.settings.playlists {
-                        pl.items.retain(|k| k != &norm);
-                    }
-                    self.settings
-                        .monitors
-                        .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
-                    let _ = self.settings.save(&self.config_path);
+                    self.forget_wallpaper(&norm);
+                    self.save_settings();
                     self.rescan_library();
                     self.push_state_to_ui(Some(UiToast {
                         kind: "info".into(),
@@ -2932,6 +3399,9 @@ impl UiApp {
                 std::thread::spawn(move || {
                     let result = fetch_workshop_page(&query, &installed_ids);
                     let _ = tx.send(result);
+                    // Show the page now, not at the loop's next timed wake-up.
+                    #[cfg(target_os = "linux")]
+                    crate::window::wake_main_loop();
                 });
             }
             UiRequest::OpenSteamWorkshop { id } => match open_in_steam_client(&id) {
@@ -2972,8 +3442,9 @@ impl UiApp {
                 Ok((dir, title)) => {
                     self.rescan_library();
                     let toast = if apply {
-                        self.settings.set_monitor_wallpaper("default", dir.clone());
-                        let _ = self.settings.save(&self.config_path);
+                        self.yield_trial("default");
+                        self.assign_wallpaper("default", dir.clone());
+                        self.save_settings();
                         match self
                             .supervisor
                             .apply(dir, Some(title.clone()), &self.settings)
@@ -3090,14 +3561,45 @@ impl UiApp {
                     }));
                 }
             }
+            UiRequest::OpenDisplaySettings => {
+                #[cfg(windows)]
+                let res = Command::new("explorer.exe")
+                    .arg("ms-settings:display")
+                    .spawn()
+                    .map(drop)
+                    .map_err(|e| e.to_string());
+                #[cfg(target_os = "linux")]
+                let res = crate::linux::open::open_display_settings();
+                if let Err(err) = res {
+                    tracing::warn!("could not open the display settings: {err}");
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: self.tr_ui_fmt(
+                            "toast.displaySettingsFailed",
+                            "Could not open the display settings: {error}",
+                            &[("error", err.as_str())],
+                        ),
+                    }));
+                }
+            }
             UiRequest::OpenLogsFolder => {
                 let dir = crate::logs_dir();
                 let _ = std::fs::create_dir_all(&dir);
+                #[cfg(windows)]
                 let _ = Command::new("explorer.exe").arg(&dir).spawn();
+                #[cfg(target_os = "linux")]
+                if let Err(err) = crate::linux::open::show_in_folder(&dir) {
+                    tracing::warn!("could not open the folder: {err}");
+                }
             }
             UiRequest::OpenFolder { path } => {
                 if let Some(dir) = resolve_existing_dir(&path) {
+                    #[cfg(windows)]
                     let _ = Command::new("explorer.exe").arg(dir).spawn();
+                    #[cfg(target_os = "linux")]
+                    if let Err(err) = crate::linux::open::show_in_folder(&dir) {
+                        tracing::warn!("could not open the folder: {err}");
+                    }
                 } else {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "error".into(),
@@ -3142,6 +3644,88 @@ impl UiApp {
         }
     }
 
+    /// Saves `path` as the wallpaper of `monitor_key`, keeping what the other monitors show.
+    fn assign_wallpaper(&mut self, monitor_key: &str, path: PathBuf) {
+        self.settings
+            .assign_wallpaper(monitor_key, path, &connected_monitors());
+    }
+
+    /// Starts the rotation interval of `target` again after a wallpaper was chosen for it.
+    fn restart_rotation(&mut self, target: &str) {
+        if target == "default" {
+            self.playlist_last_cycles.clear();
+        } else {
+            self.playlist_last_cycles
+                .insert(target.to_string(), Instant::now());
+        }
+    }
+
+    /// Moves the displays on whose own rotation interval has passed (#78).
+    fn rotate_due_displays(&mut self) {
+        let now = Instant::now();
+        if now < self.rotation_check {
+            return;
+        }
+        self.rotation_check = now + ROTATION_CHECK_INTERVAL;
+        let settings = &self.settings;
+        if settings.playlist_interval_minutes == 0
+            && !settings
+                .monitor_playlists
+                .values()
+                .any(|c| c.interval_minutes.is_some_and(|m| m > 0))
+        {
+            self.playlist_last_cycles.clear();
+            return;
+        }
+        let connected = enumerate_monitors()
+            .ok()
+            .map(|ms| ms.into_iter().map(|m| m.device_name).collect());
+        let targets = rotation_targets(settings, connected.as_ref());
+        // A display that starts to rotate, or comes back, waits a whole interval.
+        self.playlist_last_cycles
+            .retain(|key, _| targets.contains(key));
+        let mut due_targets: Vec<String> = Vec::new();
+        for target in targets {
+            let mins = effective_monitor_interval_minutes(settings, &target);
+            if mins == 0 {
+                continue;
+            }
+            let last = self
+                .playlist_last_cycles
+                .entry(target.clone())
+                .or_insert(now);
+            if rotation_due(mins, now.saturating_duration_since(*last)) {
+                *last = now;
+                due_targets.push(target);
+            } else {
+                let due = *last + Duration::from_secs(u64::from(mins) * 60);
+                self.rotation_check = self.rotation_check.min(due);
+            }
+        }
+        if !due_targets.is_empty() {
+            self.advance_playlist_for_targets(&due_targets, false);
+        }
+    }
+
+    /// Removes every assignment of the wallpaper with the normalized path `norm`.
+    fn unassign_wallpaper(&mut self, norm: &str) {
+        self.settings
+            .monitors
+            .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
+        self.settings
+            .other_monitors
+            .take_if(|m| normalize_wallpaper_key(&m.wallpaper_path) == norm);
+    }
+
+    /// Removes a wallpaper that left the library from the assignments, favorites and playlists.
+    fn forget_wallpaper(&mut self, norm: &str) {
+        self.settings.favorites.retain(|k| k != norm);
+        for pl in &mut self.settings.playlists {
+            pl.items.retain(|k| k != norm);
+        }
+        self.unassign_wallpaper(norm);
+    }
+
     /// Moves every rotating display on to its next wallpaper (see [`rotation_targets`]).
     fn advance_playlist(&mut self) {
         let connected = enumerate_monitors()
@@ -3162,6 +3746,8 @@ impl UiApp {
         if targets.is_empty() || self.library.is_empty() {
             return;
         }
+        // "Next wallpaper" moves on from what was there before the trial.
+        self.end_trial();
         // Track currently displayed wallpaper keys across monitors so independent displays sharing
         // the same playlist prefer distinct wallpapers whenever possible.
         let mut occupied_by_monitor: BTreeMap<String, String> = self
@@ -3197,8 +3783,7 @@ impl UiApp {
 
             let current = self
                 .settings
-                .monitors
-                .get(target)
+                .assignment_for_monitor(target)
                 .map(|a| a.wallpaper_path.as_path())
                 .or_else(|| self.supervisor.active_path())
                 .map(normalize_wallpaper_key)
@@ -3243,15 +3828,9 @@ impl UiApp {
         }
 
         for (target, path, _) in &picks {
-            if target == "default" {
-                self.settings.monitors.clear();
-            } else {
-                self.settings.monitors.remove("default");
-            }
-            self.settings
-                .set_monitor_wallpaper(target.clone(), path.clone());
+            self.assign_wallpaper(target, path.clone());
         }
-        let _ = self.settings.save(&self.config_path);
+        self.save_settings();
 
         let mut switched: Vec<&str> = Vec::new();
         for (target, path, title) in &picks {
@@ -3277,6 +3856,28 @@ impl UiApp {
             }));
         }
     }
+}
+
+/// `true` for the single files that can be imported (archives are unpacked instead).
+fn is_importable_file(path: &std::path::Path) -> bool {
+    let lower = |part: Option<&std::ffi::OsStr>| {
+        part.map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let name = lower(path.file_name());
+    let ext = lower(path.extension());
+    matches!(name.as_str(), "project.json" | "scene.json")
+        || name.ends_with(".model3.json")
+        || frame_scene::VIDEO_EXTENSIONS.contains(&ext.as_str())
+        || matches!(
+            ext.as_str(),
+            "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "html" | "htm" | "exe" | "pkg"
+        )
+}
+
+/// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
+fn rotation_due(interval_mins: u32, since_choice: Duration) -> bool {
+    interval_mins > 0 && since_choice >= Duration::from_secs(u64::from(interval_mins) * 60)
 }
 
 /// Effective playlist rotation source resolved for one display (#78).
@@ -3362,15 +3963,31 @@ fn pool_indices_for_source(
 /// enumerated); detached ones keep their saved assignment.
 fn rotation_targets(settings: &AppSettings, connected: Option<&BTreeSet<String>>) -> Vec<String> {
     let default_mon = settings.resolved_default_monitor();
-    if default_mon != "default" || !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
+    let has_per_display_playlists = settings.monitor_playlists.keys().any(|k| k != "default");
+    // The user put one wallpaper on all displays; rotating only the default one would split it.
+    if settings.monitors.keys().eq(["default"])
+        && !(has_per_display_playlists && settings.display_mode.eq_ignore_ascii_case("per_monitor"))
+    {
+        return vec!["default".to_string()];
+    }
+    if !settings.display_mode.eq_ignore_ascii_case("per_monitor") {
         return vec![default_mon.to_string()];
     }
-    let mut keys: BTreeSet<&String> = settings
-        .monitors
-        .keys()
-        .filter(|k| *k != "default")
-        .collect();
-    let has_per_display_playlists = settings.monitor_playlists.keys().any(|k| k != "default");
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    if default_mon == "default" {
+        keys.extend(settings.monitors.keys().filter(|k| *k != "default"));
+        // Monitors without an entry of their own that still show the former all-displays
+        // wallpaper.
+        if settings.other_monitors.is_some() && !settings.monitors.contains_key("default") {
+            keys.extend(connected.into_iter().flatten());
+        }
+    } else if has_per_display_playlists {
+        // The default display is only where a wallpaper goes that names no display; the other
+        // displays still follow the playlists they were given.
+        keys.insert(&settings.default_monitor);
+    } else {
+        return vec![default_mon.to_string()];
+    }
     for k in settings
         .monitor_playlists
         .keys()
@@ -3414,10 +4031,74 @@ fn shuffle_start_index(ticks_100ns: u64, nonce: u64) -> usize {
     (z ^ (z >> 31)) as usize
 }
 
+/// The one message to show: a change that was not saved matters more than "done".
+fn toast_with_save_error(toast: Option<UiToast>, save_error: Option<String>) -> Option<UiToast> {
+    match (toast, save_error) {
+        (Some(toast), Some(_)) if toast.kind == "error" => Some(toast),
+        (_, Some(message)) => Some(UiToast {
+            kind: "error".into(),
+            message,
+        }),
+        (toast, None) => toast,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_wallpaper_is_downloaded_once_at_a_time() {
+        let mut running = BTreeMap::new();
+        assert!(start_download(&mut running, "wh-1", false));
+        assert!(!start_download(&mut running, "wh-1", true));
+        assert!(!start_download(&mut running, "wh-1", false));
+        assert!(start_download(&mut running, "wh-2", false));
+        assert_eq!(running.remove("wh-1"), Some(true));
+        assert!(start_download(&mut running, "wh-1", false));
+    }
+
+    #[test]
+    fn a_failed_save_is_shown_instead_of_done() {
+        let toast = |kind: &str, message: &str| {
+            Some(UiToast {
+                kind: kind.into(),
+                message: message.into(),
+            })
+        };
+        let shown = |t: Option<UiToast>, err: Option<&str>| {
+            toast_with_save_error(t, err.map(String::from)).map(|t| (t.kind, t.message))
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(shown(None, None), None);
+        assert_eq!(shown(toast("ok", "Imported"), None), pair("ok", "Imported"));
+        assert_eq!(
+            shown(toast("ok", "Imported"), Some("disk full")),
+            pair("error", "disk full")
+        );
+        assert_eq!(shown(None, Some("disk full")), pair("error", "disk full"));
+        assert_eq!(
+            shown(toast("error", "Delete failed"), Some("disk full")),
+            pair("error", "Delete failed")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn locale_variables_pick_a_supported_language() {
+        let of = |pairs: &'static [(&str, &str)]| {
+            language_from_locale(|n| pairs.iter().find(|p| p.0 == n).map(|p| p.1.to_string()))
+        };
+        assert_eq!(of(&[("LANG", "tr_TR.UTF-8")]), "tr");
+        assert_eq!(
+            of(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:zh_CN")]),
+            "zh-CN"
+        );
+        assert_eq!(of(&[("LC_ALL", "C"), ("LANGUAGE", "tr")]), "en");
+        assert_eq!(of(&[("LANG", "fr_FR.UTF-8")]), "en");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_ui_language_detection_uses_supported_languages_and_falls_back_to_english() {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
@@ -3479,6 +4160,52 @@ mod tests {
             let s = settings(mode, default_monitor, &assigned);
             assert_eq!(rotation_targets(&s, None), [expected]);
         }
+    }
+
+    #[test]
+    fn rotation_keeps_an_all_displays_wallpaper_on_all_displays() {
+        for mode in ["per_monitor", "clone"] {
+            let s = settings(mode, D1, &["default"]);
+            assert_eq!(rotation_targets(&s, None), ["default"]);
+        }
+        // No choice made yet: the default display decides.
+        assert_eq!(
+            rotation_targets(&settings("per_monitor", D1, &[]), None),
+            [D1]
+        );
+    }
+
+    #[test]
+    fn rotation_includes_a_monitor_that_shows_the_former_all_displays_wallpaper() {
+        let mut s = settings("per_monitor", "default", &[D1]);
+        s.other_monitors = s.monitors.get(D1).cloned();
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
+    }
+
+    #[test]
+    fn only_wallpaper_files_are_importable() {
+        for name in [
+            "a.MP4",
+            "a.wmv",
+            "a.png",
+            "index.html",
+            "project.json",
+            "scene.pkg",
+            "h.model3.json",
+        ] {
+            assert!(is_importable_file(std::path::Path::new(name)), "{name}");
+        }
+        for name in ["bad.rar", "notes.txt", "settings.json", "noextension"] {
+            assert!(!is_importable_file(std::path::Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn rotation_is_due_only_after_a_full_interval() {
+        assert!(!rotation_due(0, Duration::from_secs(3600)));
+        assert!(!rotation_due(5, Duration::from_secs(299)));
+        assert!(rotation_due(5, Duration::from_secs(300)));
     }
 
     #[test]
@@ -3592,6 +4319,24 @@ mod tests {
             },
         );
         // Configuring D1 splits rotation across connected displays instead of collapsing to "default".
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
+        // Cloned displays always show one wallpaper.
+        s.display_mode = "clone".into();
+        assert_eq!(rotation_targets(&s, Some(&both)), ["default"]);
+    }
+
+    #[test]
+    fn a_display_with_its_own_playlist_rotates_beside_the_default_display() {
+        let both: BTreeSet<String> = [D1, D2].map(String::from).into();
+        let mut s = settings("per_monitor", D1, &[D1, D2]);
+        assert_eq!(rotation_targets(&s, Some(&both)), [D1]);
+        s.set_monitor_playlist(
+            D2,
+            MonitorPlaylistConfig {
+                playlist_id: Some(MONITOR_PLAYLIST_ALL.into()),
+                interval_minutes: Some(5),
+            },
+        );
         assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);
     }
 }

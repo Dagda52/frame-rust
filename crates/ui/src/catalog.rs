@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -37,10 +37,21 @@ pub struct CatalogItem {
 /// Returns the local directory where 1-click Free Catalog wallpapers are installed
 /// (`%LOCALAPPDATA%\frame-rust\catalog`).
 #[must_use]
+#[cfg(windows)]
 pub fn catalog_install_root() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("catalog")
+}
+
+/// Returns the local directory where 1-click Free Catalog wallpapers are installed
+///
+/// Linux sibling: the XDG base directory.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn catalog_install_root() -> PathBuf {
+    let base = frame_scene::linux_paths::data_home().unwrap_or_else(std::env::temp_dir);
     base.join("frame-rust").join("catalog")
 }
 
@@ -70,12 +81,17 @@ pub fn list_free_catalog(installed_ids: &BTreeSet<String>) -> Vec<CatalogItem> {
 /// Installs a Free Open Catalog wallpaper by `id` into `%LOCALAPPDATA%\frame-rust\catalog\<id>`
 /// and returns the installed folder path (containing `project.json`, `index.html`, `preview.svg`).
 pub fn install_catalog_wallpaper(id: &str) -> Result<(PathBuf, String), String> {
+    install_catalog_wallpaper_into(&catalog_install_root(), id)
+}
+
+/// [`install_catalog_wallpaper`] into a folder under `root`.
+pub fn install_catalog_wallpaper_into(root: &Path, id: &str) -> Result<(PathBuf, String), String> {
     let spec = BUILTIN_SPECS
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| format!("unknown catalog wallpaper `{id}`"))?;
 
-    let dir = catalog_install_root().join(spec.id);
+    let dir = root.join(spec.id);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create catalog dir `{}`: {e}", dir.display()))?;
 

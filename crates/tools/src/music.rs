@@ -1,10 +1,12 @@
 //! Native low-power Now Playing / Music wallpaper CLI runner (`run-music`).
 //!
-//! Follows Spotify, Apple Music, or any active Windows SMTC media session using local album art
-//! and optional WASAPI loopback FFT — zero WebView2, zero external network calls, zero video
-//! decoding. When the visualizer is disabled, WASAPI audio capture is never even started.
+//! Follows Spotify, Apple Music, or any active media session (Windows SMTC, MPRIS on Linux) with
+//! its album art and an optional loopback FFT: no web view and no video decoding. When the
+//! visualizer is disabled, audio capture is never even started. On Linux album art may be
+//! downloaded from the `https` URL the player names, and the on-desktop buttons are not shown,
+//! as wallpaper windows get no clicks there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,34 @@ use frame_render::{
 };
 use frame_scene::{AppSettings, MusicWallpaperConfig};
 
+use crate::present_stall::PresentStalls;
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag};
+
+/// Displays that did not get the newest frame, because they were paused or could not take it.
+/// Without a visualizer nothing else would draw them once the change is over, and they would
+/// keep showing the previous track.
+#[derive(Debug, Default)]
+struct OutdatedDisplays(HashSet<String>);
+
+impl OutdatedDisplays {
+    /// Records whether the display `name` got the current frame.
+    fn record(&mut self, name: &str, drawn: bool) {
+        if drawn {
+            self.0.remove(name);
+        } else {
+            self.0.insert(name.to_string());
+        }
+    }
+
+    /// Whether one of the `displays` that is not paused has to be drawn.
+    fn due<'a>(
+        &self,
+        mut displays: impl Iterator<Item = &'a str>,
+        is_paused: impl Fn(&str) -> bool,
+    ) -> bool {
+        displays.any(|name| self.0.contains(name) && !is_paused(name))
+    }
+}
 
 struct MusicRenderBundle {
     // Drop surfaces & renderer before gpu!
@@ -173,7 +202,8 @@ fn resolve_music_config(
         saved.show_progress
     };
 
-    let show_controls = if has_flag(args, "--no-controls") {
+    // Buttons that cannot be clicked are not drawn.
+    let show_controls = if cfg!(target_os = "linux") || has_flag(args, "--no-controls") {
         false
     } else if has_flag(args, "--controls") {
         true
@@ -212,6 +242,11 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let no_pause = has_flag(args, "--no-pause") || synthetic;
     let high_perf = has_flag(args, "--high-perf") || settings.high_perf_gpu;
     let stop_flag = install_ctrlc_flag()?;
+    // SAFETY: a worker runs one command and has started no thread yet (the handler above waits).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        crate::linux::leave_nvidia_asleep(high_perf);
+    }
 
     let pause_policy = if no_pause {
         PausePolicy::disabled()
@@ -245,7 +280,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
         span_all_monitors: has_flag(args, "--span"),
         start_hidden: true,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::host_error(e, parse_str_flag(args, "--monitor")))?;
     let dx12_presentation =
         crate::phase4b::resolve_dx12_presentation(presentation_flag, host.embed_target().mode)?;
 
@@ -257,7 +292,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             GpuPowerProfile::LowPower
         },
         dx12_presentation,
-        allow_software_fallback: false,
+        allow_software_fallback: cfg!(target_os = "linux"),
     };
 
     let mut bundle_opt = Some(MusicRenderBundle::build(&host, gpu_cfg, render_cfg)?);
@@ -332,6 +367,10 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let mut was_all_paused = false;
     let mut windows_revealed = false;
     let mut rendered_frames: u64 = 0;
+    // Linux: monitors owed a frame even while paused, and recovery of stalled windows.
+    let mut unpainted = crate::unpainted_monitors(&host);
+    let mut stalls = PresentStalls::default();
+    let mut outdated = OutdatedDisplays::default();
     // Drain any pre-existing latched mouse clicks before entering the event loop.
     let _ = host.take_raw_left_button_events();
     let (mut prev_lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
@@ -397,11 +436,12 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 bundle
                     .renderer
                     .update_media(&bundle.gpu, smtc_monitor.latest());
+                unpainted = crate::unpainted_monitors(&host);
             }
 
             let all_paused = manual_paused
                 || (!ev.pause_states.is_empty() && ev.pause_states.values().all(|r| r.is_paused()));
-            if all_paused && windows_revealed {
+            if all_paused && windows_revealed && unpainted.is_empty() {
                 if !was_all_paused {
                     was_all_paused = true;
                     if let Some(ref audio) = audio_capture {
@@ -492,7 +532,14 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 && render_cfg.show_progress
                 && last_draw.elapsed() >= progress_idle_period;
 
-            if needs_immediate || due_progress || (continuous && now >= next_frame) {
+            let owed = !unpainted.is_empty()
+                || outdated.due(
+                    host.windows()
+                        .iter()
+                        .map(|w| w.monitor().device_name.as_str()),
+                    |dev| ev.pause_states.get(dev).is_some_and(|r| r.is_paused()),
+                );
+            if needs_immediate || due_progress || ((continuous || owed) && now >= next_frame) {
                 break Some(ev);
             }
 
@@ -524,32 +571,57 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             bundle.renderer.step_simulation();
             for win in host.windows() {
                 let dev = &win.monitor().device_name;
-                if windows_revealed && ev.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+                if windows_revealed
+                    && ev.pause_states.get(dev).is_some_and(|r| r.is_paused())
+                    && !unpainted.contains(dev)
+                {
+                    outdated.record(dev, false);
                     continue;
                 }
                 if let Some(ms) = bundle.surfaces.get(dev) {
-                    match ms.render_music_frame(&bundle.gpu, &mut bundle.renderer, time_sec) {
-                        Ok(()) => rendered_frames += 1,
+                    let outcome =
+                        ms.render_music_frame(&bundle.gpu, &mut bundle.renderer, time_sec);
+                    stalls.observe(dev, &outcome);
+                    match outcome {
+                        Ok(()) => {
+                            rendered_frames += 1;
+                            unpainted.remove(dev);
+                            outdated.record(dev, true);
+                        }
                         Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost)) => {
                             need_rebuild = true;
                             break;
                         }
                         Err(RenderError::SurfaceAcquire(
                             SurfaceAcquireFailure::Timeout | SurfaceAcquireFailure::Outdated,
-                        )) => {}
+                        )) => {
+                            // Asking again is what makes `stalls` replace a stalled Linux window.
+                            if cfg!(target_os = "linux") {
+                                outdated.record(dev, false);
+                            }
+                        }
                         Err(err) => return Err(err.to_string()),
                     }
                 }
             }
         }
+        if let Some(ref mut bundle) = bundle_opt
+            && stalls.recover(&mut host, |dev| {
+                bundle.surfaces.remove(dev);
+            })?
+        {
+            bundle.sync_with_host(&host)?;
+            unpainted = crate::unpainted_monitors(&host);
+        }
         if !windows_revealed {
             host.reveal_windows();
             windows_revealed = true;
-            if !ready_signaled {
-                ready_signaled = true;
-                if let Some(ev_name) = ready_event {
-                    frame_desktop_host::signal_named_event(ev_name);
-                }
+        }
+        // Linux windows map with their first frame, so the ready event waits for it.
+        if !ready_signaled && (rendered_frames > 0 || cfg!(windows)) {
+            ready_signaled = true;
+            if let Some(ev_name) = ready_event {
+                frame_desktop_host::signal_named_event(ev_name);
             }
         }
         if need_rebuild && !host.windows().is_empty() {
@@ -560,6 +632,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 .renderer
                 .update_media(&fresh.gpu, smtc_monitor.latest());
             bundle_opt = Some(fresh);
+            unpainted = crate::unpainted_monitors(&host);
         }
     }
 
@@ -575,4 +648,24 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutdatedDisplays;
+
+    #[test]
+    fn a_display_that_missed_a_frame_is_drawn_once_it_is_no_longer_paused() {
+        let displays = || ["a", "b"].into_iter();
+        let mut outdated = OutdatedDisplays::default();
+        assert!(!outdated.due(displays(), |_| false));
+        outdated.record("a", false);
+        outdated.record("b", true);
+        assert!(!outdated.due(displays(), |name| name == "a"));
+        assert!(outdated.due(displays(), |_| false));
+        // An unplugged display must not keep the others drawing.
+        assert!(!outdated.due(["b"].into_iter(), |_| false));
+        outdated.record("a", true);
+        assert!(!outdated.due(displays(), |_| false));
+    }
 }

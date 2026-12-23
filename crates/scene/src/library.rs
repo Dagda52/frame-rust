@@ -124,7 +124,7 @@ impl WallpaperLibraryEntry {
     pub fn from_media_file(path: &Path, source: WallpaperSource) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         let (wallpaper_type, preview_path) = match ext.as_str() {
-            "mp4" | "mkv" | "webm" | "mov" | "avi" => (WallpaperType::Video, None),
+            e if VIDEO_EXTENSIONS.contains(&e) => (WallpaperType::Video, None),
             "gif" => (
                 WallpaperType::Other("GIF".to_string()),
                 Some(path.to_path_buf()),
@@ -160,6 +160,9 @@ impl WallpaperLibraryEntry {
     }
 }
 
+/// Lower-case extensions of the video containers `frame-tools run-video` plays.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv"];
+
 /// Returns `true` if `path` has a supported standalone video or image wallpaper extension.
 #[must_use]
 pub fn is_supported_media_wallpaper_file(path: &Path) -> bool {
@@ -168,20 +171,12 @@ pub fn is_supported_media_wallpaper_file(path: &Path) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "mp4"
-                        | "mkv"
-                        | "webm"
-                        | "mov"
-                        | "avi"
-                        | "gif"
-                        | "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "webp"
-                        | "bmp"
-                )
+                let ext = ext.to_ascii_lowercase();
+                VIDEO_EXTENSIONS.contains(&ext.as_str())
+                    || matches!(
+                        ext.as_str(),
+                        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                    )
             })
 }
 
@@ -486,7 +481,8 @@ fn try_add_wallpaper_dir(
 
 /// Whether `path` names something inside the folder it is joined to, judged from the text
 /// alone so that no filesystem call is ever made for a UNC or absolute path.
-fn is_inside_relative(path: &str) -> bool {
+#[must_use]
+pub fn is_inside_relative(path: &str) -> bool {
     // `Path` on Linux does not recognize Windows drive prefixes or leading backslashes.
     let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     !path.is_empty()

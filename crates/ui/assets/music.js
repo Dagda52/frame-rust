@@ -106,9 +106,11 @@
     const prevProg = el("music-prev-prog");
     if (prevProg) prevProg.hidden = !c.showProgress;
     const prevCtrl = el("music-prev-controls");
-    if (prevCtrl) prevCtrl.hidden = !c.showControls;
+    // Wallpaper windows get no clicks on Linux, so the wallpaper draws no buttons there.
+    const controls = c.showControls && document.documentElement.dataset.platform !== "linux";
+    if (prevCtrl) prevCtrl.hidden = !controls;
     const prevRight = el("music-prev-right");
-    if (prevRight) prevRight.hidden = !c.showTrackInfo && !c.showProgress && !c.showControls;
+    if (prevRight) prevRight.hidden = !c.showTrackInfo && !c.showProgress && !controls;
     const prevViz = el("music-prev-viz");
     if (prevViz) {
       prevViz.hidden = !c.visualizerEnabled;

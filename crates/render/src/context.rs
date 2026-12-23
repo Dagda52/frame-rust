@@ -294,6 +294,13 @@ impl GpuContext {
         &self.summary
     }
 
+    /// PCI vendor id of the active adapter, for decoding video on the same GPU.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn adapter_vendor(&self) -> u32 {
+        self.adapter.get_info().vendor
+    }
+
     /// Returns `true` if `DXGI_ERROR_DEVICE_REMOVED` / `DeviceLost` has been observed.
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
@@ -380,7 +387,7 @@ impl GpuContext {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: present_mode(&caps.present_modes),
             // Double-buffered flip-model latency prevents DWM/DirectComposition tearing on rapid motion.
             desired_maximum_frame_latency: 2,
             alpha_mode,
@@ -423,12 +430,52 @@ impl GpuContext {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
-            // Fifo is VSync-paced and guarantees low GPU/power usage on desktop wallpapers.
-            present_mode: wgpu::PresentMode::Fifo,
+            // Windows: Fifo is VSync-paced and guarantees low GPU/power usage (see `present_mode`).
+            present_mode: present_mode(&caps.present_modes),
             // Double-buffered flip-model latency avoids mid-frame tearing on DirectComposition visuals.
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
         })
+    }
+}
+
+/// Returns the swapchain present mode: `Fifo` on Windows.
+#[cfg(windows)]
+const fn present_mode(_offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    wgpu::PresentMode::Fifo
+}
+
+/// Returns the swapchain present mode: `Mailbox` when `offered`, else `Fifo`.
+///
+/// Mesa's Wayland `Fifo` queues `wp_fifo_v1` / `wp_commit_timer_v1` commits, and GNOME 50 and 51
+/// can stop applying them after a monitor layout change, which leaves the window stuck. `Mailbox`
+/// queues none. The wallpaper loops pace themselves, so the frame rate stays the configured one.
+#[cfg(not(windows))]
+fn present_mode(offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if offered.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::present_mode;
+    use wgpu::PresentMode::{Fifo, Mailbox};
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mailbox_is_used_when_the_surface_offers_it() {
+        assert_eq!(present_mode(&[Fifo, Mailbox]), Mailbox);
+        assert_eq!(present_mode(&[Fifo]), Fifo);
+        assert_eq!(present_mode(&[]), Fifo);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_always_presents_with_fifo() {
+        assert_eq!(present_mode(&[Fifo, Mailbox]), Fifo);
     }
 }

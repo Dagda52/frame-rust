@@ -8,17 +8,19 @@ use frame_desktop_host::MonitorInfo;
 use frame_scene::{
     AppRule, AppSettings, ComboOption, LibraryScanResult, MonitorPlaylistConfig,
     MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperType,
-    normalize_wallpaper_key,
+    is_inside_relative, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogItem;
+use crate::protocol::UI_ORIGIN;
 use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
 use crate::window::WindowsAccentPalette;
 use crate::workshop::WorkshopQuery;
+use crate::workshop::detect_workshop_dir;
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
@@ -33,6 +35,14 @@ pub enum UiRequest {
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
     RefreshLibrary,
+    /// Open the system's display settings, where monitors are arranged.
+    OpenDisplaySettings,
+    /// The setup notice's **Enable** button (GNOME Shell extension).
+    #[cfg(target_os = "linux")]
+    EnableGnomeExtension,
+    /// Settings' **Quit** button; a panel without tray icons offers no other way to quit.
+    #[cfg(target_os = "linux")]
+    QuitApp,
     /// Apply and optionally persist a wallpaper selection.
     ApplyWallpaper {
         /// Library path to launch.
@@ -231,6 +241,9 @@ pub enum UiRequest {
         close_to_tray: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
+        /// Let web wallpapers redirect to `https://` websites (Linux only; absent elsewhere).
+        #[serde(default)]
+        allow_web_redirects: Option<bool>,
         /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
         #[serde(default)]
         sync_windows_wallpaper: Option<bool>,
@@ -324,6 +337,35 @@ pub enum UiRequest {
         /// Immediately apply on the desktop after download completes.
         #[serde(default)]
         apply: bool,
+    },
+    /// **Try on desktop** on a wallpaper in the library: play it without saving it.
+    TryWallpaper {
+        /// Library path to launch.
+        path: String,
+        /// Display title.
+        title: Option<String>,
+        /// Target monitor key, as in [`Self::ApplyWallpaper`].
+        monitor_key: Option<String>,
+    },
+    /// **Try on desktop** on a Discover item: download it to the trial folder and play it.
+    TryExternalWallpaper {
+        /// Selected item metadata.
+        item: ExternalWallpaperItem,
+    },
+    /// **Try on desktop** on a Free Catalog item.
+    TryCatalogItem {
+        /// Catalog ID.
+        id: String,
+    },
+    /// The trial bar's **Keep**: save the tried wallpaper as Apply does.
+    TryKeep {
+        /// [`UiTrial::id`], so a late click cannot act on a newer trial.
+        id: u64,
+    },
+    /// The trial bar's **Go back** or, while downloading, **Cancel**.
+    TryGoBack {
+        /// [`UiTrial::id`].
+        id: u64,
     },
     /// Toggle a wallpaper's favorite flag (`★`).
     ToggleFavorite {
@@ -449,10 +491,35 @@ pub enum UiRequest {
         /// Folder path on disk.
         path: String,
     },
+    /// A command of the Browse Folder picker.
+    Picker {
+        /// What the picker asks for.
+        action: crate::browse::PickerAction,
+    },
+    /// A folder or several files dropped onto the window; the page cannot send this.
+    #[serde(skip_deserializing)]
+    PickerDrop {
+        /// Dropped paths.
+        paths: Vec<String>,
+    },
 }
 
 fn default_true_ipc() -> bool {
     true
+}
+
+/// The wallpaper being tried, pushed to `window.__frameReceiveTrial(...)`; `null` for none.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTrial {
+    /// Identifies this trial in [`UiRequest::TryKeep`] and [`UiRequest::TryGoBack`].
+    pub id: u64,
+    /// Wallpaper title.
+    pub title: String,
+    /// The Discover item's ID while it downloads; `None` once it plays.
+    pub downloading: Option<String>,
+    /// Seconds until the old wallpaper comes back by itself.
+    pub seconds_left: u64,
 }
 
 /// Complete state payload pushed from Rust to `window.__frameReceiveState(...)`.
@@ -491,7 +558,7 @@ pub struct UiStateSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiToast {
-    /// `"ok"`, `"info"`, or `"error"`.
+    /// `"ok"`, `"info"`, or `"error"`; on Linux also `"setup"`, an error about the GNOME extension.
     pub kind: String,
     /// Concise message text.
     pub message: String,
@@ -507,10 +574,14 @@ pub struct UiMonitorItem {
     pub label: String,
     /// Primary display flag.
     pub is_primary: bool,
-    /// Virtual desktop left X coordinate.
+    /// Virtual desktop left X coordinate (logical on Linux).
     pub x: i32,
-    /// Virtual desktop top Y coordinate.
+    /// Virtual desktop top Y coordinate (logical on Linux).
     pub y: i32,
+    /// Width in the same coordinates as `x`, for drawing the display map.
+    pub map_width: u32,
+    /// Height in the same coordinates as `y`.
+    pub map_height: u32,
     /// Physical width in pixels.
     pub width: u32,
     /// Physical height in pixels.
@@ -694,6 +765,8 @@ impl UiMusicSettingsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
+    /// Host operating system (`"windows"` or `"linux"`), used by the UI for platform wording.
+    pub platform: &'static str,
     /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
@@ -746,6 +819,8 @@ pub struct UiSettingsDto {
     pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
+    /// Web wallpapers may redirect to `https://` websites (read by the Linux web host only).
+    pub allow_web_redirects: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
@@ -777,6 +852,7 @@ pub struct UiSettingsDto {
 impl From<&AppSettings> for UiSettingsDto {
     fn from(s: &AppSettings) -> Self {
         Self {
+            platform: std::env::consts::OS,
             language: s.language.clone(),
             quality_preset: s.quality_preset.clone(),
             target_fps: s.target_fps,
@@ -803,6 +879,7 @@ impl From<&AppSettings> for UiSettingsDto {
             monitor_playlists: s.monitor_playlists.clone(),
             hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
+            allow_web_redirects: s.allow_web_redirects,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
             sync_windows_wallpaper: s.sync_windows_wallpaper,
@@ -846,6 +923,9 @@ pub fn build_library_items(
         let key = stable_wallpaper_key(&norm_key);
         let fallback_video = (entry.preview_path.is_none()
             && entry.wallpaper_type == WallpaperType::Video
+            // A single media file is its own folder; any other entry comes from `project.json`.
+            && (entry.entry_file == entry.dir
+                || is_inside_relative(entry.project.file.trim()))
             && entry.entry_file.is_file()
             && crate::protocol::is_video_preview_path(&entry.entry_file))
         .then_some(entry.entry_file.as_path());
@@ -904,13 +984,13 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
     match stamp {
         Some(v) => (
-            format!("https://frameui.localhost/preview/{key}?v={v}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb&v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?v={v}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb&v={v}"),
             is_animated,
         ),
         None => (
-            format!("https://frameui.localhost/preview/{key}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb"),
+            format!("{UI_ORIGIN}/preview/{key}"),
+            format!("{UI_ORIGIN}/preview/{key}?mode=thumb"),
             is_animated,
         ),
     }
@@ -977,6 +1057,8 @@ fn imported_path_to_ui(
         let preview_path = project
             .as_ref()
             .and_then(|p| p.preview.as_deref())
+            .map(str::trim)
+            .filter(|rel| is_inside_relative(rel))
             .map(|rel| path.join(rel))
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -991,6 +1073,7 @@ fn imported_path_to_ui(
                 }
                 project
                     .as_ref()
+                    .filter(|p| is_inside_relative(p.file.trim()))
                     .and_then(|p| p.resolve_entry_path(path).ok())
                     .filter(|p| p.is_file() && crate::protocol::is_video_preview_path(p))
                     .or_else(|| {
@@ -1048,7 +1131,7 @@ fn imported_path_to_ui(
                 .is_some_and(|p| p.general.supportsmultimedia),
             is_favorite: settings.is_favorite(path),
             is_imported: true,
-            is_deletable: is_managed_deletable_path(path),
+            is_deletable: is_managed_deletable_path(path, settings),
             tags: project.as_ref().map(|p| p.tags.clone()).unwrap_or_default(),
             content_rating: project.as_ref().and_then(|p| p.contentrating.clone()),
             description: None,
@@ -1134,7 +1217,7 @@ fn imported_path_to_ui(
         media_integration: false,
         is_favorite: settings.is_favorite(path),
         is_imported: true,
-        is_deletable: is_managed_deletable_path(path),
+        is_deletable: is_managed_deletable_path(path, settings),
         tags: Vec::new(),
         content_rating: Some("Everyone".to_string()),
         description: None,
@@ -1204,7 +1287,7 @@ fn wallpaper_entry_to_ui(
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),
         is_imported: false,
-        is_deletable: is_managed_deletable_path(&entry.dir),
+        is_deletable: is_managed_deletable_path(&entry.dir, settings),
         tags: entry.project.tags.clone(),
         content_rating: entry.project.contentrating.clone(),
         description,
@@ -1226,9 +1309,11 @@ fn wallpaper_entry_to_ui(
 
 /// Returns `true` strictly when `path` is a child inside `frame-rust`'s own managed
 /// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories,
-/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]).
+/// or a Workshop item in a copy kept outside Steam (see [`is_standalone_workshop_copy`]). A copy
+/// item must also be a real folder of the Workshop collection the app itself uses, and nothing in
+/// a folder or file the user added to the library.
 #[must_use]
-pub fn is_managed_deletable_path(path: &Path) -> bool {
+pub fn is_managed_deletable_path(path: &Path, settings: &AppSettings) -> bool {
     let Ok(canon_target) = std::fs::canonicalize(path) else {
         return false;
     };
@@ -1245,6 +1330,43 @@ pub fn is_managed_deletable_path(path: &Path) -> bool {
         }
     }
     is_standalone_workshop_copy(&canon_target)
+        // A link would only lose the link itself, and links are the user's own.
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && !touches_user_path(path, &canon_target, settings)
+        && canon_target
+            .parent()
+            .is_some_and(|content| is_app_workshop_dir(content, settings))
+}
+
+/// `true` if `path` is, holds or lies inside a folder or file the user added to the library.
+/// Letter case is ignored, which can only refuse more.
+fn touches_user_path(path: &Path, canon_target: &Path, settings: &AppSettings) -> bool {
+    let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let overlaps = |a: &Path, b: &Path| {
+        let (a, b) = (fold(a), fold(b));
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    settings
+        .extra_library_dirs
+        .iter()
+        .chain(&settings.imported_wallpapers)
+        .any(|added| {
+            // As written too: an added folder may reach the item through a link.
+            path.starts_with(added)
+                || std::fs::canonicalize(added).is_ok_and(|added| overlaps(canon_target, &added))
+        })
+}
+
+/// `true` if `content` is the Workshop collection of the Wallpaper Engine copy the assets setting
+/// points to, or the one [`detect_workshop_dir`] finds.
+fn is_app_workshop_dir(content: &Path, settings: &AppSettings) -> bool {
+    let is_content = |dir: PathBuf| std::fs::canonicalize(dir).is_ok_and(|d| d == content);
+    let assets = settings.we_assets_override.as_deref();
+    assets
+        // `<root>/steamapps/common/wallpaper_engine/assets`
+        .and_then(|a| a.ancestors().nth(3))
+        .is_some_and(|steamapps| is_content(steamapps.join("workshop/content/431960")))
+        || detect_workshop_dir(assets).is_some_and(is_content)
 }
 
 /// Returns `true` for `<root>/steamapps/workshop/content/431960/<id>` when `<root>` is a copy the
@@ -1269,7 +1391,20 @@ fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
         steamapps.join("libraryfolders.vdf"),
         steamapps.join("..").join("libraryfolder.vdf"),
     ];
-    !steam_markers.iter().any(|marker| marker.exists())
+    // A marker that cannot be checked counts as present.
+    if !steam_markers
+        .iter()
+        .all(|marker| matches!(marker.try_exists(), Ok(false)))
+    {
+        return false;
+    }
+    // Every installed game leaves an `appmanifest_<id>.acf` in its Steam library.
+    std::fs::read_dir(steamapps).is_ok_and(|entries| {
+        !entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("appmanifest_") && name.ends_with(".acf")
+        })
+    })
 }
 
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
@@ -1286,7 +1421,7 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
     let label = if stripped.is_empty() {
         key.to_string()
     } else {
-        stripped
+        readable_label(stripped)
     };
 
     let step = if raw_type == "slider" {
@@ -1347,6 +1482,33 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
     })
 }
 
+/// Left, top, width and height of a monitor in the one coordinate space that all monitors
+/// share: virtual screen pixels on Windows.
+#[cfg(not(target_os = "linux"))]
+fn desktop_rect(m: &MonitorInfo) -> (i32, i32, u32, u32) {
+    (
+        m.bounds.left,
+        m.bounds.top,
+        m.bounds.width(),
+        m.bounds.height(),
+    )
+}
+
+/// Left, top, width and height of a monitor in the desktop's logical coordinates, as GNOME
+/// reports them. On Linux [`MonitorInfo::bounds`] is the logical rectangle times the monitor's
+/// own scale, so bounds of differently scaled monitors do not share a coordinate space.
+#[cfg(target_os = "linux")]
+fn desktop_rect(m: &MonitorInfo) -> (i32, i32, u32, u32) {
+    let to_logical = 96.0 / f64::from(m.dpi_x.max(48));
+    let scaled = |v: f64| (v * to_logical).round();
+    (
+        scaled(f64::from(m.bounds.left)) as i32,
+        scaled(f64::from(m.bounds.top)) as i32,
+        scaled(f64::from(m.bounds.width())) as u32,
+        scaled(f64::from(m.bounds.height())) as u32,
+    )
+}
+
 /// Converts enumerated [`MonitorInfo`] structs into UI DTOs with saved assignments.
 #[must_use]
 pub fn build_monitor_items(monitors: &[MonitorInfo], settings: &AppSettings) -> Vec<UiMonitorItem> {
@@ -1359,6 +1521,7 @@ pub fn build_monitor_items(monitors: &[MonitorInfo], settings: &AppSettings) -> 
                 .map(|a| a.wallpaper_path.to_string_lossy().into_owned());
             let dpi_percent = ((m.dpi_x as f32 / 96.0) * 100.0).round().max(50.0) as u32;
             let number = (idx + 1).to_string();
+            let (x, y, map_width, map_height) = desktop_rect(m);
             UiMonitorItem {
                 device_name: m.device_name.clone(),
                 label: crate::i18n::tr_fmt(
@@ -1368,8 +1531,10 @@ pub fn build_monitor_items(monitors: &[MonitorInfo], settings: &AppSettings) -> 
                     &[("number", number.as_str())],
                 ),
                 is_primary: m.is_primary,
-                x: m.bounds.left,
-                y: m.bounds.top,
+                x,
+                y,
+                map_width,
+                map_height,
                 width: m.bounds.width(),
                 height: m.bounds.height(),
                 dpi_percent,
@@ -1377,6 +1542,19 @@ pub fn build_monitor_items(monitors: &[MonitorInfo], settings: &AppSettings) -> 
             }
         })
         .collect()
+}
+
+/// Wallpaper Engine stores its built-in property names as localization keys such as
+/// `ui_browse_properties_scheme_color`; shows those as words (`Scheme color`).
+fn readable_label(label: String) -> String {
+    let Some(words) = label.strip_prefix("ui_browse_properties_") else {
+        return label;
+    };
+    let mut words = words.replace('_', " ");
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
 }
 
 /// Strips inline HTML tags (`<h4>`, `<br>`, `<b>`, etc.) frequently embedded in WE `project.json` labels.
@@ -1455,6 +1633,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_and_entry_paths_cannot_leave_the_wallpaper_folder() {
+        let root =
+            std::env::temp_dir().join(format!("frame_rust_ui_escape_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("wallpaper");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["outside.jpg", "outside.mp4"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let absolute = |name: &str| root.join(name).to_string_lossy().into_owned();
+        for (preview, file) in [
+            ("../outside.jpg".to_string(), "../outside.mp4".to_string()),
+            (absolute("outside.jpg"), absolute("outside.mp4")),
+        ] {
+            let project = serde_json::json!({"type": "video", "preview": preview, "file": file});
+            std::fs::write(dir.join("project.json"), project.to_string()).unwrap();
+
+            let mut previews = HashMap::new();
+            let item =
+                imported_path_to_ui("wp", &dir, "wp", &mut previews, &AppSettings::default())
+                    .unwrap();
+            assert_eq!(item.preview_url, None, "{preview}");
+            assert!(previews.is_empty(), "{previews:?}");
+
+            let scan = LibraryScanResult {
+                entries: vec![
+                    WallpaperLibraryEntry::from_dir(
+                        &dir,
+                        frame_scene::WallpaperSource::CustomFolder,
+                    )
+                    .unwrap(),
+                ],
+                ..LibraryScanResult::default()
+            };
+            let (items, previews) = build_library_items(&scan, &AppSettings::default());
+            assert_eq!(items[0].preview_url, None, "{file}");
+            assert!(previews.is_empty(), "{previews:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shows_built_in_property_keys_as_words() {
+        let label = |text: &str| readable_label(text.to_string());
+        assert_eq!(label("ui_browse_properties_scheme_color"), "Scheme color");
+        assert_eq!(label("Wave Speed"), "Wave Speed");
+        assert_eq!(label("ui_browse_properties_"), "");
+    }
+
+    #[test]
     fn strips_we_html_property_labels_cleanly() {
         assert_eq!(
             strip_html_tags("<h4><br>Audio Visualizer</h4>"),
@@ -1490,6 +1718,9 @@ mod tests {
             serde_json::from_str(r#"{"cmd":"setDefaultMonitor","monitor_key":"\\\\.\\DISPLAY1"}"#)
                 .unwrap();
         assert!(matches!(req_mon, UiRequest::SetDefaultMonitor { .. }));
+
+        let arrange: UiRequest = serde_json::from_str(r#"{"cmd":"openDisplaySettings"}"#).unwrap();
+        assert!(matches!(arrange, UiRequest::OpenDisplaySettings));
 
         let lang: UiRequest =
             serde_json::from_str(r#"{"cmd":"setLanguage","language":"zh-CN"}"#).unwrap();
@@ -1558,41 +1789,255 @@ mod tests {
         assert!(a.starts_with("wp_"));
     }
 
+    /// A Wallpaper Engine copy under a fresh temporary folder, with the settings pointing at it.
+    fn workshop_copy(name: &str) -> (PathBuf, PathBuf, AppSettings) {
+        let root = std::env::temp_dir().join(format!("frame-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let content = root.join("steamapps/workshop/content/431960");
+        std::fs::create_dir_all(content.join("123456/materials")).unwrap();
+        let settings = AppSettings {
+            we_assets_override: Some(root.join("steamapps/common/wallpaper_engine/assets")),
+            ..AppSettings::default()
+        };
+        std::fs::create_dir_all(settings.we_assets_override.as_ref().unwrap()).unwrap();
+        (root, content, settings)
+    }
+
     #[test]
     fn only_standalone_workshop_copies_are_deletable() {
-        let root = std::env::temp_dir().join(format!("frame-ui-copy-{}", std::process::id()));
-        let content = root.join("steamapps/workshop/content/431960");
+        let (root, content, settings) = workshop_copy("copy");
         let item = content.join("123456");
-        std::fs::create_dir_all(item.join("materials")).unwrap();
         std::fs::create_dir_all(content.join("notes")).unwrap();
-        assert!(is_managed_deletable_path(&item));
-        assert!(!is_managed_deletable_path(&content));
-        assert!(!is_managed_deletable_path(&content.join("notes")));
-        assert!(!is_managed_deletable_path(&item.join("materials")));
+        std::fs::write(content.join("777"), "a file, not an item").unwrap();
+        assert!(is_managed_deletable_path(&item, &settings));
+        assert!(!is_managed_deletable_path(&root, &settings));
+        assert!(!is_managed_deletable_path(&content, &settings));
+        assert!(!is_managed_deletable_path(
+            &content.join("notes"),
+            &settings
+        ));
+        assert!(!is_managed_deletable_path(&content.join("777"), &settings));
+        assert!(!is_managed_deletable_path(
+            &item.join("materials"),
+            &settings
+        ));
+        assert!(!is_managed_deletable_path(&item.join(".."), &settings));
 
         for marker in [
             "libraryfolder.vdf",
             "steamapps/libraryfolders.vdf",
             "steamapps/workshop/appworkshop_431960.acf",
+            "steamapps/appmanifest_431960.acf",
         ] {
             std::fs::write(root.join(marker), "").unwrap();
-            assert!(!is_managed_deletable_path(&item), "{marker}");
+            assert!(!is_managed_deletable_path(&item, &settings), "{marker}");
             std::fs::remove_file(root.join(marker)).unwrap();
         }
+        // The same layout the app does not use as its own collection stays.
+        assert!(!is_managed_deletable_path(&item, &AppSettings::default()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
+    fn folders_the_user_added_are_never_deletable() {
+        let (root, content, settings) = workshop_copy("added");
+        let item = content.join("123456");
+        let upper = PathBuf::from(root.to_string_lossy().to_uppercase());
+        for added in [
+            root.clone(),
+            content.clone(),
+            item.clone(),
+            item.join("materials"),
+            content.join("123456/../123456"),
+        ] {
+            let mut linked = settings.clone();
+            linked.extra_library_dirs = vec![added.clone()];
+            assert!(!is_managed_deletable_path(&item, &linked), "{added:?}");
+            let mut imported = settings.clone();
+            imported.imported_wallpapers = vec![added.clone()];
+            assert!(!is_managed_deletable_path(&item, &imported), "{added:?}");
+        }
+        // A folder that differs only in case may be the same one on Windows.
+        if upper.exists() {
+            let mut cased = settings.clone();
+            cased.extra_library_dirs = vec![upper];
+            assert!(!is_managed_deletable_path(&item, &cased));
+        }
+        let mut elsewhere = settings.clone();
+        elsewhere.extra_library_dirs = vec![root.join("steamapps/common")];
+        assert!(is_managed_deletable_path(&item, &elsewhere));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_are_never_deletable_nor_followed() {
+        use std::os::unix::fs::symlink;
+        let (root, content, mut settings) = workshop_copy("links");
+        let item = content.join("123456");
+        let mine = root.join("mine");
+        std::fs::create_dir_all(mine.join("photos")).unwrap();
+        std::fs::write(mine.join("photos/keep.txt"), "keep").unwrap();
+
+        // An item that is a link to the user's folder, or to another item.
+        symlink(mine.join("photos"), content.join("2")).unwrap();
+        symlink(&item, content.join("3")).unwrap();
+        assert!(!is_managed_deletable_path(&content.join("2"), &settings));
+        assert!(!is_managed_deletable_path(&content.join("3"), &settings));
+        // A link in a folder the user added, pointing at a copy item.
+        symlink(&item, mine.join("favorite")).unwrap();
+        symlink(&content, mine.join("all")).unwrap();
+        assert!(!is_managed_deletable_path(
+            &mine.join("favorite"),
+            &settings
+        ));
+        settings.extra_library_dirs = vec![mine.clone()];
+        assert!(!is_managed_deletable_path(
+            &mine.join("all/123456"),
+            &settings
+        ));
+        settings.extra_library_dirs.clear();
+
+        // A link inside a deleted item goes away without what it points to.
+        symlink(mine.join("photos"), item.join("materials/linked")).unwrap();
+        assert!(is_managed_deletable_path(&item, &settings));
+        std::fs::remove_dir_all(&item).unwrap();
+        assert!(mine.join("photos/keep.txt").is_file());
+
+        // A copy whose collection is a link into a real Steam library.
+        let steam = root.join("real/steamapps/workshop/content/431960");
+        std::fs::create_dir_all(steam.join("9")).unwrap();
+        std::fs::write(root.join("real/libraryfolder.vdf"), "").unwrap();
+        std::fs::remove_dir_all(&content).unwrap();
+        symlink(&steam, &content).unwrap();
+        assert!(!is_managed_deletable_path(&content.join("9"), &settings));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn web_redirect_toggle_round_trips_from_request_to_settings_file_and_back() {
+        let request: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveSettings","target_fps":30,"master_volume":50,"muted":false,"pause_on_fullscreen":true,"pause_on_maximized":false,"pause_on_battery_saver":true,"high_perf_gpu":false,"allow_web_redirects":true,"extra_library_dirs":[]}"#,
+        )
+        .unwrap();
+        let UiRequest::SaveSettings {
+            allow_web_redirects,
+            ..
+        } = request
+        else {
+            panic!("not a saveSettings request");
+        };
+        assert_eq!(allow_web_redirects, Some(true));
+
+        let mut settings = AppSettings::default();
+        assert!(!UiSettingsDto::from(&settings).allow_web_redirects);
+        settings.allow_web_redirects = true;
+        let path = std::env::temp_dir().join(format!(
+            "frame-ui-redirect-setting-{}.json",
+            std::process::id()
+        ));
+        settings.save(&path).unwrap();
+        let loaded = AppSettings::load_or_default(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let dto = UiSettingsDto::from(&loaded);
+        assert!(dto.allow_web_redirects);
+        assert_eq!(
+            serde_json::to_value(dto).unwrap()["allowWebRedirects"],
+            true
+        );
+    }
+
+    #[test]
+    fn preview_urls_use_the_platform_origin() {
+        let (full, thumb, animated) = format_preview_urls("wp_1", Path::new("missing.gif"));
+        #[cfg(windows)]
+        assert_eq!(full, "https://frameui.localhost/preview/wp_1");
+        #[cfg(target_os = "linux")]
+        assert_eq!(full, "frameui://localhost/preview/wp_1");
+        assert_eq!(thumb, format!("{full}?mode=thumb"));
+        assert!(animated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_deletable_path_blocks_linux_system_paths() {
+        for path in ["/", "/etc", "/usr/bin", "/tmp/.."] {
+            assert!(
+                !is_managed_deletable_path(Path::new(path), &AppSettings::default()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn managed_deletable_path_blocks_system_and_traversal_paths() {
-        assert!(!is_managed_deletable_path(Path::new(r"C:\Windows")));
         assert!(!is_managed_deletable_path(
-            &crate::sources::external_downloads_dir()
+            Path::new(r"C:\Windows"),
+            &AppSettings::default()
         ));
         assert!(!is_managed_deletable_path(
-            &crate::catalog::catalog_install_root()
+            &crate::sources::external_downloads_dir(),
+            &AppSettings::default()
         ));
-        assert!(!is_managed_deletable_path(Path::new(
-            r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"
-        )));
+        assert!(!is_managed_deletable_path(
+            &crate::catalog::catalog_install_root(),
+            &AppSettings::default()
+        ));
+        assert!(!is_managed_deletable_path(
+            Path::new(r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"),
+            &AppSettings::default()
+        ));
+    }
+
+    /// A monitor as `frame-desktop-host` reports it on Linux: each logical edge times its own
+    /// scale.
+    #[cfg(target_os = "linux")]
+    fn scaled_monitor(name: &str, bounds: (i32, i32, i32, i32), dpi: u32) -> MonitorInfo {
+        let bounds = frame_desktop_host::PixelRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
+        MonitorInfo {
+            device_name: name.to_string(),
+            handle: 0,
+            bounds,
+            work_area: bounds,
+            dpi_x: dpi,
+            dpi_y: dpi,
+            is_primary: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_scales_are_mapped_where_the_desktop_puts_them() {
+        // eDP-1 1920x1200 at 125%, HDMI-1 at 100%, DP-1 rotated at 100%.
+        let laptop = [
+            scaled_monitor("eDP-1", (0, 859, 1920, 2059), 120),
+            scaled_monitor("HDMI-1", (1536, 687, 3456, 1767), 96),
+            scaled_monitor("DP-1", (3456, 0, 4536, 1920), 96),
+        ];
+        assert_eq!(
+            laptop.each_ref().map(desktop_rect),
+            [
+                (0, 687, 1536, 960),
+                (1536, 687, 1920, 1080),
+                (3456, 0, 1080, 1920)
+            ]
+        );
+        // 2880x1800 at 200%, 1920x1080 at 100%, rotated 3840x2160 at 150%.
+        let hidpi = [
+            scaled_monitor("eDP-1", (0, 360, 2880, 2160), 192),
+            scaled_monitor("HDMI-1", (1440, 0, 3360, 1080), 96),
+            scaled_monitor("DP-1", (5040, 0, 7200, 3840), 144),
+        ];
+        assert_eq!(
+            hidpi.each_ref().map(desktop_rect),
+            [
+                (0, 180, 1440, 900),
+                (1440, 0, 1920, 1080),
+                (3360, 0, 1440, 2560)
+            ]
+        );
+        let items = build_monitor_items(&laptop, &AppSettings::default());
+        assert_eq!((items[0].x, items[0].y), (0, 687));
+        assert_eq!((items[0].width, items[0].height), (1920, 1200));
     }
 }

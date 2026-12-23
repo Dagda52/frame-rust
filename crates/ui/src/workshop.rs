@@ -8,19 +8,24 @@
 //! automatically in `Installed`.
 
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 const STEAM_HOST: &str = "steamcommunity.com";
@@ -79,6 +84,10 @@ pub struct WorkshopQuery {
     /// When `true`, excludes items tagged `Anime` via Steam's `excludedtags[]` query parameter.
     #[serde(default)]
     pub hide_anime: bool,
+    /// Number the page chose for this request; the answer carries it back, so that an answer to an
+    /// old search is not taken for a new one.
+    #[serde(default)]
+    pub request: u64,
     /// 1-based page number.
     #[serde(default = "default_page")]
     pub page: u32,
@@ -141,14 +150,17 @@ pub struct WorkshopPageResult {
 }
 
 /// RAII wrapper around a WinHTTP `HINTERNET` (`*mut c_void`) handle.
+#[cfg(windows)]
 struct OwnedWinHttp(*mut c_void);
 
+#[cfg(windows)]
 impl OwnedWinHttp {
     fn new(ptr: *mut c_void) -> Option<Self> {
         if ptr.is_null() { None } else { Some(Self(ptr)) }
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedWinHttp {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -411,6 +423,7 @@ pub fn parse_published_file_details_json(
 
 /// Launches a validated `steam://` or `https://` URI using Win32 `ShellExecuteW` so the
 /// target application (Steam client or default browser) activates cleanly in the foreground.
+#[cfg(windows)]
 pub fn open_external_uri(uri: &str) -> Result<(), String> {
     let trimmed = uri.trim();
     if !(trimmed.starts_with("steam://") || trimmed.starts_with("https://")) {
@@ -436,6 +449,12 @@ pub fn open_external_uri(uri: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Launches a validated `steam://` or `https://` URI with `xdg-open` (no shell involved).
+#[cfg(target_os = "linux")]
+pub fn open_external_uri(uri: &str) -> Result<(), String> {
+    crate::linux::open::open_uri(uri)
 }
 
 /// Opens a Steam Workshop item directly in the user's installed Steam client via `steam://` URI
@@ -640,6 +659,45 @@ impl WorkshopFolderWatcher {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
+    use crate::linux::http::{self, HttpError};
+
+    let options = http::Options {
+        user_agent: concat!(
+            "frame-rust/",
+            env!("CARGO_PKG_VERSION"),
+            " (X11; Linux x86_64)"
+        ),
+        accept: None,
+        accept_on_redirect: false,
+        max_bytes: 4 * 1024 * 1024,
+        truncate: true,
+        redirects: Some(checked_redirect),
+    };
+    let mut body = Vec::with_capacity(128 * 1024);
+    http::get(host, path, &options, |chunk, _| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })
+    .map_err(|err| match err {
+        HttpError::Status(status) => format!("Steam Workshop returned HTTP {status}"),
+        other => format!("Failed to reach Steam Workshop: {other}"),
+    })?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Redirects may only stay on `https://steamcommunity.com`.
+#[cfg(target_os = "linux")]
+fn checked_redirect(url: &str) -> Result<(String, String), String> {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.strip_prefix(STEAM_HOST))
+        .filter(|path| path.starts_with('/'))
+        .map(|path| (STEAM_HOST.to_string(), path.to_string()))
+        .ok_or_else(|| format!("refusing redirect outside Steam Community: `{url}`"))
+}
+
+#[cfg(windows)]
 fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
     let ua = encode_wide(concat!(
         "frame-rust/",
@@ -1074,6 +1132,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1109,6 +1168,7 @@ mod tests {
     #[test]
     fn builds_encoded_workshop_browse_url() {
         let q = WorkshopQuery {
+            request: 0,
             sort: "trend".into(),
             search: "cyberpunk cat".into(),
             wallpaper_type: "Scene".into(),
@@ -1127,6 +1187,7 @@ mod tests {
         assert!(!url.contains("excludedtags"));
 
         let q_no_anime = WorkshopQuery {
+            request: 0,
             hide_anime: true,
             ..q
         };
@@ -1139,6 +1200,7 @@ mod tests {
     fn parses_escaped_steam_ssr_workshop_json() {
         let sample = r#"window.__SSR = "{\"eresult\":1,\"current_page\":1,\"total_pages\":50,\"total_count\":1500,\"results\":[{\"publishedfileid\":\"3085606089\",\"title\":\"Stray Feline\",\"short_description\":\"Cat in rain\",\"preview_url\":\"https://images.steamusercontent.com/ugc/1/2/\",\"file_size\":\"41943040\",\"subscriptions\":9500,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"2560 x 1440\",\"display_name\":\"2560 x 1440\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}]},{\"publishedfileid\":\"9999999999\",\"title\":\"Anime Test\",\"short_description\":\"Test\",\"preview_url\":\"\",\"file_size\":\"1000\",\"subscriptions\":10,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"Anime\",\"display_name\":\"Anime\"}]}]}";"#;
         let q = WorkshopQuery {
+            request: 0,
             sort: "trend".into(),
             search: String::new(),
             wallpaper_type: String::new(),
@@ -1219,6 +1281,7 @@ mod tests {
             required_tags: Vec::new(),
             hide_anime: false,
             page: 1,
+            request: 0,
         };
         let mut installed = BTreeSet::new();
         installed.insert("3493548690".to_string());

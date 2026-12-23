@@ -60,8 +60,16 @@ pub fn extract_wallpaper_archive_into(
         .and_then(|s| s.to_str())
         .unwrap_or("wallpaper");
     let slug = sanitize_slug(stem);
+    #[cfg(windows)]
     let hash = fnv1a_hash_str(&archive_path.to_string_lossy().to_ascii_lowercase());
-    let dest_dir = downloads_root.join(format!("import-{slug}-{hash:08x}"));
+    // Linux paths are case-sensitive bytes: `A.zip` and `a.zip`, or two names that differ
+    // only in invalid UTF-8, are different imports.
+    #[cfg(target_os = "linux")]
+    let hash = fnv1a_hash(archive_path.as_os_str().as_encoded_bytes());
+    let final_dir = downloads_root.join(format!("import-{slug}-{hash:08x}"));
+    // Unpacked beside its place: an archive that turns out to be damaged must not cost the user
+    // the wallpaper an earlier import of the same file made.
+    let dest_dir = downloads_root.join(format!(".import-{slug}-{hash:08x}.partial"));
 
     if dest_dir.exists() {
         let _ = fs::remove_dir_all(&dest_dir);
@@ -82,6 +90,12 @@ pub fn extract_wallpaper_archive_into(
     if let Err(e) = hoist_project_folder(&dest_dir) {
         let _ = fs::remove_dir_all(&dest_dir);
         return Err(format!("Failed to unpack the wallpaper folder: {e}"));
+    }
+
+    // The library skips a folder whose `project.json` cannot be read; one is written below.
+    let project = dest_dir.join("project.json");
+    if project.is_file() && frame_scene::WallpaperProject::load_from_dir(&dest_dir).is_err() {
+        let _ = fs::remove_file(project);
     }
 
     // Locate the primary wallpaper entry inside the extracted tree.
@@ -113,21 +127,38 @@ pub fn extract_wallpaper_archive_into(
             found.we_type,
             &found.rel_entry,
             preview_rel.as_deref(),
-        )?;
+        )
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&dest_dir);
+        })?;
+    }
+
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    if let Err(e) = fs::rename(&dest_dir, &final_dir) {
+        let _ = fs::remove_dir_all(&dest_dir);
+        return Err(format!("Failed to create `{}`: {e}", final_dir.display()));
     }
 
     Ok(ExtractedArchive {
-        wallpaper_dir: dest_dir,
+        wallpaper_dir: final_dir,
         title,
         kind_label: found.kind_label,
     })
 }
 
+#[cfg(windows)]
 fn downloads_root_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("frame-rust").join("downloads")
+}
+
+#[cfg(target_os = "linux")]
+fn downloads_root_dir() -> PathBuf {
+    crate::sources::external_downloads_dir()
 }
 
 /// Validates and normalizes an archive entry path, blocking Zip-Slip (`..`, drive letters, roots)
@@ -137,6 +168,13 @@ fn sanitize_archive_rel_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let normalized = raw.replace('\\', "/");
+    // `Component::Prefix` only exists on Windows, so reject drive letters explicitly.
+    #[cfg(target_os = "linux")]
+    if let [drive, b':', ..] = normalized.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return None;
+    }
     let mut out = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
@@ -356,11 +394,10 @@ fn detect_extracted_entry(root: &Path) -> Option<DetectedEntry> {
     // 4. Video / Image
     if let Some(rel) = files.iter().find(|p| {
         let low = p.to_ascii_lowercase();
-        [
-            ".mp4", ".mkv", ".webm", ".mov", ".avi", ".gif", ".png", ".jpg", ".jpeg", ".webp",
-        ]
-        .iter()
-        .any(|ext| low.ends_with(ext))
+        low.rsplit_once('.').is_some_and(|(_, ext)| {
+            frame_scene::VIDEO_EXTENSIONS.contains(&ext)
+                || matches!(ext, "gif" | "png" | "jpg" | "jpeg" | "webp")
+        })
     }) {
         return Some(DetectedEntry {
             we_type: "video",
@@ -504,9 +541,14 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn fnv1a_hash_str(s: &str) -> u32 {
+    fnv1a_hash(s.as_bytes())
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for b in s.as_bytes() {
+    for b in bytes {
         h ^= u32::from(*b);
         h = h.wrapping_mul(0x0100_0193);
     }
@@ -515,6 +557,7 @@ fn fnv1a_hash_str(s: &str) -> u32 {
 
 /// Renders an offscreen `640×360` preview PNG for an imported Live2D model using the
 /// companion `frame-tools.exe` binary (windowless). Returns `true` if `out_png` was created.
+#[cfg(windows)]
 fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -540,6 +583,26 @@ fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
     status.is_ok_and(|s| s.success()) && out_png.is_file()
 }
 
+#[cfg(target_os = "linux")]
+fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
+    let tools = crate::linux::process::resolve_worker_executable();
+    if !tools.is_file() {
+        return false;
+    }
+    let status = std::process::Command::new(tools)
+        .arg("render-live2d")
+        .arg(model3_path)
+        .arg("--out")
+        .arg(out_png)
+        .args(["--width", "640", "--height", "360", "--time", "0.5"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    status.is_ok_and(|s| s.success()) && out_png.is_file()
+}
+
+#[cfg(windows)]
 fn locate_frame_tools_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -655,6 +718,94 @@ mod tests {
         assert!(mixed.join("clip.mp4").is_file());
         assert!(mixed.join("inner").join("project.json").is_file());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_damaged_archive_keeps_what_an_earlier_import_unpacked() {
+        let tmp =
+            std::env::temp_dir().join(format!("frame-rust-archive-again-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("web.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        zw.start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"<html></html>").unwrap();
+        zw.finish().unwrap();
+        let downloads = tmp.join("downloads");
+        let first = extract_wallpaper_archive_into(&zip_path, &downloads).unwrap();
+        fs::write(first.wallpaper_dir.join("old.txt"), "old").unwrap();
+
+        let whole = fs::read(&zip_path).unwrap();
+        fs::write(&zip_path, &whole[..whole.len() / 2]).unwrap();
+        assert!(extract_wallpaper_archive_into(&zip_path, &downloads).is_err());
+        assert!(first.wallpaper_dir.join("index.html").is_file());
+
+        fs::write(&zip_path, &whole).unwrap();
+        let again = extract_wallpaper_archive_into(&zip_path, &downloads).unwrap();
+        assert_eq!(again.wallpaper_dir, first.wallpaper_dir);
+        assert!(!again.wallpaper_dir.join("old.txt").exists());
+        assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_broken_project_file_is_replaced_so_that_the_import_shows_up() {
+        let tmp =
+            std::env::temp_dir().join(format!("frame-rust-archive-project-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("clip.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, bytes) in [("project.json", &b"{nope"[..]), ("a.mp4", b"video")] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        let made = extract_wallpaper_archive_into(&zip_path, &tmp.join("downloads")).unwrap();
+        let project = frame_scene::WallpaperProject::load_from_dir(&made.wallpaper_dir).unwrap();
+        assert_eq!(project.file, "a.mp4");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn every_video_extension_is_accepted_everywhere() {
+        let tmp =
+            std::env::temp_dir().join(format!("frame-rust-video-ext-test-{}", std::process::id()));
+        let dialogs = [include_str!("window.rs"), include_str!("linux/window.rs")];
+        for ext in frame_scene::VIDEO_EXTENSIONS {
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            let clip = tmp.join(format!("clip.{ext}"));
+            fs::write(&clip, "x").unwrap();
+            assert!(
+                frame_scene::is_supported_media_wallpaper_file(&clip),
+                "{ext}"
+            );
+            let found = detect_extracted_entry(&tmp).expect(ext);
+            assert_eq!(found.we_type, "video", "{ext}");
+            let entry = frame_scene::WallpaperLibraryEntry::from_media_file(
+                &clip,
+                frame_scene::WallpaperSource::CustomFolder,
+            )
+            .expect(ext);
+            assert_eq!(entry.wallpaper_type, frame_scene::WallpaperType::Video);
+            let project = frame_scene::WallpaperProject {
+                file: format!("clip.{ext}"),
+                ..Default::default()
+            };
+            assert_eq!(
+                project.wallpaper_type(),
+                frame_scene::WallpaperType::Video,
+                "{ext}"
+            );
+            for dialog in dialogs {
+                assert_eq!(dialog.matches(&format!("*.{ext};")).count(), 2, "{ext}");
+            }
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

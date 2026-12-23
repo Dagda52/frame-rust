@@ -1,26 +1,32 @@
-//! Keyless, legal, free external wallpaper source clients powered by native Windows `WinHttp`:
+//! Keyless, legal, free external wallpaper source clients powered by native Windows `WinHttp`
+//! (`ureq` + rustls on Linux):
 //!
 //! 1. **Wallhaven** (`wallhaven.cc/api/v1`) — SFW 4K/8K/Ultrawide static wallpapers (keyless).
 //! 2. **NASA Live Loops** (`images-api.nasa.gov`) — Public Domain HD space/Earth/ISS MP4 video loops.
 //! 3. **Wikimedia Commons Loops** (`commons.wikimedia.org/w/api.php`) — CC0 / Public Domain / CC-BY
 //!    looped videos & timelapses with automatic author and license attribution.
 //! 4. **MotionBGs** (`motionbgs.com`) — free 4K animated live wallpapers (MP4), scraped from HTML.
-//! 5. **Wallsflow** (`wallsflow.com`) — free live wallpapers (MP4), scraped from HTML.
+//! 5. **Wallsflow** (`wallsflow.com`) — live wallpaper listing, scraped from HTML. Browse only: the
+//!    `data-video-src` of a card is a short preview, the full file is handed out only on the site's own
+//!    pages, and `robots.txt` disallows its search (`do=search`).
 //!
 //! Downloads are stored cleanly under `%LOCALAPPDATA%\frame-rust\downloads\<source>-<id>\` with a
 //! valid `project.json` + `preview.jpg` so they behave identically to installed wallpapers.
 //! Scraped sources are for personal use only: respect each site's terms and do not redistribute.
 
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
@@ -30,6 +36,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
 };
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 const USER_AGENT: &str = concat!(
@@ -58,6 +65,10 @@ pub struct ExternalSourceQuery {
     /// When `true`, hides the Anime category on Wallhaven.
     #[serde(default)]
     pub hide_anime: bool,
+    /// Number the page chose for this request; the answer carries it back, so that an answer to an
+    /// old search is not taken for a new one.
+    #[serde(default)]
+    pub request: u64,
     /// 1-based page number.
     #[serde(default = "default_page")]
     pub page: u32,
@@ -135,14 +146,27 @@ pub struct ExternalSourcePageResult {
     pub items: Vec<ExternalWallpaperItem>,
     /// Optional error message if the request failed.
     pub error: Option<String>,
+    /// [`ExternalSourceQuery::request`] of the query this answers.
+    pub request: u64,
 }
 
 /// Base directory storing wallpapers downloaded from free keyless external sources.
 #[must_use]
+#[cfg(windows)]
 pub fn external_downloads_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("downloads")
+}
+
+/// Base directory storing wallpapers downloaded from free keyless external sources.
+///
+/// Linux sibling: the XDG base directory.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn external_downloads_dir() -> PathBuf {
+    let base = frame_scene::linux_paths::data_home().unwrap_or_else(std::env::temp_dir);
     base.join("frame-rust").join("downloads")
 }
 
@@ -163,9 +187,10 @@ pub fn fetch_external_source_page(
         other => Err(format!("Unsupported external source `{other}`")),
     };
 
-    match res {
+    let mut result = match res {
         Ok(ok) => ok,
         Err(err) => ExternalSourcePageResult {
+            request: 0,
             source,
             page,
             total_pages: 1,
@@ -173,7 +198,9 @@ pub fn fetch_external_source_page(
             items: Vec::new(),
             error: Some(err),
         },
-    }
+    };
+    result.request = query.request;
+    result
 }
 
 /// Downloads an external free wallpaper into `%LOCALAPPDATA%\frame-rust\downloads\<slug>\`,
@@ -185,18 +212,37 @@ pub fn download_external_wallpaper(item: &ExternalWallpaperItem) -> Result<PathB
 /// Same as [`download_external_wallpaper`], streaming live byte-level progress callbacks for UI animation.
 pub fn download_external_wallpaper_with_progress<F>(
     item: &ExternalWallpaperItem,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ExternalDownloadProgress),
+{
+    let cancel = AtomicBool::new(false);
+    download_external_wallpaper_into(&external_downloads_dir(), item, &cancel, on_progress)
+}
+
+/// Same as [`download_external_wallpaper_with_progress`], into a folder under `root`. Setting
+/// `cancel` ends the download with an error.
+pub fn download_external_wallpaper_into<F>(
+    root: &Path,
+    item: &ExternalWallpaperItem,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(ExternalDownloadProgress),
 {
+    if item.source == "wallsflow" {
+        return Err("Wallsflow wallpapers are downloaded on wallsflow.com".to_string());
+    }
     let slug = sanitize_folder_slug(&item.id);
     if slug.is_empty() {
         return Err("Invalid external wallpaper identifier".to_string());
     }
-    let dir = external_downloads_dir().join(&slug);
+    let dir = root.join(&slug);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create download folder `{}`: {e}", dir.display()))?;
+    let _empty_folder = EmptyFolderGuard(dir.clone());
 
     on_progress(ExternalDownloadProgress {
         id: item.id.clone(),
@@ -218,6 +264,7 @@ where
     };
 
     validate_allowed_download_url(&media_url)?;
+    check_cancelled(cancel)?;
     let ext = infer_media_extension(&media_url, &item.wallpaper_type);
     let media_filename = format!("wallpaper.{ext}");
     let media_path = dir.join(&media_filename);
@@ -232,6 +279,7 @@ where
             &media_url,
             &tmp_path,
             MAX_WALLPAPER_DOWNLOAD_BYTES,
+            cancel,
             |downloaded, header_total| {
                 let total = if header_total > 0 {
                     header_total
@@ -266,6 +314,15 @@ where
         if media_path.exists() {
             let _ = fs::remove_file(&media_path);
         }
+        // A scraped link can start answering with an error or challenge page and a 200 status.
+        if item.source == "motionbgs" && !is_video_file(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("The server did not send a video file".to_string());
+        }
+        if !is_media_file(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("The server did not send a picture or video".to_string());
+        }
         fs::rename(&tmp_path, &media_path).map_err(|e| format!("Failed to save download: {e}"))?;
     }
 
@@ -287,7 +344,9 @@ where
         let p_path = dir.join(&p_name);
         if !p_path.is_file() {
             let tmp = dir.join(format!("{p_name}.tmp"));
-            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024).is_ok() {
+            if download_url_to_file(&item.preview_url, &tmp, 16 * 1024 * 1024, cancel).is_ok()
+                && is_media_file(&tmp)
+            {
                 let _ = fs::rename(&tmp, &p_path);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -320,6 +379,7 @@ where
         desc_parts.push(format!("Source: {}", item.source_url.trim()));
     }
 
+    check_cancelled(cancel)?;
     let project_json = serde_json::json!({
         "title": item.title,
         "type": "video",
@@ -336,6 +396,37 @@ where
         .map_err(|e| format!("Failed to write project.json: {e}"))?;
 
     Ok(dir)
+}
+
+/// Removes a download folder that is still empty when the download ends.
+pub(crate) struct EmptyFolderGuard(pub(crate) PathBuf);
+
+impl Drop for EmptyFolderGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Whether the file can be a picture or video: not empty and not the start of a web page or JSON,
+/// which a server or sign-in portal can send with a 200 status.
+fn is_media_file(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head))
+        .is_ok()
+        && head
+            .trim_ascii_start()
+            .first()
+            .is_some_and(|b| !matches!(b, b'<' | b'{'))
+}
+
+/// Whether the file starts like an MP4 (`ftyp` box) or a WebM (EBML header).
+fn is_video_file(path: &Path) -> bool {
+    let mut head = [0u8; 12];
+    fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && (&head[4..8] == b"ftyp" || head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]))
 }
 
 // ── Provider 1: Wallhaven API v1 (Keyless SFW) ───────────────────────────────
@@ -451,6 +542,7 @@ fn parse_wallhaven_response(
     }
 
     Ok(ExternalSourcePageResult {
+        request: 0,
         source: "wallhaven".to_string(),
         page,
         total_pages,
@@ -581,6 +673,7 @@ fn parse_nasa_response(
     }
 
     Ok(ExternalSourcePageResult {
+        request: 0,
         source: "nasa".to_string(),
         page,
         total_pages,
@@ -690,6 +783,7 @@ fn parse_wikimedia_response(
         .and_then(Value::as_object);
     let Some(pages) = pages_obj else {
         return Ok(ExternalSourcePageResult {
+            request: 0,
             source: "wikimedia".to_string(),
             page,
             total_pages: page,
@@ -799,6 +893,7 @@ fn parse_wikimedia_response(
     let total_count = items.len() as u64;
 
     Ok(ExternalSourcePageResult {
+        request: 0,
         source: "wikimedia".to_string(),
         page,
         total_pages,
@@ -850,7 +945,7 @@ fn fetch_motionbgs_page(
         let Some(base) = base else {
             return Ok(empty_external_page("motionbgs", page));
         };
-        let path = format!("{base}{page}/");
+        let path = page_path(&base, page);
         html = String::from_utf8_lossy(&http_get_bytes(MOTIONBGS_HOST, &path, MAX_JSON_BYTES)?)
             .into_owned();
         total_pages = total_pages.max(pagination_max_page(&html, &base));
@@ -890,6 +985,7 @@ fn parse_motionbgs_html(
         }
         let preview_url = html_attr(block, "src")
             .map(|src| absolute_https_url(MOTIONBGS_BASE, &src))
+            .filter(|url| validate_allowed_download_url(url).is_ok())
             .unwrap_or_default();
         let resolution = html_class_text(block, "frm")
             .map(|raw| strip_html_basic(&raw))
@@ -909,7 +1005,7 @@ fn parse_motionbgs_html(
             id,
             source: "motionbgs".to_string(),
             title,
-            description: "Free animated live wallpaper from MotionBGs.".to_string(),
+            description: "Animated live wallpaper from MotionBGs. It belongs to its creator and may not be free to reuse.".to_string(),
             preview_url,
             download_url: source_url.clone(),
             source_url,
@@ -923,6 +1019,7 @@ fn parse_motionbgs_html(
     }
 
     Ok(ExternalSourcePageResult {
+        request: 0,
         source: "motionbgs".to_string(),
         page,
         total_pages,
@@ -941,36 +1038,26 @@ fn fetch_wallsflow_page(
     installed_ids: &BTreeSet<String>,
 ) -> Result<ExternalSourcePageResult, String> {
     let page = query.page.max(1);
-    let search = query.search.trim();
 
-    if !search.is_empty() {
-        if page > 1 {
-            return Err("Wallsflow search pagination requires a Wallsflow account".to_string());
-        }
-        let path = format!(
-            "/index.php?do=search&subaction=search&story={}",
-            url_encode_component(search)
-        );
-        let html = String::from_utf8_lossy(&http_get_bytes(WALLSFLOW_HOST, &path, MAX_JSON_BYTES)?)
-            .into_owned();
-        return parse_wallsflow_html(&html, installed_ids, 1, 1);
-    }
-
-    // Category browsing paginates anonymously (`/live-wallpapers/page/N/`),
-    // unlike search, which asks for a login beyond page 1.
-    let listing = "/live-wallpapers/";
-    let first_html =
-        String::from_utf8_lossy(&http_get_bytes(WALLSFLOW_HOST, listing, MAX_JSON_BYTES)?)
-            .into_owned();
-    let base = pagination_base(&first_html).unwrap_or_else(|| "/live-wallpapers/page/".to_string());
-    let total_pages = pagination_max_page(&first_html, &base).max(1);
-    if page == 1 {
-        return parse_wallsflow_html(&first_html, installed_ids, 1, total_pages);
-    }
-    let path = format!("{base}{page}/");
+    // Category browsing paginates anonymously (`/live-wallpapers/page/N/`). Each page links the
+    // last one, so any page is one request.
+    let path = wallsflow_listing_path(page);
     let html = String::from_utf8_lossy(&http_get_bytes(WALLSFLOW_HOST, &path, MAX_JSON_BYTES)?)
         .into_owned();
+    let total_pages = pagination_max_page(&html, WALLSFLOW_PAGES).max(page);
     parse_wallsflow_html(&html, installed_ids, page, total_pages)
+}
+
+/// Path prefix of the numbered pages of the Wallsflow live wallpaper listing.
+const WALLSFLOW_PAGES: &str = "/live-wallpapers/page/";
+
+/// Path of listing page `page`; page 1 has no number.
+fn wallsflow_listing_path(page: u32) -> String {
+    if page <= 1 {
+        "/live-wallpapers/".to_string()
+    } else {
+        page_path(WALLSFLOW_PAGES, page)
+    }
 }
 
 fn parse_wallsflow_html(
@@ -991,15 +1078,19 @@ fn parse_wallsflow_html(
         let block = &html[start..end];
         cursor = end;
 
-        let Some(video_url) = html_attr(block, "data-video-src") else {
-            continue;
-        };
-        if !seen.insert(video_url.clone()) {
+        // Live wallpaper cards only.
+        if html_attr(block, "data-video-src").is_none() {
             continue;
         }
         let Some(source_url) = html_attr(block, "href") else {
             continue;
         };
+        if !(source_url.starts_with("https://wallsflow.com/")
+            || source_url.starts_with("https://www.wallsflow.com/"))
+            || !seen.insert(source_url.clone())
+        {
+            continue;
+        }
         let title = if let Some(h) = block.find("<h2") {
             block[h..]
                 .find("</h2>")
@@ -1013,6 +1104,7 @@ fn parse_wallsflow_html(
         }
         let preview_url = html_first_tag(block, "img")
             .and_then(|tag| html_attr(tag, "src"))
+            .filter(|url| validate_allowed_download_url(url).is_ok())
             .unwrap_or_default();
         let item_id = wallsflow_item_id(&source_url);
         let id = format!("wf-{item_id}");
@@ -1021,9 +1113,10 @@ fn parse_wallsflow_html(
             id,
             source: "wallsflow".to_string(),
             title,
-            description: "Free live wallpaper from Wallsflow.".to_string(),
+            description: "Live wallpaper from Wallsflow. It belongs to its creator and may not be free to reuse.".to_string(),
             preview_url,
-            download_url: video_url,
+            // Nothing to fetch: the UI opens `source_url` instead.
+            download_url: String::new(),
             source_url,
             author: "Wallsflow Community".to_string(),
             license: "Personal Use (Wallsflow)".to_string(),
@@ -1035,6 +1128,7 @@ fn parse_wallsflow_html(
     }
 
     Ok(ExternalSourcePageResult {
+        request: 0,
         source: "wallsflow".to_string(),
         page,
         total_pages,
@@ -1201,25 +1295,45 @@ fn href_path(href: &str) -> String {
     href.to_string()
 }
 
-/// Derives the pagination prefix (`/`, `/tag:anime/`, `/live-wallpapers/page/`)
-/// from the first page-2 link on a listing page.
+/// Derives the pagination prefix (`/`, `/tag:anime/`, `/live-wallpapers/page/`, or
+/// `/search?q=ocean&page=` for MotionBGs searches) from the first page-2 link on a listing page.
 fn pagination_base(html: &str) -> Option<String> {
     for href in anchor_href_paths(html) {
         if let Some(base) = href.strip_suffix("/2/") {
             return Some(format!("{base}/"));
         }
+        if let Some(base) = href.strip_suffix("page=2") {
+            return Some(format!("{base}page="));
+        }
     }
     None
+}
+
+/// Path of page `page` under a [`pagination_base`] prefix.
+fn page_path(base: &str, page: u32) -> String {
+    if base.ends_with('=') {
+        format!("{base}{page}")
+    } else {
+        format!("{base}{page}/")
+    }
 }
 
 /// Highest page number linked under `base`.
 fn pagination_max_page(html: &str, base: &str) -> u32 {
     let mut max = 1;
     for href in anchor_href_paths(html) {
-        if let Some(rest) = href.strip_prefix(base)
-            && let Some(digits) = rest.strip_suffix('/')
-            && !digits.is_empty()
-            && digits.chars().all(|c| c.is_ascii_digit())
+        let Some(rest) = href.strip_prefix(base) else {
+            continue;
+        };
+        let digits = if base.ends_with('=') {
+            rest
+        } else {
+            let Some(digits) = rest.strip_suffix('/') else {
+                continue;
+            };
+            digits
+        };
+        if digits.chars().all(|c| c.is_ascii_digit())
             && let Ok(n) = digits.parse::<u32>()
         {
             max = max.max(n);
@@ -1230,6 +1344,7 @@ fn pagination_max_page(html: &str, base: &str) -> u32 {
 
 fn empty_external_page(source: &str, page: u32) -> ExternalSourcePageResult {
     ExternalSourcePageResult {
+        request: 0,
         source: source.to_string(),
         page,
         total_pages: page.saturating_sub(1).max(1),
@@ -1241,8 +1356,10 @@ fn empty_external_page(source: &str, page: u32) -> ExternalSourcePageResult {
 
 // ── Native Windows WinHttp Transport (RAII, Zero Extra Crates) ───────────────
 
+#[cfg(windows)]
 struct WinHttpHandle(*mut c_void);
 
+#[cfg(windows)]
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1263,14 +1380,28 @@ fn http_get_bytes(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn download_url_to_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
-    download_url_to_file_with_progress(url, dest, max_bytes, |_, _| {})
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("Download cancelled".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn download_url_to_file(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    download_url_to_file_with_progress(url, dest, max_bytes, cancel, |_, _| {})
 }
 
 fn download_url_to_file_with_progress<P>(
     url: &str,
     dest: &Path,
     max_bytes: usize,
+    cancel: &AtomicBool,
     mut on_progress: P,
 ) -> Result<(), String>
 where
@@ -1282,6 +1413,7 @@ where
         .map_err(|e| format!("Failed to create `{}`: {e}", dest.display()))?;
     let mut downloaded: u64 = 0;
     http_get_stream(&host, &path, max_bytes, |chunk, total_bytes| {
+        check_cancelled(cancel)?;
         file.write_all(chunk)
             .map_err(|e| format!("Failed writing download chunk: {e}"))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -1304,6 +1436,49 @@ where
     http_get_stream_with_redirect(host, path, max_bytes, true, &mut on_chunk)
 }
 
+#[cfg(target_os = "linux")]
+fn http_get_stream_with_redirect<F>(
+    host: &str,
+    path: &str,
+    max_bytes: usize,
+    allow_redirects: bool,
+    on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64) -> Result<(), String>,
+{
+    use crate::linux::http::{self, HttpError};
+
+    let options = http::Options {
+        user_agent: USER_AGENT,
+        accept: Some("application/json, */*"),
+        accept_on_redirect: true,
+        max_bytes,
+        truncate: false,
+        redirects: allow_redirects.then_some(checked_redirect as http::RedirectCheck),
+    };
+    http::get(host, &path.replace(' ', "%20"), &options, on_chunk).map_err(|err| match err {
+        HttpError::Status(429) => {
+            format!("{host} rate limit reached (HTTP 429). Please wait a few seconds and retry.")
+        }
+        HttpError::Status(status) => format!("{host} returned HTTP {status}"),
+        HttpError::TooLarge => format!(
+            "Download exceeded safety limit ({} MB)",
+            max_bytes / (1024 * 1024)
+        ),
+        HttpError::Transport(e) => format!("HTTP request to {host} failed: {e}"),
+        other => other.to_string(),
+    })
+}
+
+/// Holds every redirect hop to the same HTTPS host allow-list as the original URL.
+#[cfg(target_os = "linux")]
+fn checked_redirect(url: &str) -> Result<(String, String), String> {
+    validate_allowed_download_url(url)?;
+    split_https_url(url)
+}
+
+#[cfg(windows)]
 fn http_get_stream_with_redirect<F>(
     host: &str,
     path: &str,
@@ -1343,6 +1518,7 @@ where
     }
 }
 
+#[cfg(windows)]
 fn http_get_stream_once<F>(
     host: &str,
     path: &str,
@@ -1528,7 +1704,6 @@ pub fn validate_allowed_download_url(url: &str) -> Result<(), String> {
             | "wallsflow.com"
             | "www.wallsflow.com"
             | "cloud.wallsflow.com"
-            | "play.wallsflow.com"
     );
     if !allowed {
         return Err(format!("Untrusted download host `{host}` blocked"));
@@ -1551,6 +1726,7 @@ fn split_https_url(url: &str) -> Result<(String, String), String> {
     Ok((host.to_string(), path.replace(' ', "%20")))
 }
 
+#[cfg(windows)]
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1681,14 +1857,36 @@ mod tests {
         );
         assert!(validate_allowed_download_url("https://motionbgs.com/dl/4k/128").is_ok());
         assert!(
-            validate_allowed_download_url("https://play.wallsflow.com/files/2025-06/loop.mp4")
-                .is_ok()
-        );
-        assert!(
             validate_allowed_download_url("https://cloud.wallsflow.com/posts/thumb.webp").is_ok()
         );
         assert!(validate_allowed_download_url("http://w.wallhaven.cc/full/9d/a.jpg").is_err());
         assert!(validate_allowed_download_url("https://evil.example.com/payload.exe").is_err());
+    }
+
+    #[test]
+    fn a_cancelled_download_saves_nothing() {
+        let root = std::env::temp_dir().join(format!("frame-cancel-{}", std::process::id()));
+        let item = ExternalWallpaperItem {
+            id: "wh-test".into(),
+            source: "wallhaven".into(),
+            title: String::new(),
+            description: String::new(),
+            preview_url: String::new(),
+            download_url: "https://w.wallhaven.cc/full/te/wallhaven-test.jpg".into(),
+            source_url: String::new(),
+            author: String::new(),
+            license: String::new(),
+            wallpaper_type: "Image".into(),
+            resolution: None,
+            file_size_bytes: 0,
+            tags: Vec::new(),
+            installed: false,
+        };
+        let cancel = AtomicBool::new(true);
+        let result = download_external_wallpaper_into(&root, &item, &cancel, |_| {});
+        assert_eq!(result, Err("Download cancelled".to_string()));
+        assert!(!root.join("wh-test/wallpaper.jpg").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1719,6 +1917,26 @@ mod tests {
     }
 
     #[test]
+    fn a_later_wallsflow_page_is_one_request_that_knows_the_page_count() {
+        assert_eq!(wallsflow_listing_path(1), "/live-wallpapers/");
+        assert_eq!(wallsflow_listing_path(3), "/live-wallpapers/page/3/");
+        // As on page 3: the links to the pages around it, and to the last one.
+        let html = r#"<a href="https://wallsflow.com/live-wallpapers/page/2/">2</a>
+            <a href="https://wallsflow.com/live-wallpapers/page/4/">4</a>
+            <a href="https://wallsflow.com/live-wallpapers/page/147/">147</a>"#;
+        assert_eq!(pagination_max_page(html, WALLSFLOW_PAGES), 147);
+    }
+
+    #[test]
+    fn an_answer_carries_the_number_of_its_request() {
+        let query: ExternalSourceQuery =
+            serde_json::from_str(r#"{"source":"nowhere","request":7}"#).expect("query");
+        let answer = fetch_external_source_page(&query, &BTreeSet::new());
+        assert!(answer.error.is_some());
+        assert_eq!(answer.request, 7);
+    }
+
+    #[test]
     fn parses_wallsflow_html_cards() {
         let html = r#"<article class="story relative group" data-video-src="https://play.wallsflow.com/files/2026-11/demo.mp4">
   <div class="relative overflow-hidden">
@@ -1739,10 +1957,9 @@ mod tests {
             item.preview_url,
             "https://cloud.wallsflow.com/posts/2026-11/thumbs/demo.webp"
         );
-        assert_eq!(
-            item.download_url,
-            "https://play.wallsflow.com/files/2026-11/demo.mp4"
-        );
+        // The card's `data-video-src` is a preview clip and must not become the download.
+        assert!(item.download_url.is_empty());
+        assert!(download_external_wallpaper(item).is_err());
         assert_eq!(
             item.source_url,
             "https://wallsflow.com/live-wallpapers/space/1825-demo-wallpaper.html"
@@ -1761,6 +1978,54 @@ mod tests {
         assert_eq!(pagination_base(html).as_deref(), Some("/tag:naruto-art/"));
         assert_eq!(pagination_max_page(html, "/tag:naruto-art/"), 7);
         assert_eq!(pagination_max_page(html, "/live-wallpapers/page/"), 147);
+    }
+
+    #[test]
+    fn a_web_page_or_an_empty_answer_is_not_a_wallpaper() {
+        let dir = std::env::temp_dir().join(format!("frame-ui-media-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a");
+        for (bytes, media) in [
+            (&b""[..], false),
+            (&b"  \r\n<!DOCTYPE html><html>"[..], false),
+            (&b"{\"error\":1}"[..], false),
+            (&b"\xFF\xD8\xFF\xE0"[..], true),
+            (&b"OggS\0"[..], true),
+            (&b"\0\0\0\x18ftypmp42"[..], true),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(is_media_file(&path), media, "{bytes:?}");
+        }
+        drop(EmptyFolderGuard(dir.clone()));
+        assert!(path.is_file());
+        fs::remove_file(&path).unwrap();
+        drop(EmptyFolderGuard(dir.clone()));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn tells_a_video_download_from_an_error_page() {
+        let path = std::env::temp_dir().join(format!("frame-ui-magic-{}", std::process::id()));
+        for (bytes, video) in [
+            (&b"\0\0\0\x18ftypmp42\0\0"[..], true),
+            (&b"\x1A\x45\xDF\xA3\0\0\0\0\0\0\0\0"[..], true),
+            (&b"<!DOCTYPE html><html>"[..], false),
+            (&b"ftyp"[..], false),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(is_video_file(&path), video, "{bytes:?}");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn follows_motionbgs_search_pagination() {
+        let html = r#"<section class=pag><a href=/search?q=ocean&page=2> Next </a></section>"#;
+        let base = pagination_base(html).unwrap();
+        assert_eq!(base, "/search?q=ocean&page=");
+        assert_eq!(pagination_max_page(html, &base), 2);
+        assert_eq!(page_path(&base, 3), "/search?q=ocean&page=3");
+        assert_eq!(page_path("/tag:anime/", 3), "/tag:anime/3/");
     }
 
     #[test]

@@ -31,9 +31,11 @@
 1. Download **`frame-rust-*-win64-setup.msi`** (installer) or **`frame-rust-*-win64-portable.zip`** from **[GitHub Releases](https://github.com/aliumutidiz/frame-rust/releases/latest)**.
 2. Run **`frame-rust.exe`** — hardware-accelerated video (`libmpv-2.dll`, LGPL-2.1) is bundled.
 
+**Linux** (experimental): see the [Linux user guide](docs/linux/USER_GUIDE.md).
+
 | Content Type | Wallpaper Engine / Steam Required? |
 | --- | --- |
-| **Video, Image, GIF, Web, Live2D (`.model3.json` / `.zip` / `.7z`), App (`.exe`), Free Sources** (Wallhaven, NASA, Wikimedia, MotionBGs, Wallsflow) | **No** — works standalone out of the box |
+| **Video, Image, GIF, Web, Live2D (`.model3.json` / `.zip` / `.7z`), App (`.exe`), Free Sources** (Wallhaven, NASA, Wikimedia, MotionBGs; Wallsflow browse only) | **No** — works standalone out of the box |
 | **YouTube URL Import & Stream** | **Optional external `yt-dlp`** — not bundled; install separately (e.g. `winget install yt-dlp.yt-dlp`) or set `FRAME_YTDLP_PATH`. Supports zero-disk direct streaming (long videos & livestreams, via `libmpv-2.dll`) and local download & save (optional `ffmpeg` for HD/4K audio merging) |
 | **Wallpaper Engine Scene (`.pkg` / `scene.json`) & Steam Workshop** | **Yes** — requires Wallpaper Engine installed on Steam (stock shaders and subscribed items are loaded from your local Steam install at runtime) |
 

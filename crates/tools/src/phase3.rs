@@ -1,5 +1,7 @@
 //! Phase 3 CLI subcommands: `run-web` (multi-monitor WebView2 wallpaper host)
 //! and `test-web-shim` (live WebView2 + WE JS API verification on synthetic 24H2 host).
+//!
+//! On Linux the views are WebKitGTK windows (see `frame_web`), and waiting runs the GLib loop.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +16,7 @@ use frame_audio::{
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
-    enable_per_monitor_dpi_awareness,
+    WallpaperWindow, enable_per_monitor_dpi_awareness,
 };
 use frame_scene::WallpaperType;
 use frame_web::{
@@ -22,10 +24,16 @@ use frame_web::{
     WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input,
 };
 
+use crate::audio_owner::AudioOwner;
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
 
 /// `frame-tools run-web <web-dir-or-html> [options]`
 pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
+    // SAFETY: a worker runs one command and has started no thread yet.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        frame_web::isolate_audio_streams();
+    }
     let input = args
         .first()
         .filter(|a| !a.starts_with("--"))
@@ -120,7 +128,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         start_hidden: ready_event.is_some(),
         span_all_monitors: span_all,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::host_error(e, parse_str_flag(flag_args, "--monitor")))?;
 
     let muted = has_flag(flag_args, "--mute") || synthetic;
     let render_scale_percent = saved_settings.render_scale_percent;
@@ -130,6 +138,10 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let css_filter = display_ov.to_css_filter();
     let css_transform = display_ov.to_css_transform();
     let mut views: HashMap<String, WebWallpaperView> = HashMap::new();
+    let mut audio_owner = AudioOwner::default();
+    let audible = audio_owner
+        .update(host.windows(), |_| true, |_| false)
+        .map(str::to_string);
     for win in host.windows() {
         let cfg = WebWallpaperConfig {
             root_dir: root_dir.clone(),
@@ -140,14 +152,14 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             language: "en-us".to_string(),
             project: project.clone(),
             devtools,
-            muted,
+            muted: muted || audible.as_deref() != Some(&win.monitor().device_name),
             render_scale_percent,
             high_perf_gpu,
             dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
             css_filter: css_filter.clone(),
             css_transform: css_transform.clone(),
         };
-        let view = WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
+        let view = build_view(&host, win, cfg).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
     }
 
@@ -163,6 +175,14 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         host.embed_target().mode,
     );
 
+    // The retiring worker leaves on the ready signal, so do not send it for a blank window.
+    #[cfg(target_os = "linux")]
+    if let Some(ev) = ready_event.as_deref() {
+        wait_until_presented(&host, &mut views, &stop);
+        host.reveal_windows();
+        frame_desktop_host::signal_named_event(ev);
+    }
+    #[cfg(windows)]
     if let Some(ev) = ready_event.as_deref() {
         // Wait for WebView2 to finish DOM load + first compositor paint before revealing the
         // hidden HWND and signaling readiness so switching/flipping Web wallpapers never flashes
@@ -203,6 +223,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         watch_other_audio && !muted,
         max_seconds,
         &stop,
+        audio_owner,
     )?;
 
     // Strict drop order: drop WebView2 controllers BEFORE destroying parent HWNDs!
@@ -215,10 +236,22 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
 /// Live WebView2 smoke test on `Synthetic24h2Host` verifying `https://frame.localhost/`,
 /// preload shim injection, `domReady` IPC, audio/media/property dispatch, and clean teardown.
 pub fn cmd_test_web_shim(args: &[String]) -> Result<(), String> {
+    // SAFETY: a worker runs one command and has started no thread yet.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        frame_web::isolate_audio_streams();
+    }
     let seconds = parse_u64_flag(args, "--seconds", 3);
+    #[cfg(windows)]
     let tmp = std::env::temp_dir().join("frame_rust_web_shim_smoke");
+    #[cfg(windows)]
     let _ = fs::remove_dir_all(&tmp);
+    #[cfg(windows)]
     fs::create_dir_all(&tmp).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let tmp_guard = PrivateTempDir::create()?;
+    #[cfg(target_os = "linux")]
+    let tmp = tmp_guard.0.clone();
 
     let html = r#"<!doctype html>
 <html>
@@ -272,7 +305,8 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         composition_hint: SurfaceCompositionHint::LayeredChild,
         pause_policy: PausePolicy::disabled(),
         enable_raw_mouse_input: false,
-        synthetic_host: true,
+        // Linux has no synthetic host; its ordinary windows stay unmapped.
+        synthetic_host: cfg!(windows),
         target_monitor: None,
         ..DesktopHostConfig::default()
     })
@@ -282,7 +316,8 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         .windows()
         .first()
         .ok_or_else(|| "no synthetic window".to_string())?;
-    let mut view = WebWallpaperView::build_for_window(
+    let mut view = build_view(
+        &host,
         win,
         WebWallpaperConfig {
             root_dir,
@@ -331,18 +366,140 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             });
             let _ = view.forward_mouse_move(100, 120);
         }
-        host.wait_for_events(50);
+        wait_for_events(&host, 50);
     }
 
     drop(view);
     drop(host);
     let _ = fs::remove_dir_all(&tmp);
 
+    let engine = if cfg!(windows) {
+        "WebView2"
+    } else {
+        "WebKitGTK"
+    };
     println!(
-        "WebView2 live shim smoke test completed in {:.2}s: dom_ready={saw_dom_ready}, random_file_ipc={saw_random_req}, pushed_audio_and_media={pushed_live_events}",
+        "{engine} live shim smoke test completed in {:.2}s: dom_ready={saw_dom_ready}, random_file_ipc={saw_random_req}, pushed_audio_and_media={pushed_live_events}",
         start.elapsed().as_secs_f32()
     );
+    #[cfg(target_os = "linux")]
+    if !(saw_dom_ready && saw_random_req) {
+        return Err("the WE shim never reported back".to_string());
+    }
     Ok(())
+}
+
+/// A new directory only this user can enter, removed on drop.
+#[cfg(target_os = "linux")]
+struct PrivateTempDir(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl PrivateTempDir {
+    /// Creates a directory with an unpredictable name in `XDG_RUNTIME_DIR` (else the temp dir).
+    fn create() -> Result<Self, String> {
+        use std::io::Read as _;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let err = |e: std::io::Error| format!("failed to create temp dir: {e}");
+        let mut random = [0u8; 8];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut random))
+            .map_err(err)?;
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join(format!(
+            "frame_rust_web_shim_{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(err)?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Creates the web view for `win`: a WebView2 child of its `HWND`.
+#[cfg(windows)]
+fn build_view(
+    _host: &DesktopHost,
+    win: &WallpaperWindow,
+    cfg: WebWallpaperConfig,
+) -> frame_web::error::Result<WebWallpaperView> {
+    WebWallpaperView::build_for_window(win, cfg)
+}
+
+/// Creates the web view for the monitor of `win`: a window of its own, since a Wayland surface
+/// cannot be a parent.
+#[cfg(target_os = "linux")]
+fn build_view(
+    host: &DesktopHost,
+    win: &WallpaperWindow,
+    cfg: WebWallpaperConfig,
+) -> frame_web::error::Result<WebWallpaperView> {
+    let monitor = win.monitor();
+    let logical = |v: i32| (f64::from(v) * 96.0 / f64::from(monitor.dpi_x.max(48))).round() as i32;
+    let settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let target = frame_web::LinuxMonitorTarget {
+        connector: monitor.device_name.clone(),
+        logical_origin: (logical(monitor.bounds.left), logical(monitor.bounds.top)),
+        layer_shell: host.embed_target().mode == frame_desktop_host::EmbeddingMode::WlrLayerShell,
+        allow_web_redirects: settings.allow_web_redirects,
+    };
+    WebWallpaperView::build_for_monitor(&target, cfg)
+}
+
+/// Waits, at most five seconds, until every view has loaded its page and drawn a frame.
+#[cfg(target_os = "linux")]
+fn wait_until_presented(
+    host: &DesktopHost,
+    views: &mut HashMap<String, WebWallpaperView>,
+    stop: &AtomicBool,
+) {
+    let start = Instant::now();
+    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+        for view in views.values_mut() {
+            let _ = view.pump_ipc();
+        }
+        if views.values().all(WebWallpaperView::is_presented) {
+            let ms = start.elapsed().as_millis();
+            println!("Web wallpaper presented after {ms} ms.");
+            return;
+        }
+        wait_for_events(host, 16);
+    }
+    eprintln!("Web wallpaper not presented yet; signalling ready anyway.");
+}
+
+/// Longest one wait lasts while every monitor is paused; a pause signal ends it early.
+#[cfg(windows)]
+const PAUSED_WAIT_MS: u32 = 500;
+/// On Linux the wait cannot see pause signals, so it is short: the rate at which the host's own
+/// paused wait already wakes.
+#[cfg(target_os = "linux")]
+const PAUSED_WAIT_MS: u32 = 50;
+
+/// Waits for host events or `timeout_ms`.
+#[cfg(windows)]
+fn wait_for_events(host: &DesktopHost, timeout_ms: u32) {
+    host.wait_for_events(timeout_ms);
+}
+
+/// Runs GTK and WebKit for `timeout_ms`; the host reads its events on the next poll.
+#[cfg(target_os = "linux")]
+fn wait_for_events(_host: &DesktopHost, timeout_ms: u32) {
+    frame_web::pump_events_for(Duration::from_millis(u64::from(timeout_ms)));
 }
 
 fn push_full_media_snapshot(view: &WebWallpaperView, snap: &MediaMetadataSnapshot) {
@@ -384,6 +541,7 @@ fn run_web_event_loop(
     watch_other_audio: bool,
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
+    mut audio_owner: AudioOwner,
 ) -> Result<(), String> {
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
@@ -462,7 +620,7 @@ fn run_web_event_loop(
                             language: "en-us".to_string(),
                             project: project.cloned(),
                             devtools,
-                            muted,
+                            muted: true,
                             render_scale_percent,
                             high_perf_gpu,
                             dpi_scale: added.dpi_x.max(48) as f32 / 96.0,
@@ -477,8 +635,7 @@ fn run_web_event_loop(
                             .ok()
                             .and_then(|s| s.display_override_for_path(root_dir).to_css_transform()),
                         };
-                        let view = WebWallpaperView::build_for_window(win, cfg)
-                            .map_err(|e| e.to_string())?;
+                        let view = build_view(host, win, cfg).map_err(|e| e.to_string())?;
                         views.insert(added.device_name.clone(), view);
                     }
                 }
@@ -488,13 +645,18 @@ fn run_web_event_loop(
                 .as_ref()
                 .is_some_and(OtherAudioMonitor::is_other_app_playing);
             let eff_muted = muted || ev.app_rule_mute || other_audio_active;
+            let audible = audio_owner.update(
+                host.windows(),
+                |name| views.contains_key(name),
+                |name| ev.pause_states.get(name).is_some_and(|r| r.is_paused()),
+            );
             for (name, view) in views.iter_mut() {
                 let _ = view.pump_ipc();
                 let should_pause = ev.pause_states.get(name).is_some_and(|r| r.is_paused());
                 if let Err(err) = view.set_paused(should_pause) {
                     eprintln!("Web pause warning on {name}: {err}");
                 }
-                view.set_muted(eff_muted);
+                view.set_muted(eff_muted || audible != Some(name.as_str()));
             }
 
             // Lazily start WASAPI loopback / SMTC even if `project.json` omitted
@@ -523,7 +685,7 @@ fn run_web_event_loop(
                     }
                     frame_desktop_host::trim_process_tree_working_sets();
                 }
-                host.wait_for_events(500);
+                wait_for_events(host, PAUSED_WAIT_MS);
                 next_tick = Instant::now();
                 continue;
             }
@@ -540,7 +702,7 @@ fn run_web_event_loop(
             }
             let wait_ms = (next_tick - now).as_millis().min(250) as u32;
             if wait_ms > 0 {
-                host.wait_for_events(wait_ms);
+                wait_for_events(host, wait_ms);
             } else {
                 std::thread::yield_now();
             }
@@ -625,9 +787,13 @@ fn run_web_event_loop(
             }
             prev_lbutton_down = lbutton_down;
         }
+        #[cfg(windows)]
         if repin_behind_icons {
             host.ensure_behind_icons();
         }
+        // Linux windows are kept behind the desktop by the compositor.
+        #[cfg(not(windows))]
+        let _ = repin_behind_icons;
 
         if let Some(ref audio) = audio_capture
             && !events.all_monitors_paused()

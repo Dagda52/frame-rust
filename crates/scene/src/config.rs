@@ -4,7 +4,7 @@
 //! extra library folders) alongside per-monitor wallpaper assignments and per-wallpaper
 //! `project.json` user property overrides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -376,6 +376,10 @@ pub struct AppSettings {
     pub app_rules: Vec<AppRule>,
     /// Prefer high-performance discrete GPU instead of `LowPower` iGPU (default `false`).
     pub high_perf_gpu: bool,
+    /// Let web wallpapers redirect themselves to an `https://` website (default `false`). Only the
+    /// Linux web host reads this; it is omitted from the settings file while `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_web_redirects: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
@@ -417,6 +421,10 @@ pub struct AppSettings {
     /// Per-monitor wallpaper assignments keyed by Windows display device name
     /// (e.g. `\\.\DISPLAY1`) or `"default"` fallback.
     pub monitors: BTreeMap<String, MonitorWallpaperAssignment>,
+    /// What a monitor without an entry in `monitors` shows: the all-displays wallpaper from
+    /// before one display was given its own. Covers monitors that are plugged in later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_monitors: Option<MonitorWallpaperAssignment>,
     /// Persistent per-wallpaper user property overrides keyed by normalized wallpaper path
     /// (lowercase forward-slash path) so customizations survive switching between wallpapers.
     #[serde(default)]
@@ -468,6 +476,7 @@ impl Default for AppSettings {
             global_hotkeys_enabled: true,
             app_rules: Vec::new(),
             high_perf_gpu: false,
+            allow_web_redirects: false,
             close_to_tray: true,
             start_with_windows: false,
             sync_windows_wallpaper: true,
@@ -484,6 +493,7 @@ impl Default for AppSettings {
             extra_library_dirs: Vec::new(),
             imported_wallpapers: Vec::new(),
             monitors: BTreeMap::new(),
+            other_monitors: None,
             wallpaper_properties: BTreeMap::new(),
             wallpaper_audio: BTreeMap::new(),
             wallpaper_display: BTreeMap::new(),
@@ -529,6 +539,38 @@ impl AppSettings {
             .map_err(|e| format!("failed to parse settings `{}`: {e}", path.display()))?;
         parsed.sanitize();
         Ok(parsed)
+    }
+
+    /// Like [`Self::load_or_default`], but a file whose contents cannot be parsed (damaged or
+    /// empty) is renamed to `<name>.bad` (`.bad.1`, ... if taken) and the defaults are
+    /// returned together with that backup path.
+    ///
+    /// A file that cannot be read, or cannot be moved aside, is left untouched and is an
+    /// error.
+    pub fn load_or_recover(path: &Path) -> Result<(Self, Option<PathBuf>), String> {
+        if !path.is_file() {
+            return Ok((Self::default(), None));
+        }
+        let raw = fs::read(path)
+            .map_err(|e| format!("failed to read settings `{}`: {e}", path.display()))?;
+        // Some editors prepend a UTF-8 byte order mark.
+        let json = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        match serde_json::from_slice::<Self>(json) {
+            Ok(mut parsed) => {
+                parsed.sanitize();
+                Ok((parsed, None))
+            }
+            Err(err) => {
+                let backup = unused_backup_path(path);
+                fs::rename(path, &backup).map_err(|e| {
+                    format!(
+                        "failed to parse settings `{}` ({err}) and to move it aside: {e}",
+                        path.display()
+                    )
+                })?;
+                Ok((Self::default(), Some(backup)))
+            }
+        }
     }
 
     /// Serializes these settings as pretty-printed JSON.
@@ -586,7 +628,56 @@ impl AppSettings {
         }
     }
 
-    /// Resolves the assignment for `monitor_device`, falling back to `"default"`.
+    /// Assigns `wallpaper_path` to `monitor_key` without changing what any other monitor shows.
+    ///
+    /// `"default"` replaces every assignment. A single monitor first turns the all-displays
+    /// assignment into one entry per `connected` monitor, property overrides included, and
+    /// keeps it in [`Self::other_monitors`] for monitors that are not connected now. Nothing
+    /// changes if all displays already show `wallpaper_path`.
+    pub fn assign_wallpaper(
+        &mut self,
+        monitor_key: &str,
+        wallpaper_path: PathBuf,
+        connected: &BTreeSet<String>,
+    ) {
+        if monitor_key == "default" {
+            self.monitors.clear();
+            self.other_monitors = None;
+        } else if let Some(all) = self.monitors.get("default") {
+            if all.wallpaper_path == wallpaper_path {
+                return;
+            }
+            let all = all.clone();
+            self.monitors.remove("default");
+            for monitor in connected {
+                self.monitors.insert(monitor.clone(), all.clone());
+            }
+            self.other_monitors = Some(all);
+        }
+        self.set_monitor_wallpaper(monitor_key, wallpaper_path);
+    }
+
+    /// The wallpapers to run with the `connected` monitors: every saved assignment whose file
+    /// exists, plus [`Self::other_monitors`] on connected monitors without one. A `"default"`
+    /// assignment covers all monitors, so nothing is added to it.
+    #[must_use]
+    pub fn worker_assignments(&self, connected: &BTreeSet<String>) -> BTreeMap<String, PathBuf> {
+        let others = self
+            .other_monitors
+            .as_ref()
+            .filter(|_| !self.monitors.contains_key("default"));
+        others
+            .into_iter()
+            .flat_map(|a| connected.iter().map(move |m| (m, a)))
+            .filter(|(m, _)| !self.monitors.contains_key(*m))
+            .chain(&self.monitors)
+            .filter(|(_, a)| a.wallpaper_path.exists())
+            .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
+            .collect()
+    }
+
+    /// Resolves the assignment for `monitor_device`, falling back to `"default"` and then to
+    /// [`Self::other_monitors`].
     #[must_use]
     pub fn assignment_for_monitor(
         &self,
@@ -595,6 +686,7 @@ impl AppSettings {
         self.monitors
             .get(monitor_device)
             .or_else(|| self.monitors.get("default"))
+            .or(self.other_monitors.as_ref())
     }
 
     /// Returns merged user property overrides for `wallpaper_path` (checking both
@@ -603,7 +695,7 @@ impl AppSettings {
     pub fn property_overrides_for_path(&self, wallpaper_path: &Path) -> BTreeMap<String, Value> {
         let key = normalize_wallpaper_key(wallpaper_path);
         let mut merged = BTreeMap::new();
-        for assignment in self.monitors.values() {
+        for assignment in self.other_monitors.iter().chain(self.monitors.values()) {
             if normalize_wallpaper_key(&assignment.wallpaper_path) == key {
                 for (k, v) in &assignment.property_overrides {
                     merged.insert(k.clone(), v.clone());
@@ -632,7 +724,11 @@ impl AppSettings {
             self.wallpaper_properties
                 .insert(key.clone(), overrides.clone());
         }
-        for assignment in self.monitors.values_mut() {
+        for assignment in self
+            .monitors
+            .values_mut()
+            .chain(self.other_monitors.as_mut())
+        {
             if normalize_wallpaper_key(&assignment.wallpaper_path) == key {
                 assignment.property_overrides = overrides.clone();
             }
@@ -954,6 +1050,21 @@ fn normalize_alignment(raw: &str) -> String {
     }
 }
 
+/// First of `<path>.bad`, `<path>.bad.1`, ... that nothing exists at.
+fn unused_backup_path(path: &Path) -> PathBuf {
+    let mut base = path.as_os_str().to_os_string();
+    base.push(".bad");
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 0u32;
+    while candidate.symlink_metadata().is_ok() {
+        n += 1;
+        let mut numbered = base.clone();
+        numbered.push(format!(".{n}"));
+        candidate = PathBuf::from(numbered);
+    }
+    candidate
+}
+
 fn normalize_exe_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -968,6 +1079,11 @@ fn normalize_exe_name(raw: &str) -> String {
     if base.is_empty() {
         return String::new();
     }
+    // Linux program names have no suffix. A `.exe` from an older rule or a Wine program is
+    // dropped; matching ignores it there.
+    #[cfg(target_os = "linux")]
+    return base.strip_suffix(".exe").unwrap_or(&base).to_string();
+    #[cfg(not(target_os = "linux"))]
     if base.ends_with(".exe") {
         base
     } else {
@@ -1009,6 +1125,19 @@ pub fn normalize_wallpaper_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_redirect_setting_is_off_by_default_and_round_trips() {
+        let mut cfg = AppSettings::default();
+        let off = serde_json::to_string(&cfg).expect("serialize");
+        assert!(!off.contains("allow_web_redirects"));
+        let loaded: AppSettings = serde_json::from_str(&off).expect("missing value");
+        assert!(!loaded.allow_web_redirects);
+        cfg.allow_web_redirects = true;
+        let on = serde_json::to_string(&cfg).expect("serialize");
+        let loaded: AppSettings = serde_json::from_str(&on).expect("deserialize");
+        assert_eq!(loaded, cfg);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1163,9 +1292,15 @@ mod tests {
 
         assert_eq!(cfg.display_mode, "span");
         assert_eq!(cfg.app_rules.len(), 2);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(cfg.app_rules[0].exe_name, "chrome.exe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(cfg.app_rules[0].exe_name, "chrome");
         assert_eq!(cfg.app_rules[0].action, AppRuleAction::KeepRunning);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(cfg.app_rules[1].exe_name, "vlc.exe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(cfg.app_rules[1].exe_name, "vlc");
         assert_eq!(cfg.app_rules[1].action, AppRuleAction::Mute);
 
         let disp = cfg.display_override_for_path(wp);
@@ -1231,6 +1366,147 @@ mod tests {
     }
 
     #[test]
+    fn damaged_settings_are_kept_aside_and_never_overwrite_a_backup() {
+        let dir = std::env::temp_dir().join(format!("frame-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let load = || AppSettings::load_or_recover(&path).unwrap();
+        assert_eq!(load().1, None);
+        for (body, name) in [
+            (&b"garbage{{"[..], "settings.json.bad"),
+            (b"", "settings.json.bad.1"),
+            (b"\xff\xfe\x00", "settings.json.bad.2"),
+        ] {
+            fs::write(&path, body).unwrap();
+            let (loaded, backup) = load();
+            assert_eq!(loaded.language, AppSettings::default().language);
+            assert_eq!(backup, Some(dir.join(name)));
+            assert_eq!(fs::read(dir.join(name)).unwrap(), body);
+            assert!(!path.exists());
+        }
+        fs::write(&path, "\u{feff}{\"language\": \"tr\"}").unwrap();
+        let (loaded, backup) = load();
+        assert_eq!((loaded.language.as_str(), backup), ("tr", None));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_are_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("frame-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads any file, so there is nothing to check then.
+        if fs::read(&path).is_err() {
+            assert!(AppSettings::load_or_recover(&path).is_err());
+            assert!(path.exists() && !dir.join("settings.json.bad").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn connected(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    fn shown(cfg: &AppSettings, monitor: &str) -> Option<PathBuf> {
+        cfg.assignment_for_monitor(monitor)
+            .map(|a| a.wallpaper_path.clone())
+    }
+
+    fn all_displays(path: &str) -> AppSettings {
+        let mut cfg = AppSettings::default();
+        cfg.set_monitor_wallpaper("default", PathBuf::from(path));
+        cfg.monitors
+            .get_mut("default")
+            .expect("default")
+            .property_overrides
+            .insert("speed".into(), Value::from(2));
+        cfg
+    }
+
+    #[test]
+    fn assigning_one_display_leaves_the_others_their_wallpaper_and_properties() {
+        let mut cfg = all_displays("/a");
+        cfg.assign_wallpaper("D2", "/b".into(), &connected(&["D1", "D2", "D3"]));
+        assert_eq!(shown(&cfg, "D2"), Some("/b".into()));
+        for other in ["D1", "D3"] {
+            let kept = cfg.assignment_for_monitor(other).expect(other);
+            assert_eq!(kept.wallpaper_path, PathBuf::from("/a"));
+            assert_eq!(kept.property_overrides["speed"], Value::from(2));
+            assert!(cfg.monitors.contains_key(other));
+        }
+        assert!(cfg.monitors["D2"].property_overrides.is_empty());
+        assert!(!cfg.monitors.contains_key("default"));
+    }
+
+    #[test]
+    fn a_monitor_plugged_in_after_the_split_shows_the_all_displays_wallpaper() {
+        let mut cfg = all_displays("/a");
+        cfg.assign_wallpaper("D1", "/b".into(), &connected(&["D1", "D2"]));
+        assert_eq!(shown(&cfg, "D9"), Some("/a".into()));
+        // Also after a restart.
+        let saved = cfg.to_pretty_json().expect("serialize");
+        let loaded: AppSettings = serde_json::from_str(&saved).expect("parse");
+        assert_eq!(shown(&loaded, "D9"), Some("/a".into()));
+    }
+
+    #[test]
+    fn assigning_all_displays_replaces_every_display() {
+        let mut cfg = all_displays("/a");
+        cfg.assign_wallpaper("D1", "/b".into(), &connected(&["D1", "D2"]));
+        cfg.assign_wallpaper("default", "/c".into(), &connected(&["D1", "D2"]));
+        assert_eq!(cfg.monitors.len(), 1);
+        assert_eq!(cfg.other_monitors, None);
+        assert_eq!(shown(&cfg, "D9"), Some("/c".into()));
+    }
+
+    #[test]
+    fn giving_one_display_the_wallpaper_all_already_show_does_not_split() {
+        let mut cfg = all_displays("/a");
+        let before = cfg.clone();
+        cfg.assign_wallpaper("D1", "/a".into(), &connected(&["D1", "D2"]));
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn settings_written_before_this_field_load_unchanged() {
+        let old = r#"{"monitors":{"default":{"wallpaper_path":"/a"}}}"#;
+        let cfg: AppSettings = serde_json::from_str(old).expect("parse");
+        assert_eq!(cfg.other_monitors, None);
+        assert_eq!(shown(&cfg, "D1"), Some("/a".into()));
+        assert!(
+            !cfg.to_pretty_json()
+                .expect("json")
+                .contains("other_monitors")
+        );
+    }
+
+    #[test]
+    fn worker_assignments_cover_connected_monitors_without_an_entry() {
+        let dir = std::env::temp_dir().join(format!("frame-assign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "").expect("a");
+        std::fs::write(&b, "").expect("b");
+        let mut cfg = AppSettings::default();
+        cfg.set_monitor_wallpaper("default", a.clone());
+        let two = connected(&["D1", "D2"]);
+        assert_eq!(
+            cfg.worker_assignments(&two),
+            BTreeMap::from([("default".to_string(), a.clone())])
+        );
+        cfg.assign_wallpaper("D2", b.clone(), &two);
+        let replugged = cfg.worker_assignments(&connected(&["D2", "D3"]));
+        assert_eq!(replugged.get("D2"), Some(&b));
+        assert_eq!(replugged.get("D3"), Some(&a));
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn music_config_defaults_backward_compat_and_sanitizes() {
         let legacy: AppSettings = serde_json::from_str(r#"{"target_fps": 30}"#).unwrap();
         assert_eq!(legacy.music, MusicWallpaperConfig::default());
@@ -1267,10 +1543,13 @@ mod tests {
             items: vec!["c:/wallpapers/a".into()],
         });
         assert!(cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
-        assert!(!cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
-        // Only Windows paths ignore the case and the kind of slash.
-        #[cfg(windows)]
-        assert!(!cfg.hide_wallpaper(Path::new("c:/wallpapers/extra.mp4")));
+        // Linux paths keep their case and backslashes.
+        let same = if cfg!(target_os = "linux") {
+            r"C:\Wallpapers\Extra.mp4/"
+        } else {
+            "c:/wallpapers/extra.mp4"
+        };
+        assert!(!cfg.hide_wallpaper(Path::new(same)));
         assert!(cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
 
         cfg.set_monitor_playlist(

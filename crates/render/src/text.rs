@@ -268,6 +268,7 @@ impl TextQuadRenderer {
                     .map(|f| f as f32)
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()))
             })
+            .filter(|size| !size.is_nan())
             .unwrap_or(24.0)
             .clamp(4.0, 512.0);
 

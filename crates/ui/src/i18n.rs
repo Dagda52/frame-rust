@@ -32,6 +32,10 @@ fn ar_catalog() -> &'static HashMap<String, String> {
 /// Looks up `key` in the catalog for `language`; returns `None` for English or missing keys.
 #[must_use]
 pub fn tr(language: &str, key: &str) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if let Some(text) = linux_text(language, key) {
+        return Some(text);
+    }
     match language {
         "zh-CN" => zh_cn_catalog().get(key).map(String::as_str),
         "tr" => tr_catalog().get(key).map(String::as_str),
@@ -39,6 +43,23 @@ pub fn tr(language: &str, key: &str) -> Option<&'static str> {
         "ar" => ar_catalog().get(key).map(String::as_str),
         _ => None,
     }
+}
+
+/// Linux wording: the `linux.<key>` catalog entry, or the English override below.
+#[cfg(target_os = "linux")]
+fn linux_text(language: &str, key: &str) -> Option<&'static str> {
+    let catalog = match language {
+        "zh-CN" => zh_cn_catalog(),
+        "tr" => tr_catalog(),
+        _ => {
+            return match key {
+                "toast.autostartEnabled" => Some("Start at login enabled"),
+                "toast.autostartDisabled" => Some("Start at login disabled"),
+                _ => None,
+            };
+        }
+    };
+    catalog.get(&format!("linux.{key}")).map(String::as_str)
 }
 
 /// Returns the localized string for `key`, falling back to the provided English `fallback`.
@@ -111,6 +132,14 @@ mod tests {
         assert!(
             missing.is_empty(),
             "Turkish catalog missing keys from zh-CN: {missing:?}"
+        );
+        let missing: Vec<&String> = tr_catalog()
+            .keys()
+            .filter(|k| !zh_cn_catalog().contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "zh-CN catalog missing keys from Turkish: {missing:?}"
         );
     }
 }

@@ -26,6 +26,8 @@ use frame_render::{
 use frame_scene::{AppSettings, WallpaperProject};
 
 #[cfg(any(windows, target_os = "linux"))]
+use crate::present_stall::PresentStalls;
+#[cfg(any(windows, target_os = "linux"))]
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag};
 use crate::{parse_str_flag, parse_u64_flag};
 
@@ -370,7 +372,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         span_all_monitors: has_flag(args, "--span"),
         start_hidden: true,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::host_error(e, parse_str_flag(args, "--monitor")))?;
     let dx12_presentation =
         crate::phase4b::resolve_dx12_presentation(presentation_flag, host.embed_target().mode)?;
 
@@ -436,6 +438,10 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     println!("Target FPS   : {fps} | Monitors: {}", host.windows().len());
 
     let ready_event = parse_str_flag(args, "--ready-event");
+    // On Linux the event is sent from the loop, once the first frame is on screen.
+    #[cfg(target_os = "linux")]
+    let mut pending_ready = ready_event;
+    #[cfg(windows)]
     if let Some(ev) = ready_event {
         frame_desktop_host::signal_named_event(ev);
     }
@@ -450,6 +456,8 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     let mut manual_paused = false;
     let mut was_all_paused = false;
     let mut windows_revealed = false;
+    let mut unpainted = crate::unpainted_monitors(&host);
+    let mut stalls = PresentStalls::default();
     let mut rendered_frames: u64 = 0;
     let mut prev_lbutton_down = false;
 
@@ -491,6 +499,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                                 bg_image.as_deref(),
                                 alignment,
                             )?;
+                            unpainted = crate::unpainted_monitors(&host);
                         }
                         TrayCommand::Exit => {
                             stop_flag.store(true, Ordering::Release);
@@ -509,12 +518,13 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
             }
             if !ev.topology_diff.is_empty() {
                 bundle.sync_with_host(&host)?;
+                unpainted = crate::unpainted_monitors(&host);
             }
 
             let all_paused = manual_paused
                 || (!ev.pause_states.is_empty() && ev.pause_states.values().all(|r| r.is_paused()));
             // Paint 1 initial frame before pausing so the desktop is never blank on maximized start.
-            if all_paused && windows_revealed {
+            if all_paused && windows_revealed && unpainted.is_empty() {
                 if !was_all_paused {
                     was_all_paused = true;
                     bundle.gpu.wait_idle();
@@ -573,12 +583,20 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         let mut need_rebuild = false;
         for win in host.windows() {
             let dev = &win.monitor().device_name;
-            if windows_revealed && ev.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+            if windows_revealed
+                && ev.pause_states.get(dev).is_some_and(|r| r.is_paused())
+                && !unpainted.contains(dev)
+            {
                 continue;
             }
             if let Some(ms) = bundle.surfaces.get(dev) {
-                match ms.render_live2d_frame(&bundle.gpu, &mut bundle.renderer) {
-                    Ok(()) => rendered_frames += 1,
+                let outcome = ms.render_live2d_frame(&bundle.gpu, &mut bundle.renderer);
+                stalls.observe(dev, &outcome);
+                match outcome {
+                    Ok(()) => {
+                        rendered_frames += 1;
+                        unpainted.remove(dev);
+                    }
                     Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost)) => {
                         need_rebuild = true;
                         break;
@@ -590,9 +608,21 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        if stalls.recover(&mut host, |dev| {
+            bundle.surfaces.remove(dev);
+        })? {
+            bundle.sync_with_host(&host)?;
+            unpainted = crate::unpainted_monitors(&host);
+        }
         if !windows_revealed {
             host.reveal_windows();
             windows_revealed = true;
+        }
+        #[cfg(target_os = "linux")]
+        if rendered_frames > 0
+            && let Some(ev) = pending_ready.take()
+        {
+            frame_desktop_host::signal_named_event(ev);
         }
         if need_rebuild {
             bundle = Live2DRenderBundle::build(
@@ -603,6 +633,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 bg_image.as_deref(),
                 alignment,
             )?;
+            unpainted = crate::unpainted_monitors(&host);
         }
     }
 

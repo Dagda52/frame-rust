@@ -1,14 +1,63 @@
 # Experimental Linux support (x86_64)
 
-Linux support covers headless tools and experimental Wayland desktop wallpapers on x86_64. The Windows application and
-release workflows retain their existing behavior.
+Linux support covers the manager app with its tray icon, desktop wallpapers on Wayland and headless
+tools, on x86_64. The Windows application and release workflows retain their existing behavior.
+
+This page is for people who build or change the code. To use the app, read:
+
+- [User guide](linux/USER_GUIDE.md)
+- [Making wallpapers](linux/MAKE_WALLPAPERS.md)
+- [Troubleshooting](linux/TROUBLESHOOTING.md)
+- [GNOME details and known limits](linux/GNOME.md)
+- [Manual test list](linux/MANUAL_TESTS.md)
+
+## How the pieces fit together
+
+| Piece | Source | Job |
+| --- | --- | --- |
+| `frame-rust` (manager) | `crates/ui` | Window, tray icon, settings, library, downloads. Starts and stops workers. |
+| `frame-tools run-wallpaper` (worker) | `crates/tools` | One process per wallpaper assignment. Draws the wallpaper. |
+| Desktop host | `crates/desktop-host` | Wallpaper windows, monitors and auto-pause on Wayland |
+| GNOME Shell extension | `linux/gnome-shell-extension` | Keeps worker windows behind everything; reports windows, lock and cursor over D-Bus |
+| Renderer, scripts, formats | `crates/render`, `script`, `scene`, `pkg` | Scenes and Live2D through wgpu (Vulkan) |
+| Video, web, audio | `crates/video`, `web`, `audio` | libmpv, WebKitGTK, PulseAudio capture and MPRIS |
+
+GNOME uses the extension. Compositors with `wlr-layer-shell` use a second backend (see the
+Hyprland section). The manager saves settings, then starts a worker with `--monitor` for each
+display that has its own wallpaper.
+
+## Compared with Windows
+
+| Feature | Linux |
+| --- | --- |
+| Video, picture, GIF, web, scene and Live2D wallpapers | Supported |
+| Application (`.exe`) wallpapers | Not supported |
+| One wallpaper spanned over several displays | Not supported |
+| Clicks on wallpapers | Not delivered; cursor movement is, on GNOME |
+| Self-update | Not supported; the app opens the release page |
+| Global shortcuts | Through the desktop portal; GNOME 48 or newer |
+| Media information for visualisers | Through MPRIS, without album art |
+| Volume slider of web wallpapers | No effect (the same as on Windows) |
+| Ready-made package | None published yet; build the `.deb` |
+| Tested desktops | GNOME 50 mainly; GNOME 51 in a virtual machine; Hyprland basics only |
+
+## Ubuntu dependencies
+
+The Linux CI job installs these, and they are enough to build and test:
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libwayland-dev libvulkan1 \
+  mesa-vulkan-drivers fonts-dejavu-core libwebkit2gtk-4.1-dev libgtk-3-dev dbus
+```
+
+Running also needs `libmpv2` for video.
 
 ## Arch Linux dependencies
 
 Install the build tools, ALSA headers, Vulkan loader and fallback fonts:
 
 ```sh
-sudo pacman -S --needed base-devel alsa-lib wayland vulkan-icd-loader ttf-dejavu
+sudo pacman -S --needed base-devel alsa-lib wayland vulkan-icd-loader ttf-dejavu webkit2gtk-4.1 gtk3
 ```
 
 Use stable Rust with Cargo, rustfmt and Clippy. If you manage Rust through
@@ -27,15 +76,12 @@ Lavapipe ICD. Neither X11 nor a Wayland compositor is required for headless rend
 ## Build and test
 
 ```sh
-cargo build --locked -p frame-tools
-cargo check --locked -p frame-pkg -p frame-scene -p frame-script -p frame-render \
-  -p frame-audio -p frame-video -p frame-desktop-host -p frame-tools
+cargo build --locked --release -p frame-ui -p frame-tools
 cargo xtask ci
 ```
 
 On Linux `cargo xtask ci` runs workspace formatting, strict Clippy and tests
-for the supported packages and `xtask`. It uses `--locked` for Clippy and tests.
-The UI and web crates remain workspace members. To lock the entry point too,
+for every crate and `xtask`. It uses `--locked` for Clippy and tests. To lock the entry point too,
 run `cargo run --locked --package xtask -- ci`, as the Linux CI job does.
 To run only the synthetic CLI smoke test, use
 `cargo test --locked -p frame-tools --test linux_headless`.
@@ -57,6 +103,15 @@ printf 'pcm.!default { type null }\n' > "$alsa_config"
 ALSA_CONFIG_PATH="$alsa_config" cargo xtask ci
 rm "$alsa_config"
 ```
+
+Tests that need the D-Bus services run against mocks on a private bus:
+
+```sh
+env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- bash linux/scripts/run-dbus-tests.sh
+```
+
+`linux/scripts/headless-gnome.sh` starts a separate headless GNOME Shell for tests that need the
+extension, without touching your desktop session.
 
 ## Headless CLI
 
@@ -93,7 +148,9 @@ Do not distribute proprietary Wallpaper Engine assets or Workshop content.
 | --- | --- | --- |
 | Settings | `XDG_CONFIG_HOME` | `$HOME/.config/frame-rust/settings.json` |
 | Catalog and downloads | `XDG_DATA_HOME` | `$HOME/.local/share/frame-rust/{catalog,downloads}` |
-| Shader cache | `XDG_CACHE_HOME` | `$HOME/.cache/frame-rust/shader-cache` |
+| Caches | `XDG_CACHE_HOME` | `$HOME/.cache/frame-rust/{thumbs,shader-cache,ui-webview,animated-webp}` |
+| Logs | `XDG_STATE_HOME` | `$HOME/.local/state/frame-rust/logs` |
+| Start at login | `XDG_CONFIG_HOME` | `$HOME/.config/autostart/io.github.frame_rust.Manager.desktop` |
 
 Linux uses the default when the corresponding XDG variable is unset, empty
 or relative.
@@ -110,7 +167,146 @@ On GNOME (Wayland), `frame-tools run-scene`, `run-color`, `run-live2d` and
 `run-video` place wallpaper windows behind the desktop through a Wayland desktop
 host and a small GNOME Shell extension. `run-video` plays videos, GIFs and still
 images through the system `libmpv.so.2` (Ubuntu package `libmpv2`) on EGL. Install the extension and see the supported GNOME versions
-in [docs/linux/GNOME.md](linux/GNOME.md). Other desktop commands remain unsupported.
+in [docs/linux/GNOME.md](linux/GNOME.md).
+
+## Workers and diagnostics
+
+| Command | Purpose |
+| --- | --- |
+| `run-wallpaper [id-or-title-or-path]` | Resolve a wallpaper (or the saved one) and run the matching runner; this is what the manager app starts |
+| `run-stream <dir>` | YouTube stream wallpaper (`stream.json`), resolved with an external `yt-dlp` and played by `libmpv.so.2` |
+| `probe-libmpv` | Print the loaded libmpv path and client API version |
+| `probe-desktop` | Print the outputs, the selected backend and whether the GNOME extension answers |
+| `probe-audio [--seconds N]` | Check capture of the computer's audio output |
+| `bench-video <video>` | Play on a real wallpaper window with hardware and software decoding and print statistics |
+
+```sh
+frame-tools probe-desktop
+frame-tools run-wallpaper /path/to/wallpaper --monitor eDP-1
+```
+
+`--monitor` takes a connector name (`eDP-1`, `HDMI-A-1`); an unknown name is an
+error that lists the connected ones. A default monitor saved in the settings
+that is not connected (an undocked laptop, or settings written on Windows) is not
+an error: `run-wallpaper` warns and covers the connected monitors. Ctrl+C, `SIGTERM` and `SIGHUP` stop a
+worker cleanly with exit status 0. `--ready-event <name>` is signalled once the
+first frame of a scene, Live2D, video, GIF, image or stream wallpaper is up, so
+the manager can retire the previous worker without showing an empty desktop. A
+stream that shows no frame within 8 seconds is signalled anyway, with a warning;
+so is a video or image once at least one monitor shows a picture. A video, GIF or
+image file that shows no picture at all (damaged, audio only, or a format
+`libmpv` cannot decode) is an error: the worker exits with status 1 without
+signalling the event.
+
+Animated WebP is shown through the web view, because `libmpv` cannot decode it.
+It therefore needs WebKitGTK and uses more memory than other media, ignores
+`--speed` and `--fps`, and keeps a copy of the file under
+`$XDG_CACHE_HOME/frame-rust/animated-webp/` that is not removed automatically.
+
+`--span` shows one copy of the wallpaper per monitor and logs a warning; one
+picture stretched over all monitors is not implemented on Linux.
+
+If the compositor exits or crashes, the worker exits with status 1 and
+`lost connection to the compositor`.
+
+Workers write warnings and errors to stderr, with the fatal error last.
+`FRAME_LOG` (or `RUST_LOG`) changes the level, for example `FRAME_LOG=debug`.
+
+`run-stream` needs `yt-dlp` on `PATH` (Ubuntu: `sudo apt install yt-dlp`) or
+`FRAME_YTDLP_PATH`. YouTube changes often, so a distribution's `yt-dlp` may be
+too old; `pipx install yt-dlp` gives the current release.
+
+Known limits of stream wallpapers on Linux:
+
+- Stream addresses, playlist entries and segments are restricted to HTTPS as
+  written, but redirects are not: an HTTPS server that redirects to plain HTTP,
+  including a loopback address, is followed.
+- TLS certificates are verified against the system CA bundle
+  (`ca-certificates`). Without a bundle a stream does not start; a refused
+  certificate is reported on stderr.
+- With a proxy variable set (`http_proxy` or `https_proxy`), a playlist can also
+  make the player send a tunnel (`CONNECT`) request to a host it names. FFmpeg
+  itself only reads `http_proxy`.
+- A stream that resolves but does not play is resolved again after 5 to 60
+  seconds, and the worker exits with an error after six retries.
+- `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
+  that moves itself to another process group or session is not covered.
+
+Web wallpapers run in WebKitGTK behind the desktop. They see the cursor move, but
+clicks and drags never reach them. Application wallpapers are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
+Windows-only mechanisms.
+
+The live worker tests are ignored by default. They need the isolated headless
+GNOME shell and the gitignored fixtures in `tests/fixtures/linux`:
+
+```sh
+linux/scripts/headless-gnome.sh start demo
+linux/scripts/headless-gnome.sh run demo -- cargo test --locked -p frame-tools --test linux_desktop -- --ignored --test-threads=1
+linux/scripts/headless-gnome.sh stop demo
+```
+
+## Audio
+
+Visualizers and muting on other applications' audio need `libpulse0` with
+`pipewire-pulse` or PulseAudio; without them the wallpaper still runs and
+visualizers stay silent. Media information comes from MPRIS, without album art.
+Video textures in scenes, including embedded MP4, need `libmpv2`.
+`frame-tools probe-audio [--seconds N]` checks capture.
+
+## Packaging
+
+```sh
+linux/packaging/build-deb.sh          # dist/frame-rust_<version>_amd64.deb
+linux/packaging/build-appimage.sh     # AppDir, plus an AppImage if appimagetool is installed
+```
+
+`--profile dev` builds a quick unoptimized package for testing. The `.deb`
+installs both programs in `/usr/lib/frame-rust/` with links in `/usr/bin`, the
+GNOME Shell extension, desktop entries, icons and AppStream metadata. It has no
+maintainer scripts: after installing, log out and back in. The extension is then
+installed but off; press **Enable** in the app's notice, or run
+`gnome-extensions enable frame-rust@zamiul-rashid.github.io`. Its library
+dependencies come from the machine that builds it (`dpkg-shlibdeps`), so build
+on the oldest release you want to support. In particular, packages built on
+Ubuntu 26.04 do not install on 24.04, because they require its newer `libc6`.
+`libpulse0` and `yt-dlp` are only recommended dependencies.
+
+The AppImage does not bundle WebKitGTK/GTK, GPU drivers, the Vulkan loader,
+EGL, libmpv or yt-dlp, and it cannot install the GNOME extension.
+
+The Linux CI job builds against WebKitGTK and GTK. `wry` needs WebKitGTK 4.1
+2.38 or newer, and the `gtk` crate GTK 3.22 or newer (Ubuntu 24.04 has both).
+
+## Continuous integration and releases
+
+On every push and pull request to `main`, `.github/workflows/ci.yml` runs:
+
+| Job | What it does |
+| --- | --- |
+| Windows fmt + clippy + test | unchanged |
+| Linux fmt + clippy + test | `cargo xtask ci`, `shellcheck` on the Linux scripts, the D-Bus tests against mock services |
+| Linux .deb build + install test | builds the `.deb` on Ubuntu 24.04, then in clean 24.04 and 26.04 containers installs it without recommended packages, checks it and removes it |
+
+The last job keeps the `.deb` as the workflow artifact `frame-rust-deb` for seven days, so a pull
+request can be tried without building it. To run its checks locally with podman:
+
+```sh
+linux/packaging/build-deb.sh
+CONTAINER_ENGINE=podman linux/packaging/test-deb-in-containers.sh dist/*.deb
+```
+
+A locally built package depends on the libraries of the machine that built it, so the 24.04 check
+only passes for a package built on 24.04.
+
+To release, set the version in `Cargo.toml`, commit, and push the tag `v<version>`.
+`.github/workflows/release.yml` builds the Windows files and creates the release. Only after that
+succeeds, a second job checks that the tag matches the version, builds and tests the `.deb`,
+attests it and adds it to the release with its own `SHA256SUMS-linux.txt`. `SHA256SUMS.txt` stays
+as the Windows job wrote it, because the Windows updater reads it. If the Linux job fails, the
+Windows release is already complete; rerun only the failed job.
+
+No AppImage is released: `build-appimage.sh` does not bundle WebKitGTK or libmpv, so the image
+does not start on a system without them.
 
 ## Desktop wallpapers on Hyprland (experimental)
 
@@ -177,17 +373,13 @@ and live scale changes have not been verified on Hyprland.
 
 ## Limitations
 
-- On GNOME, scene/Live2D/color/video wallpapers run through the desktop host above.
-  WebView, tray, input forwarding, pause policies and application embedding
-  are unsupported. On layer-shell, global cursor tracking is also unavailable.
-  Hyprland support is experimental; see the verification coverage above.
-- Embedded MP4 scene textures are unsupported.
-- WASAPI loopback capture, other-application audio detection and SMTC media
-  metadata are unsupported. FFT processing and scene sound decoding remain
-  available; physical Linux audio output is not part of this compatibility slice.
+- On GNOME, scene, Live2D, video, image, stream and web wallpapers run
+  through the desktop host above, with the auto-pause rules in
+  [docs/linux/GNOME.md](linux/GNOME.md). Span mode and application wallpapers
+  are unsupported, and clicks on the wallpaper are ignored.
+- On layer-shell compositors, global cursor tracking is unavailable and
+  auto-pause sees only the focused window. Hyprland support is experimental; see
+  the verification coverage above.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
-- No Linux UI, X11 integration, PipeWire, or packaging.
-
-Multi-monitor spanning and compositor-specific pause and media integration remain
-out of scope.
+- No X11 integration.

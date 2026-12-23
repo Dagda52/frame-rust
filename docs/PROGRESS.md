@@ -205,6 +205,30 @@
   - **General Dynamic Text Auto-Expansion (`crates/render/src/text.rs`)**: When `limitwidth: false` and a SceneScript writes a wider string than the editor placeholder `size` (e.g. `dino_run` `label_top` `"00000"` -> `"HI 00000"`, or long SMTC song titles), `TextQuadRenderer` measures unwrapped glyph bounds and dynamically resizes its texture/quad around `align_h`/`align_v` instead of spuriously wrapping/clipping (`tests/output/dino_text_fix.png` visually verified).
   - **Embedded MP4 `.tex` Video Textures (`crates/pkg/src/tex.rs`, `crates/render/src/video_tex.rs`)**: Added `TexFile::video_mp4_bytes()` and OS-native Windows Media Foundation (`IMFSourceReader` + in-memory `SHCreateMemStream` + BGRX->RGBA + seamless EOF looping) decoding directly into `GpuTexture` (`0` extra DLLs, `0` temp files).
   - **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**: Added `SceneObject::castshadow`, single-pass dynamic-offset `1024×1024` `Rgba16Float`+`Depth32Float` shadow map rendering for primary shadow-casting 3D lights, and 9-tap PCF soft shadow sampling in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_ShadowMatrix` + `g_Texture7`). Zero VRAM overhead when no shadow-casting lights are active.
+- **Linux port: workers and packaging**:
+  - `frame-tools run-wallpaper` and `run-stream` run on Wayland with the flags the manager passes; ready events are sent after the first presented frame, `SIGTERM` stops workers cleanly and an unknown `--monitor` lists the connectors. `probe-desktop` and `bench-video` work; web and application wallpapers report unsupported.
+  - `linux/packaging/build-deb.sh` and `build-appimage.sh`, the manager desktop entry and AppStream metadata.
+  - Verified in an isolated headless GNOME 50 shell with scene, video, GIF, image and stream (fake `yt-dlp`, loopback proxy) wallpapers. Real YouTube, Live2D, multiple monitors and a real `.deb` installation were not tested.
+- **Linux port: manager app, GNOME 46-51 and documentation**:
+  - The manager window and tray icon run on Linux, with a folder picker, drag and drop, the Displays page with **Arrange displays…**, start at login, global shortcuts (GNOME 48+) and web wallpapers in WebKitGTK. Newer upstream sources (MotionBGs, browse-only Wallsflow) work on Linux.
+  - The GNOME extension declares GNOME 46 to 51. GNOME 50 is the main tested system; GNOME 51 passed in a virtual machine with software rendering. Multiple displays were tested with virtual displays only.
+  - Known limits: no spanning and no application wallpapers.
+  - Docs: `docs/linux/USER_GUIDE.md`, `MAKE_WALLPAPERS.md`, `TROUBLESHOOTING.md`, `MANUAL_TESTS.md`.
+- **Linux port: video decoding on the rendering GPU**:
+  - Intel and AMD use VA-API only, so a hybrid laptop's NVIDIA GPU is not opened; NVDEC stays for NVIDIA-rendered wallpapers and high performance mode. CPU decoding logs one warning naming the driver package and uses at most 6 threads. The `.deb` recommends the VA-API drivers.
+  - A video, web or stream wallpaper on several displays plays sound from one of them (also a Windows change). Scene and Live2D wallpapers in low power mode no longer open the NVIDIA GPU. The dropped-frame count is read again.
+  - Checked on an i7-12650H + RTX 3050 Ti laptop, Ubuntu 26.04, headless GNOME, with the Intel driver unpacked locally. Not run: AMD hardware, an NVIDIA-only system, real monitors.
+- **Linux port: Music wallpaper and sound from upstream #62, #63 and #58**:
+  - The Music wallpaper reads track, artwork and playback state over MPRIS. Artwork comes from local files or public `https` addresses only, with no redirects, size and time limits. Keep Running programs are left out of other-audio detection. Its on-desktop buttons are hidden on Linux (wallpaper windows get no clicks).
+  - Checked in a headless GNOME session with a fake MPRIS player on an Intel GPU. Not run: Windows, real players, `https` artwork, real monitors.
+- **Linux port: videos inside scene `.tex` files** (with upstream PR 70):
+  - Frames are scaled to the texture size cap, converted with swscale's fast path, and decoders of videos unwatched for 2 s (hidden or transparent layers, paused wallpaper) are closed and reopened on demand. Decoding stays in software up to 1080p (hardware with copy-back cost more CPU there).
+  - Measured on the laptop above with our own scenes, headless GNOME. Not run: the Windows side of PR 70 (type-checked only), AMD hardware.
+- **Linux port: memory use**:
+  - Workers: only Mesa's EGL driver on hybrid laptops in low-power mode, mpv's built-in scripts off, one VA-API frame thread, large buffers returned to the kernel. The manager window returns thumbnail decode buffers.
+  - Private memory on the laptop above (headless GNOME, before to after): 4K HEVC 154 to 83 MB, 1080p H.264 79 to 46 MB, still image 89 to 69 MB, first opening of the manager 290 to 172 MB; frame rate unchanged. Not measured: AMD, NVDEC, real monitors, load time.
+- **Linux port: upstream v2.5.1**:
+  - Per-display playlists, the color controls, the scaling quality and hiding wallpapers work on Linux. A display with its own playlist also rotates while another display is the default. The switches for the static Windows desktop and lock screen picture are hidden on Linux.
 
 ## Next Up
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.

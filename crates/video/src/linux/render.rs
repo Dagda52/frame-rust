@@ -7,12 +7,14 @@
 //! join, then the caller destroys the mpv core (after the render context was freed here).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::egl::EglWindow;
+use super::egl::{EglWindow, SwapError};
 use crate::error::{Result, VideoError};
 use crate::mpv_ffi::{
     MPV_RENDER_UPDATE_FRAME, MpvLibrary, MpvOpenglFbo, MpvOpenglInitParams, MpvRenderParam,
@@ -24,6 +26,17 @@ const SHUTDOWN_WARN_AFTER: Duration = Duration::from_secs(3);
 
 /// How long [`RenderThread::start`] waits for EGL and the render context to come up.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `MPV_RENDER_FRAME_INFO_PRESENT`: a video frame is queued for the next render.
+const FRAME_INFO_PRESENT: u64 = 1;
+
+/// `struct mpv_render_frame_info` from `render.h`.
+#[repr(C)]
+#[derive(Debug, Default)]
+struct RenderFrameInfo {
+    flags: u64,
+    target_time: i64,
+}
 
 /// Pending work for the render thread, protected by [`RenderShared`]'s mutex.
 #[derive(Debug, Default)]
@@ -62,6 +75,8 @@ impl RenderSignal {
 struct RenderShared {
     signal: Mutex<RenderSignal>,
     wake: Condvar,
+    /// Set after the first successful buffer swap of a video frame.
+    presented: AtomicBool,
 }
 
 impl RenderShared {
@@ -99,11 +114,25 @@ unsafe extern "C" fn on_mpv_update(ctx: *mut c_void) {
 
 /// `mpv_opengl_init_params::get_proc_address`: resolves GL symbols through EGL.
 unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    // SAFETY: `name` is a NUL-terminated string from mpv.
+    let name = unsafe { CStr::from_ptr(name) };
+    if name == c"glFenceSync" {
+        return no_fence as *mut c_void;
+    }
     // SAFETY: `ctx` is the `EglWindow` the render context was created with; it outlives the
-    // render context. `name` is a NUL-terminated string from mpv.
-    let (egl, name) = unsafe { (&*(ctx as *const EglWindow), CStr::from_ptr(name)) };
+    // render context.
+    let egl = unsafe { &*(ctx as *const EglWindow) };
     name.to_str()
         .map_or(std::ptr::null_mut(), |name| egl.proc_address(name))
+}
+
+/// The `glFenceSync` given to libmpv: creates nothing and returns 0, as GL does on an error.
+///
+/// libmpv creates a fence after every frame and only frees them when it swaps buffers itself,
+/// which it never does behind the render API (seen with 0.41): about 0.5 MB a minute at 30 fps.
+/// Its other use of fences, mapped upload buffers, is off here.
+extern "system" fn no_fence(_condition: u32, _flags: u32) -> *mut c_void {
+    std::ptr::null_mut()
 }
 
 /// A created `mpv_render_context`; freed on drop (with the GL context current).
@@ -181,6 +210,19 @@ impl RenderContext {
         unsafe { (self.api.update)(self.raw) }
     }
 
+    /// Returns `true` when the next render draws a video frame rather than a blank surface.
+    fn has_video_frame(&self) -> bool {
+        let mut info = RenderFrameInfo::default();
+        let param = MpvRenderParam {
+            kind: render_param::NEXT_FRAME_INFO,
+            data: std::ptr::from_mut(&mut info).cast(),
+        };
+        // SAFETY: `raw` is a live render context used from its owning thread, and `data` points
+        // to a `mpv_render_frame_info` that outlives the call.
+        let code = unsafe { (self.api.get_info)(self.raw, param) };
+        code >= 0 && info.flags & FRAME_INFO_PRESENT != 0
+    }
+
     /// Renders the current frame into the default framebuffer of size `(width, height)`.
     fn render(&self, width: u32, height: u32) -> Result<()> {
         let mut fbo = MpvOpenglFbo {
@@ -235,10 +277,22 @@ struct ThreadInput {
     wl_surface: usize,
     width: u32,
     height: u32,
+    prepare: Prepare,
 }
+
+/// Run with the DRM render node of the GL context (when EGL tells it) before the mpv render
+/// context is created, which is when libmpv loads its hardware decoder interops.
+pub(crate) type Prepare = Box<dyn FnOnce(Option<PathBuf>) + Send>;
 
 /// Handle to a running render thread.
 pub(crate) struct RenderThread {
+    /// Reopens the audio output after a sound server restart; dropped (joined) with the thread,
+    /// hence before the mpv core.
+    pub(crate) audio_watch: Option<super::ao_watch::Watch>,
+    /// Reports a video that ends up decoded on the CPU; joined like `audio_watch`.
+    pub(crate) decoder_watch: Option<super::ao_watch::Watch>,
+    /// Stops a damaged file from restarting without end; joined like `audio_watch`.
+    pub(crate) loop_guard: Option<super::ao_watch::Watch>,
     shared: Arc<RenderShared>,
     worker: Option<JoinHandle<()>>,
 }
@@ -258,10 +312,12 @@ impl RenderThread {
         wl_surface: *mut c_void,
         width: u32,
         height: u32,
+        prepare: Prepare,
     ) -> Result<Self> {
         let shared = Arc::new(RenderShared {
             signal: Mutex::new(RenderSignal::default()),
             wake: Condvar::new(),
+            presented: AtomicBool::new(false),
         });
         let input = ThreadInput {
             lib: Arc::clone(lib),
@@ -270,6 +326,7 @@ impl RenderThread {
             wl_surface: wl_surface as usize,
             width,
             height,
+            prepare,
         };
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
@@ -280,6 +337,9 @@ impl RenderThread {
         // From here on, dropping `this` (also on the error paths below) stops and joins the thread
         // before the caller can destroy the mpv core or the window.
         let this = Self {
+            audio_watch: None,
+            decoder_watch: None,
+            loop_guard: None,
             shared,
             worker: Some(worker),
         };
@@ -290,6 +350,11 @@ impl RenderThread {
                 "the render thread did not start in time".into(),
             )),
         }
+    }
+
+    /// Returns `true` once a video frame has been handed to the compositor.
+    pub(crate) fn first_frame_presented(&self) -> bool {
+        self.shared.presented.load(Ordering::Acquire)
     }
 
     /// Asks the thread to resize the native window to `width` x `height` pixels.
@@ -327,6 +392,10 @@ impl RenderThread {
 impl Drop for RenderThread {
     /// Stops and joins the render thread (see [`Self::stop_and_join`]).
     fn drop(&mut self) {
+        // While frames are still being consumed, so that the core can answer it.
+        self.audio_watch = None;
+        self.decoder_watch = None;
+        self.loop_guard = None;
         self.stop_and_join();
     }
 }
@@ -354,6 +423,7 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
         let _ = ready.send(Err(err));
         return;
     }
+    (input.prepare)(egl.render_node());
     // SAFETY: `mpv` is initialized and outlives the thread (start's contract); `egl` is current
     // and boxed (stable address), and is declared before `context`, so it drops after it.
     let context = match unsafe {
@@ -380,11 +450,28 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
             egl.resize(size.0, size.1);
         }
         let flags = context.update();
-        if (resized || flags & MPV_RENDER_UPDATE_FRAME != 0)
-            && let Err(err) = context.render(size.0, size.1).and_then(|()| egl.swap())
-        {
-            tracing::error!(error = %err, "video rendering failed; stopping the render thread");
-            break;
+        if resized || flags & MPV_RENDER_UPDATE_FRAME != 0 {
+            // Asked before rendering, which consumes the queued frame.
+            let video = !shared.presented.load(Ordering::Relaxed) && context.has_video_frame();
+            if let Err(err) = context.render(size.0, size.1) {
+                tracing::error!(error = %err, "video rendering failed; stopping the render thread");
+                break;
+            }
+            match egl.swap() {
+                Ok(()) => {}
+                // The owner of the Wayland connection reports this and shuts the player down.
+                Err(SwapError::DisplayLost) => {
+                    tracing::debug!("the display is gone; stopping the render thread");
+                    break;
+                }
+                Err(SwapError::Egl(code)) => {
+                    tracing::error!(code, "eglSwapBuffers failed; stopping the render thread");
+                    break;
+                }
+            }
+            if video {
+                shared.presented.store(true, Ordering::Release);
+            }
         }
     }
     // `context` drops first (callback cleared, render context freed with GL current), then `egl`.
@@ -399,6 +486,21 @@ mod tests {
     #[test]
     fn idle_signal_has_no_work() {
         assert_eq!(RenderSignal::default().take(), None);
+    }
+
+    #[test]
+    fn libmpv_gets_no_fences_that_it_would_never_free() {
+        // SAFETY: the context is not used for this name.
+        let fence_sync = unsafe { get_proc_address(std::ptr::null_mut(), c"glFenceSync".as_ptr()) };
+        assert!(!fence_sync.is_null(), "libmpv needs the function itself");
+        // SAFETY: this is `no_fence`, which has this signature.
+        let fence_sync = unsafe {
+            std::mem::transmute::<*mut c_void, extern "system" fn(u32, u32) -> *mut c_void>(
+                fence_sync,
+            )
+        };
+        const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+        assert!(fence_sync(SYNC_GPU_COMMANDS_COMPLETE, 0).is_null());
     }
 
     #[test]
@@ -438,6 +540,7 @@ mod tests {
         let shared = Arc::new(RenderShared {
             signal: Mutex::new(RenderSignal::default()),
             wake: Condvar::new(),
+            presented: AtomicBool::new(false),
         });
         let waiter = {
             let shared = Arc::clone(&shared);
