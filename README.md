@@ -39,6 +39,10 @@
 | **YouTube URL Import & Stream** | **Optional external `yt-dlp`** — not bundled; install separately (e.g. `winget install yt-dlp.yt-dlp`) or set `FRAME_YTDLP_PATH`. Supports zero-disk direct streaming (long videos & livestreams, via `libmpv-2.dll`) and local download & save (optional `ffmpeg` for HD/4K audio merging) |
 | **Wallpaper Engine Scene (`.pkg` / `scene.json`) & Steam Workshop** | **Yes** — requires Wallpaper Engine installed on Steam (stock shaders and subscribed items are loaded from your local Steam install at runtime) |
 
+### macOS
+
+A community macOS port (Apple Silicon, macOS 14.2+) is developed in **[ExorTek/frame-rust-for-mac](https://github.com/ExorTek/frame-rust-for-mac)**. Download the DMG from its **[Releases](https://github.com/ExorTek/frame-rust-for-mac/releases)** and report macOS issues there.
+
 ---
 
 ## Benchmarks
