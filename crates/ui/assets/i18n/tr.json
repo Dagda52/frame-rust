@@ -801,5 +801,20 @@
   "linux.music.subtitle": "Spotify'ın veya bu bilgisayardaki başka bir medya oynatıcının çaldığını albüm kapağıyla gösteren duvar kağıdı. WebView kullanmaz.",
   "linux.music.vizToggleHint": "Kapalıyken sistem sesi yakalanmaz ve analiz edilmez; en düşük işlemci kullanımı.",
   "linux.music.showArtHint": "Oynatıcının belirttiği kapağı gösterir: yerel bir dosya ya da https adresinden indirilir.",
-  "linux.music.disclaimer": "Parça bilgileri bu bilgisayardaki oynatıcıdan MPRIS ile alınır. Albüm kapağı oynatıcının belirttiği dosyadan veya https adresinden okunur. Hesap, API anahtarı veya şarkı sözü araması yoktur."
+  "linux.music.disclaimer": "Parça bilgileri bu bilgisayardaki oynatıcıdan MPRIS ile alınır. Albüm kapağı oynatıcının belirttiği dosyadan veya https adresinden okunur. Hesap, API anahtarı veya şarkı sözü araması yoktur.",
+  "network.activeStream": "Etkin akış",
+  "network.buffer": "Arabellek: {seconds} sn",
+  "network.buffering": "Arabelleğe alınıyor…",
+  "network.downloads": "İndirmeler: {size}",
+  "network.dropped": "{count} kare atlandı",
+  "network.peak": "En yüksek hız",
+  "network.rate": "İndirme hızı",
+  "network.resetTitle": "Oturum sayaçlarını sıfırla",
+  "network.sessionTotal": "Oturum toplamı",
+  "network.softwareDecode": "Yazılımla çözme",
+  "network.streamDownloads": "Akış + indirmeler",
+  "network.throughput": "Hız (60 sn)",
+  "network.title": "Ağ kullanımı",
+  "network.toggle": "Ağ kullanımını göster veya gizle",
+  "network.totalPill": "Ağ: {size}"
 }

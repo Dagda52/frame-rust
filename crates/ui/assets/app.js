@@ -914,6 +914,7 @@
 
   window.__frameExternalDownloadProgress = function (prog) {
     if (!prog || !prog.id) return;
+    trackTransfer(`ext:${prog.id}`, prog.downloadedBytes);
     state.downloadingExternalIds.add(prog.id);
     state.externalDownloadProgress.set(prog.id, prog);
     renderTryBar();
@@ -924,6 +925,7 @@
 
   window.__frameExternalDownloadDone = function (id, ok) {
     if (id) {
+      endTransfer(`ext:${id}`);
       state.downloadingExternalIds.delete(id);
       state.externalDownloadProgress.delete(id);
     }
@@ -944,6 +946,8 @@
 
   window.__frameUpdateProgress = function (prog) {
     state.updateProgress = prog || null;
+    if (prog && prog.stage === "downloading") trackTransfer("update", prog.downloadedBytes);
+    else endTransfer("update");
     if (prog && prog.stage && prog.stage !== "idle") {
       state.updateModalOpen = true;
     }
@@ -2316,11 +2320,11 @@
 
     const footer = document.createElement("div");
     footer.className = "wp-card-footer";
-    const liveDot = document.createElement("span");
-    liveDot.className = "card-live-dot";
     const livePill = document.createElement("div");
     livePill.className = "wp-card-live";
     livePill.hidden = true;
+    const liveDot = document.createElement("span");
+    liveDot.hidden = true;
     livePill.append(liveDot, document.createElement("span"));
     card.appendChild(livePill);
     const titleEl = document.createElement("div");
@@ -2473,8 +2477,9 @@
     // Each display can run its own wallpaper; `activePath` names only one of them.
     // Only a wallpaper with a live worker plays: an assigned one may have failed.
     const isLive = Boolean(wp.normKey) && (state.status.playingPaths || []).some((p) => normPath(p) === wp.normKey);
-    liveDot.className = "card-live-dot" + (state.status.paused ? " is-paused" : "");
     liveDot.parentElement.hidden = !isLive;
+    liveDot.parentElement.parentElement.classList.toggle("is-playing", isLive);
+    liveDot.parentElement.parentElement.classList.toggle("is-paused", isLive && Boolean(state.status.paused));
     liveDot.nextElementSibling.textContent = state.status.paused
       ? t("status.paused", "Paused")
       : t("library.playing", "Playing");
@@ -4979,10 +4984,9 @@
     streamSessionOffset: 0,
     lastRawSessionBytes: 0,
     dlSessionBytes: 0,
-    dlActiveBytes: 0,
-    dlActiveSpeedText: "",
-    dlActive: false,
-    dlLastSeenAt: 0,
+    // Downloads under way, by key: { bytes, at, bps }.
+    transfers: new Map(),
+    timer: null,
   };
 
   function formatNetRate(bps) {
@@ -5027,59 +5031,94 @@
     return n;
   }
 
-  function recordStreamNetworkTelemetry(status) {
-    const tel = status && status.streamTelemetry;
-    const rawSession = Math.max(0, Number(status && status.sessionNetworkBytes) || 0);
-    netMon.lastRawSessionBytes = rawSession;
-    const dlBps = netMon.dlActive ? parseSpeedToBps(netMon.dlActiveSpeedText) : 0;
-    const streamBps = tel && !tel.paused ? Math.max(0, Number(tel.speedBps) || 0) : 0;
-    const totalBps = streamBps + dlBps;
+  function downloadBps() {
+    const now = Date.now();
+    let total = 0;
+    for (const t of netMon.transfers.values()) {
+      // A download that stopped reporting is not moving.
+      if (now - t.at < 3000) total += t.bps;
+    }
+    return total;
+  }
 
-    netMon.history.push(totalBps);
+  function currentNetBps(status) {
+    const tel = status && status.streamTelemetry;
+    const streamBps = tel && !tel.paused ? Math.max(0, Number(tel.speedBps) || 0) : 0;
+    return streamBps + downloadBps();
+  }
+
+  // One history point a second while anything moves, then until the chart has drained.
+  function sampleNetwork() {
+    const total = currentNetBps(state.status);
+    netMon.history.push(total);
     if (netMon.history.length > NET_HISTORY_MAX) {
       netMon.history.shift();
     }
-    if (totalBps > netMon.peakBps) netMon.peakBps = totalBps;
+    if (total > netMon.peakBps) netMon.peakBps = total;
+    const tel = state.status && state.status.streamTelemetry;
     if (tel && Number(tel.peakSpeedBps) > netMon.peakBps) {
       netMon.peakBps = Number(tel.peakSpeedBps);
     }
+    if (!netMon.transfers.size && !tel && netMon.history.every((v) => v === 0)) {
+      clearInterval(netMon.timer);
+      netMon.timer = null;
+    }
+    renderNetworkMonitor(state.status);
+  }
+
+  function startNetworkSampling() {
+    if (!netMon.timer) netMon.timer = setInterval(sampleNetwork, 1000);
+  }
+
+  /** Counts a download from its running byte total. `speedText` is used when the source has one. */
+  function trackTransfer(key, downloadedBytes, speedText) {
+    const bytes = Math.max(0, Number(downloadedBytes) || 0);
+    const now = Date.now();
+    const prev = netMon.transfers.get(key);
+    // A smaller total is a new file, as when yt-dlp moves from video to audio.
+    const added = prev && bytes >= prev.bytes ? bytes - prev.bytes : bytes;
+    netMon.dlSessionBytes += added;
+    let bps = prev ? prev.bps : 0;
+    if (speedText) {
+      bps = parseSpeedToBps(speedText);
+    } else if (prev && now - prev.at >= 200) {
+      bps = (added * 1000) / (now - prev.at);
+    }
+    // Keep the older time until enough has passed to measure a speed from.
+    const keep = !speedText && prev && now - prev.at < 200;
+    netMon.transfers.set(key, { bytes: keep ? prev.bytes : bytes, at: keep ? prev.at : now, bps });
+    if (keep) netMon.dlSessionBytes -= added;
+    startNetworkSampling();
+    renderNetworkMonitor(state.status);
+  }
+
+  function endTransfer(key) {
+    if (netMon.transfers.delete(key)) renderNetworkMonitor(state.status);
+  }
+
+  function recordStreamNetworkTelemetry(status) {
+    netMon.lastRawSessionBytes = Math.max(0, Number(status && status.sessionNetworkBytes) || 0);
+    if (status && status.streamTelemetry) startNetworkSampling();
     renderNetworkMonitor(status);
   }
 
   window.__frameRecordDownloadProgress = function (downloadedBytes, speedText, label) {
-    const cur = Math.max(0, Number(downloadedBytes) || 0);
-    if (!netMon.dlActive) {
-      netMon.dlActive = true;
-      netMon.dlActiveBytes = 0;
-    }
-    if (cur >= netMon.dlActiveBytes) {
-      netMon.dlSessionBytes += cur - netMon.dlActiveBytes;
-      netMon.dlActiveBytes = cur;
-    } else {
-      // New file/stream segment started inside yt-dlp.
-      netMon.dlSessionBytes += cur;
-      netMon.dlActiveBytes = cur;
-    }
-    netMon.dlActiveSpeedText = speedText || "";
-    netMon.dlLastSeenAt = Date.now();
+    trackTransfer("youtube", downloadedBytes, speedText);
     const note = document.getElementById("net-dl-note");
     if (note) {
+      const cur = Math.max(0, Number(downloadedBytes) || 0);
       const parts = [label || t("common.downloading", "Downloading")];
       if (cur > 0) parts.push(formatNetBytes(cur));
       if (speedText) parts.push(speedText);
       note.textContent = parts.join(" · ");
       note.hidden = false;
     }
-    renderNetworkMonitor(state.status);
   };
 
   window.__frameRecordDownloadDone = function () {
-    netMon.dlActive = false;
-    netMon.dlActiveBytes = 0;
-    netMon.dlActiveSpeedText = "";
     const note = document.getElementById("net-dl-note");
     if (note) note.hidden = true;
-    renderNetworkMonitor(state.status);
+    endTransfer("youtube");
   };
 
   function renderNetworkSparkline() {
@@ -5117,30 +5156,24 @@
     const tel = status && status.streamTelemetry;
     const pill = document.getElementById("btn-net-monitor");
     const pillText = document.getElementById("net-pill-text");
-    const dot = document.getElementById("net-dot");
-    const popDot = document.getElementById("net-pop-dot");
-    if (!pill || !pillText || !dot) return;
+    if (!pill || !pillText) return;
 
     const rawSession = Math.max(0, Number(status && status.sessionNetworkBytes) || 0);
     const streamSession = Math.max(0, rawSession - netMon.streamSessionOffset);
     const totalSession = streamSession + netMon.dlSessionBytes;
-    const dlBps = netMon.dlActive ? parseSpeedToBps(netMon.dlActiveSpeedText) : 0;
-    const curBps = (tel && !tel.paused ? Math.max(0, Number(tel.speedBps) || 0) : 0) + dlBps;
-    const isActive = Boolean((tel && !tel.paused) || netMon.dlActive);
-    const isPaused = Boolean(tel && tel.paused && !netMon.dlActive);
+    const curBps = currentNetBps(status);
+    const isActive = Boolean((tel && !tel.paused) || netMon.transfers.size);
 
-    dot.className = `net-dot${isActive ? " is-active" : isPaused ? " is-paused" : ""}`;
-    if (popDot) popDot.className = dot.className;
     pill.classList.toggle("is-active", isActive);
     pill.classList.toggle("is-open", netMon.open);
+    // Nothing used yet, nothing to show.
+    pill.hidden = !isActive && totalSession === 0 && !netMon.open;
 
     if (isActive) {
       const resTag = tel && tel.height ? ` ${tel.height}p` : "";
       pillText.textContent = `↓ ${formatNetRate(curBps)}${resTag} · ${formatNetBytes(totalSession)}`;
-    } else if (totalSession > 0) {
-      pillText.textContent = t("network.totalPill", "Net: {size}", { size: formatNetBytes(totalSession) });
     } else {
-      pillText.textContent = t("network.idlePill", "Net: Idle");
+      pillText.textContent = t("network.totalPill", "Net: {size}", { size: formatNetBytes(totalSession) });
     }
 
     if (!netMon.open) return;

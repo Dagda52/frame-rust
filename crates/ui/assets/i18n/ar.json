@@ -803,5 +803,20 @@
   "linux.music.subtitle": "خلفية تعرض مع غلاف الألبوم ما يشغّله Spotify أو أي مشغّل آخر على هذا الحاسوب. لا تستخدم WebView.",
   "linux.music.vizToggleHint": "عند تعطيله لا يُلتقط صوت النظام ولا يُحلَّل؛ أقل استهلاك للمعالج.",
   "linux.music.showArtHint": "يعرض الغلاف الذي يحدده المشغّل: ملف محلي أو تنزيل من عنوان https.",
-  "linux.music.disclaimer": "تأتي معلومات المقطع من المشغّل على هذا الحاسوب عبر MPRIS. يُقرأ الغلاف من الملف أو عنوان https الذي يحدده المشغّل. بلا حسابات أو مفاتيح API أو بحث عن كلمات الأغاني."
+  "linux.music.disclaimer": "تأتي معلومات المقطع من المشغّل على هذا الحاسوب عبر MPRIS. يُقرأ الغلاف من الملف أو عنوان https الذي يحدده المشغّل. بلا حسابات أو مفاتيح API أو بحث عن كلمات الأغاني.",
+  "network.activeStream": "البث الحالي",
+  "network.buffer": "التخزين المؤقت: {seconds} ث",
+  "network.buffering": "جارٍ التخزين المؤقت…",
+  "network.downloads": "التنزيلات: {size}",
+  "network.dropped": "{count} إطارات مُسقطة",
+  "network.peak": "أعلى سرعة",
+  "network.rate": "سرعة التنزيل",
+  "network.resetTitle": "إعادة ضبط عدّادات الجلسة",
+  "network.sessionTotal": "إجمالي الجلسة",
+  "network.softwareDecode": "فك ترميز برمجي",
+  "network.streamDownloads": "البث + التنزيلات",
+  "network.throughput": "معدل النقل (60 ث)",
+  "network.title": "استخدام الشبكة",
+  "network.toggle": "إظهار أو إخفاء مراقب الشبكة",
+  "network.totalPill": "الشبكة: {size}"
 }

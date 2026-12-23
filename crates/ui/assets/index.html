@@ -1554,9 +1554,8 @@
         <span id="footer-summary" data-i18n="status.loadingLibrary">Loading library…</span>
         <div class="statusbar-right">
           <span class="toast" id="toast" hidden></span>
-          <button type="button" class="net-pill" id="btn-net-monitor" aria-expanded="false" aria-controls="net-popover" title="Toggle Network Usage Monitor" data-i18n-title="network.toggle">
-            <span class="net-dot" id="net-dot"></span>
-            <span id="net-pill-text" data-i18n="network.idlePill">Net: Idle</span>
+          <button type="button" class="net-pill" id="btn-net-monitor" aria-expanded="false" aria-controls="net-popover" title="Toggle Network Usage Monitor" data-i18n-title="network.toggle" hidden>
+            <span id="net-pill-text"></span>
           </button>
         </div>
       </footer>
@@ -1565,7 +1564,6 @@
       <section class="net-popover" id="net-popover" hidden aria-label="Network Usage Monitor" data-i18n-aria-label="network.title">
         <div class="net-pop-head">
           <div class="net-pop-title-wrap">
-            <span class="net-dot" id="net-pop-dot"></span>
             <span class="net-pop-title" data-i18n="network.title">Network Usage</span>
           </div>
           <div class="net-pop-actions">

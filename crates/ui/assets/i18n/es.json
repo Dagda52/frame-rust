@@ -320,7 +320,6 @@
   "network.buffering": "Almacenando en búfer…",
   "network.downloads": "Descargas: {size}",
   "network.dropped": "{count} descartados",
-  "network.idlePill": "Red: inactiva",
   "network.peak": "Velocidad máxima",
   "network.rate": "Velocidad de descarga",
   "network.resetTitle": "Restablecer contadores de la sesión",

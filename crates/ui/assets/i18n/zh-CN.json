@@ -801,5 +801,20 @@
   "yt.upToRes": "最高 {height}p",
   "yt.urlLabel": "YouTube 视频 URL",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=... 或 https://youtu.be/...",
-  "yt.working": "正在处理…"
+  "yt.working": "正在处理…",
+  "network.activeStream": "当前串流",
+  "network.buffer": "缓冲：{seconds} 秒",
+  "network.buffering": "正在缓冲…",
+  "network.downloads": "下载：{size}",
+  "network.dropped": "丢弃 {count} 帧",
+  "network.peak": "峰值速度",
+  "network.rate": "下载速度",
+  "network.resetTitle": "重置本次会话的计数",
+  "network.sessionTotal": "本次会话总量",
+  "network.softwareDecode": "软件解码",
+  "network.streamDownloads": "串流 + 下载",
+  "network.throughput": "吞吐量（60 秒）",
+  "network.title": "网络用量",
+  "network.toggle": "显示或隐藏网络监视器",
+  "network.totalPill": "网络：{size}"
 }
