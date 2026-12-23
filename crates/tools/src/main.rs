@@ -1243,6 +1243,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut last_pause_check = Instant::now();
     let mut logged_stats = false;
     let mut was_all_paused = false;
+    let mut trimmed_after_load = false;
     let mut audio_owner = audio_owner::AudioOwner::default();
     let mut own_music = own_music::OwnMusic::start(flag_args, muted || synthetic);
     #[cfg(windows)]
@@ -1452,6 +1453,12 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             }
         }
 
+        // Once the player is up, pages only loading used are given back, as the other workers
+        // do (#126).
+        if !trimmed_after_load && start.elapsed() >= Duration::from_secs(4) {
+            trimmed_after_load = true;
+            frame_desktop_host::trim_process_working_set();
+        }
         if events.all_monitors_paused() {
             if !was_all_paused {
                 was_all_paused = true;

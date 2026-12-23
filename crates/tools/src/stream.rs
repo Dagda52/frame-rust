@@ -357,6 +357,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let mut session_bytes_acc: f64 = 0.0;
     let mut peak_speed_bps: u64 = 0;
     let mut paused_since: Option<Instant> = None;
+    let mut trimmed_after_load = false;
     let mut needs_refresh = false;
     let mut next_retry_at: Option<Instant> = None;
     let mut consecutive_failures: usize = 0;
@@ -448,6 +449,10 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         let eff_muted = base_muted || events.app_rule_mute || other_audio_active;
         let all_paused = events.all_monitors_paused();
 
+        if !trimmed_after_load && start.elapsed() >= Duration::from_secs(8) {
+            trimmed_after_load = true;
+            frame_desktop_host::trim_process_working_set();
+        }
         if all_paused {
             if paused_since.is_none() {
                 paused_since = Some(Instant::now());
