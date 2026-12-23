@@ -117,8 +117,8 @@ License: GPL-3.0-only
 
 frame-rust is free software: you can redistribute it and/or modify it under the terms of
 version 3 of the GNU General Public License as published by the Free Software Foundation. It
-comes without any warranty. The full text is in /usr/share/common-licenses/GPL-3 on Debian
-and Ubuntu and in LICENSE.gz next to this file in the AppImage.
+comes without any warranty. The full license text is distributed with this package or
+in the distribution's common license directory.
 
 THIRD_PARTY_NOTICES.txt.gz holds the notices of earlier releases (MIT OR Apache-2.0) and
 describes third-party components; on Linux libmpv is not bundled, it comes from the

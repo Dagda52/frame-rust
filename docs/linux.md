@@ -255,6 +255,9 @@ Video textures in scenes, including embedded MP4, need `libmpv2`.
 
 ## Packaging
 
+For Arch Linux, the [development package recipe](../linux/packaging/arch/README.md)
+builds both programs for installation with `pacman`.
+
 ```sh
 linux/packaging/build-deb.sh          # dist/frame-rust_<version>_amd64.deb
 linux/packaging/build-appimage.sh     # AppDir, plus an AppImage if appimagetool is installed
