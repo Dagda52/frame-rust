@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-23)** — Took 15 self-contained fixes from `#92` (Zamiul-rashid): a UI panic on long non-ASCII worker errors, partial downloads, preview and asset paths kept inside their folders, one-step settings save, oversized GPU textures and Live2D files, random scene sounds, video texture reopen, zipped wallpaper folders and small UI fixes. The rest of `#92` waits for a rebase and a split.
 - **Unreleased (`main`, 2026-12-23)** — Merged community PRs `#88` (composition layer placement), `#89` (puppet lighting, morph targets, older puppet formats), `#105` (remaining layer blend modes, script-created layers; fixes `#100`) and `#106` (same-named layers, text opacity). Fixed on top: `getLayerIndex` for same-named layers, and children of a permanently hidden group showing up through their own visibility scripts.
 - **Unreleased (`main`, 2026-12-23)** — `#111`/`#112`: web wallpaper clicks now reach the element under the cursor (they went to whichever element registered a listener last), range sliders can be dragged, and a desktop click no longer follows a link away from the wallpaper.
 - **Unreleased (`main`, 2026-12-23)** — `#109`: fullscreen composition layers are no longer cropped twice on screens narrower than the scene. `#110`: the log now records tray exit, window close, loop end, sleep, resume and session end; the cause of the disappearance after resume is still unknown.
