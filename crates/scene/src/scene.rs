@@ -411,8 +411,8 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub orthogonalprojection: Option<OrthogonalProjection>,
     /// Global scene zoom factor.
-    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
-    pub zoom: Option<f32>,
+    #[serde(default)]
+    pub zoom: Option<DynamicValue>,
     /// HDR rendering toggle.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub hdr: Option<bool>,
@@ -513,8 +513,8 @@ pub struct SceneObject {
     #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fov: Option<f32>,
     /// Camera zoom factor (on `Camera` objects).
-    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
-    pub zoom: Option<f32>,
+    #[serde(default)]
+    pub zoom: Option<DynamicValue>,
     /// Optional camera path JSON file path (on `Camera` objects, e.g. `"scripts/camera_paths_34.json"`).
     #[serde(default)]
     pub path: Option<String>,

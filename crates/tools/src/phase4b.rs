@@ -232,6 +232,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             final_cursor = Some((cx, cy));
         }
     }
+    renderer.fit_effect_targets(&gpu, time_sec);
     renderer
         .render_to_png(&gpu, width, height, time_sec, final_cursor, &out_path)
         .map_err(|e| e.to_string())?;
@@ -1045,6 +1046,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         {
             bundle.renderer.dispatch_media(&bundle.gpu, &snap);
         }
+        bundle.renderer.fit_effect_targets(&bundle.gpu, elapsed);
         let cursor = if bundle.renderer.needs_cursor_tracking() {
             host.sample_cursor_now().cloned()
         } else {

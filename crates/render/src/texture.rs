@@ -21,6 +21,8 @@ pub struct GpuTexture {
     pub image_size: (u32, u32),
     /// Size before any reduction, for layers that take their size from the texture.
     pub natural_size: (u32, u32),
+    /// Size that shaders take it to have, if it is not the uploaded one.
+    pub shader_size: Option<(u32, u32)>,
     /// `.tex` header flags. Bits 20 to 23 tell which channels of a packed mask were painted.
     pub flags: u32,
     /// UV scale factor `[image_width / texture_width, image_height / texture_height]`
@@ -81,6 +83,7 @@ impl GpuTexture {
             texture_size: (1, 1),
             image_size: (1, 1),
             natural_size: (1, 1),
+            shader_size: None,
             flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -179,6 +182,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            shader_size: None,
             flags: flags_raw,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -267,6 +271,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size,
+            shader_size: None,
             flags: flags_raw,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -553,6 +558,7 @@ impl GpuTexture {
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            shader_size: None,
             flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -565,11 +571,15 @@ impl GpuTexture {
     /// `(texture_width, texture_height, image_width, image_height)`.
     #[must_use]
     pub const fn we_resolution_vec4(&self) -> [f32; 4] {
+        let (texture, image) = match self.shader_size {
+            Some(size) => (size, size),
+            None => (self.texture_size, self.image_size),
+        };
         [
-            self.texture_size.0 as f32,
-            self.texture_size.1 as f32,
-            self.image_size.0 as f32,
-            self.image_size.1 as f32,
+            texture.0 as f32,
+            texture.1 as f32,
+            image.0 as f32,
+            image.1 as f32,
         ]
     }
 
@@ -577,8 +587,8 @@ impl GpuTexture {
     /// `(1.0 / texture_width, 1.0 / texture_height, texture_width, texture_height)`.
     #[must_use]
     pub fn we_texel_vec4(&self) -> [f32; 4] {
-        let w = self.texture_size.0.max(1) as f32;
-        let h = self.texture_size.1.max(1) as f32;
+        let (w, h) = self.shader_size.unwrap_or(self.texture_size);
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         [1.0 / w, 1.0 / h, w, h]
     }
 }
@@ -683,6 +693,7 @@ fn upload_raw_2d_mips(
         texture_size,
         image_size,
         natural_size: image_size,
+        shader_size: None,
         flags: tex_flags,
         uv_scale,
         is_bc_compressed,

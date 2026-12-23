@@ -757,6 +757,7 @@ fn build_text_gpu_resources(
         texture_size: (tex_width, tex_height),
         image_size: (tex_width, tex_height),
         natural_size: (tex_width, tex_height),
+        shader_size: None,
         flags: 0,
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,

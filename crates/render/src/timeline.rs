@@ -380,6 +380,21 @@ impl TimelineTrack {
         std::array::from_fn(|channel| self.eval_channel(channel, frame, base[channel]))
     }
 
+    /// Value that a scalar property keeps once the timeline ends, if it does.
+    #[must_use]
+    pub fn resting_f32(&self, base: f32) -> Option<f32> {
+        matches!(self.mode, TimelineMode::Single).then(|| self.eval_channel(0, self.length, base))
+    }
+
+    /// Largest value a scalar property takes, sampled at every frame.
+    #[must_use]
+    pub fn largest_f32(&self, base: f32) -> f32 {
+        let last = self.length.clamp(0.0, 10_000.0) as u32;
+        (0..=last)
+            .map(|frame| self.eval_channel(0, frame as f32, base))
+            .fold(f32::MIN, f32::max)
+    }
+
     /// Evaluates a scalar (`f32`) animated property against its `base` value at `time_sec`.
     #[must_use]
     pub fn eval_f32(&self, time_sec: f32, base: f32) -> f32 {
@@ -472,6 +487,21 @@ mod tests {
         });
         let ts = TimelineTrack::from_animation_json(&single).expect("single track");
         assert!((ts.eval_f32(5.0, 0.0) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn knows_the_values_that_a_timeline_reaches() {
+        let track = |mode: &str| {
+            let anim = json!({
+                "c0": [{ "frame": 0, "value": 1.5 }, { "frame": 10, "value": 3.0 },
+                    { "frame": 30, "value": 1.0 }],
+                "options": { "fps": 30, "length": 40, "mode": mode }
+            });
+            TimelineTrack::from_animation_json(&anim).expect("valid track")
+        };
+        assert!((track("single").largest_f32(0.0) - 3.0).abs() < 1e-4);
+        assert_eq!(track("single").resting_f32(0.0), Some(1.0));
+        assert_eq!(track("loop").resting_f32(0.0), None);
     }
 
     #[test]

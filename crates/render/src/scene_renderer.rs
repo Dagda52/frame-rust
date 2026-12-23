@@ -1289,41 +1289,170 @@ struct CompactStageUniforms {
 /// by 5×–8× on multi-effect scenes with zero aliasing.
 #[derive(Default)]
 struct RenderTargetPool {
-    slots: HashMap<(u32, u32), Vec<Arc<GpuTexture>>>,
-    tinted_images: HashMap<(u32, u32), Arc<GpuTexture>>,
+    slots: HashMap<TargetSize, Vec<Arc<GpuTexture>>>,
+    tinted_images: HashMap<TargetSize, Arc<GpuTexture>>,
 }
 
 impl RenderTargetPool {
-    fn get_or_alloc(&mut self, gpu: &GpuContext, w: u32, h: u32, slot: usize) -> Arc<GpuTexture> {
-        let key = (w.max(1), h.max(1));
-        let entry = self.slots.entry(key).or_default();
+    fn get_or_alloc(
+        &mut self,
+        gpu: &GpuContext,
+        size: impl Into<TargetSize>,
+        slot: usize,
+    ) -> Arc<GpuTexture> {
+        let size = size.into();
+        let entry = self.slots.entry(size).or_default();
         while entry.len() <= slot {
-            let idx = entry.len();
-            entry.push(Arc::new(GpuTexture::render_target(
-                gpu,
-                key.0,
-                key.1,
-                OFFSCREEN_FORMAT,
-                &format!("rt-pool-{}x{}-{idx}", key.0, key.1),
-            )));
+            let label = format!("rt-pool-{}x{}-{}", size.drawn.0, size.drawn.1, entry.len());
+            entry.push(size.allocate(gpu, &label));
         }
         Arc::clone(&entry[slot])
     }
 
     /// Target for the image of a layer with its color and opacity. No effect writes to it.
-    fn tinted_image(&mut self, gpu: &GpuContext, w: u32, h: u32) -> Arc<GpuTexture> {
-        let target = self.tinted_images.entry((w, h)).or_insert_with(|| {
-            let label = format!("tinted-image-{w}x{h}");
-            Arc::new(GpuTexture::render_target(
-                gpu,
-                w,
-                h,
-                OFFSCREEN_FORMAT,
-                &label,
-            ))
+    fn tinted_image(&mut self, gpu: &GpuContext, size: TargetSize) -> Arc<GpuTexture> {
+        let target = self.tinted_images.entry(size).or_insert_with(|| {
+            let label = format!("tinted-image-{}x{}", size.drawn.0, size.drawn.1);
+            size.allocate(gpu, &label)
         });
         Arc::clone(target)
     }
+}
+
+/// Size of an image that effects draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TargetSize {
+    drawn: (u32, u32),
+    /// Size that shaders take it to have, if it is drawn at the size its layer has on screen. An
+    /// effect that measures in pixels then looks the same at any size.
+    nominal: Option<(u32, u32)>,
+}
+
+impl TargetSize {
+    const fn of(target: &GpuTexture) -> Self {
+        Self {
+            drawn: target.texture_size,
+            nominal: target.shader_size,
+        }
+    }
+
+    fn allocate(self, gpu: &GpuContext, label: &str) -> Arc<GpuTexture> {
+        let (width, height) = self.drawn;
+        let mut target = GpuTexture::render_target(gpu, width, height, OFFSCREEN_FORMAT, label);
+        target.shader_size = self.nominal;
+        Arc::new(target)
+    }
+}
+
+impl From<(u32, u32)> for TargetSize {
+    fn from((width, height): (u32, u32)) -> Self {
+        Self {
+            drawn: (width.max(1), height.max(1)),
+            nominal: None,
+        }
+    }
+}
+
+/// Pixels that the images of a layer get for each one that it takes on screen. Every effect samples
+/// the image of the previous one, so a long chain of them would blur a layer drawn at its exact size.
+const EFFECT_DETAIL: f32 = 2.0;
+
+/// Keeps the images that the effects of a layer draw at the size that the layer has on screen, which
+/// changes with the zoom of the scene and the scale of the layer.
+#[derive(Debug, Clone)]
+struct FittedTargets {
+    /// Longest side of the images when a unit of the layer takes a pixel on screen.
+    side: f32,
+    nominal: (u32, u32),
+    /// Shortest and longest that the longest side of the images can be.
+    limits: [u32; 2],
+    drawn_side: u32,
+    /// Longest side that was needed since `checked_at`.
+    peak: u32,
+    checked_at: f32,
+    /// Seconds that images larger than needed are kept.
+    patience: f32,
+}
+
+impl FittedTargets {
+    /// `pixels` is what a unit of the layer takes on screen.
+    fn new(side: f32, nominal: (u32, u32), limits: [u32; 2], pixels: f32) -> Self {
+        let mut fitted = Self {
+            side,
+            nominal,
+            limits,
+            drawn_side: 0,
+            peak: 0,
+            checked_at: 0.0,
+            patience: 1.0,
+        };
+        fitted.drawn_side = fitted.needed_side(pixels);
+        fitted
+    }
+
+    fn needed_side(&self, pixels: f32) -> u32 {
+        let side = self.side * pixels;
+        if side <= self.limits[0] as f32 * 1.01 {
+            return self.limits[0];
+        }
+        // In steps, so that layers of about the same size share their images.
+        (((side / 32.0).ceil() * 32.0) as u32).clamp(self.limits[0], self.limits[1])
+    }
+
+    fn size(&self) -> TargetSize {
+        let (width, height) = self.nominal;
+        let scale = self.drawn_side as f32 / width.max(height) as f32;
+        let scaled = |side: u32| ((side as f32 * scale).round() as u32).max(1);
+        TargetSize {
+            drawn: (scaled(width), scaled(height)),
+            nominal: Some(self.nominal),
+        }
+    }
+
+    /// Follows the layer to its current size on screen. Returns whether the images have to change.
+    fn follow(&mut self, pixels: f32, time_sec: f32) -> bool {
+        let needed = self.needed_side(pixels);
+        self.peak = self.peak.max(needed);
+        if needed as f32 > self.drawn_side as f32 * 1.15 {
+            self.drawn_side = (needed + needed / 8).min(self.limits[1]);
+            // A layer that grows after it shrank may keep doing so.
+            self.patience = (self.patience * 2.0).min(60.0);
+            return true;
+        }
+        if (time_sec - self.checked_at).abs() < self.patience {
+            return false;
+        }
+        self.checked_at = time_sec;
+        let peak = std::mem::replace(&mut self.peak, needed);
+        let shrinks = peak as f32 * 1.1 < self.drawn_side as f32
+            || (peak == self.limits[0] && peak < self.drawn_side);
+        if shrinks {
+            self.drawn_side = peak;
+        }
+        shrinks
+    }
+}
+
+/// How much a mesh enlarges the most stretched part of its image, whose size in units is `size`.
+fn mesh_stretch(mesh: &frame_pkg::MdlSubmesh, size: [f32; 2]) -> f32 {
+    let area = |[a, b, c]: [[f32; 2]; 3]| {
+        ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+    };
+    let mut largest = 1.0_f32;
+    for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+        let corner = |index: u16| mesh.vertices.get(usize::from(index));
+        let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else {
+            continue;
+        };
+        let shown = area([a, b, c].map(|v| [v.position[0], v.position[1]]));
+        let of_image =
+            area([a, b, c].map(|v| [v.tex_coord[0] * size[0], v.tex_coord[1] * size[1]]));
+        // Slivers say nothing about the detail that the image needs.
+        if shown > 8.0 {
+            largest = largest.max((shown / of_image).sqrt());
+        }
+    }
+    largest
 }
 
 struct SpriteSheetAnim {
@@ -2051,6 +2180,8 @@ struct PreparedLayer {
     unpadded_vertex_buffer: Option<wgpu::Buffer>,
     /// Full un-downscaled layer RT resolution `[rt_w, rt_h]` for `g_TexelSize` on downscaled FBO passes.
     rt_size: [f32; 2],
+    /// Set if the images of its effects follow the size of the layer on screen.
+    fitted: Option<FittedTargets>,
     /// Optional `.mdl` puppet mesh vertex/index buffers and skeletal rig evaluator (Stage S5).
     puppet_vb: Option<wgpu::Buffer>,
     puppet_ib: Option<wgpu::Buffer>,
@@ -2078,6 +2209,66 @@ impl PreparedLayer {
             self.switched_effects[switch.effect].shown.get() == switch.when_shown
         });
         is_switched_on && (tinted || !pass.only_tinted)
+    }
+
+    fn all_passes_mut(&mut self) -> impl Iterator<Item = &mut CompiledPass> {
+        let of_puppets = self.secondary_puppets.iter_mut();
+        self.passes
+            .iter_mut()
+            .chain(of_puppets.map(|puppet| &mut puppet.submesh.pass))
+    }
+
+    /// Images that follow the size of the layer on screen, see [`FittedTargets`].
+    fn fitted_targets(&self) -> Vec<Arc<GpuTexture>> {
+        let of_puppets = self.secondary_puppets.iter();
+        let mut targets: Vec<Arc<GpuTexture>> = Vec::new();
+        for pass in self
+            .passes
+            .iter()
+            .chain(of_puppets.map(|puppet| &puppet.submesh.pass))
+        {
+            let drawn = match &pass.target {
+                PassTarget::Offscreen(target) => Some(target),
+                PassTarget::SceneOutput | PassTarget::FinalSwapchain => None,
+            };
+            let copied = pass.pre_copies.iter().flat_map(|(from, to)| [from, to]);
+            for target in drawn.into_iter().chain(copied) {
+                if target.shader_size.is_some()
+                    && !targets.iter().any(|known| Arc::ptr_eq(known, target))
+                {
+                    targets.push(Arc::clone(target));
+                }
+            }
+        }
+        targets
+    }
+
+    /// Draws `new` instead of `old`, and samples it wherever `old` was sampled.
+    fn replace_target(
+        &mut self,
+        device: &wgpu::Device,
+        old: &Arc<GpuTexture>,
+        new: &Arc<GpuTexture>,
+        fallback_white: &Arc<GpuTexture>,
+    ) {
+        let replace = |target: &mut Arc<GpuTexture>| {
+            if Arc::ptr_eq(target, old) {
+                *target = Arc::clone(new);
+            }
+        };
+        for puppet in &mut self.secondary_puppets {
+            replace(&mut puppet.target_rt);
+        }
+        for pass in self.all_passes_mut() {
+            pass.replace_texture(device, old, new, fallback_white);
+            if let PassTarget::Offscreen(target) = &mut pass.target {
+                replace(target);
+            }
+            for (from, to) in &mut pass.pre_copies {
+                replace(from);
+                replace(to);
+            }
+        }
     }
 
     /// Whether the layer has a color, a brightness or an opacity of its own.
@@ -2296,7 +2487,16 @@ pub struct SceneRenderer {
     skip_text: bool,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
-    zoom: f32,
+    zoom: Cell<f32>,
+    zoom_timeline: Option<(BoundTimeline, f32)>,
+    zoom_script: Option<ScriptedF32>,
+    /// Center of the view in an orthographic scene, from the center of the scene.
+    camera_offset: Cell<[f32; 2]>,
+    camera_origin_timeline: Option<(BoundTimeline, [f32; 3])>,
+    /// Size of the part of an orthographic scene that the last frame showed.
+    visible_size: Cell<[f32; 2]>,
+    /// Screen pixels that a unit of the scene takes without zoom. Infinite if it depends on the depth.
+    pixels_per_unit: f32,
     clear_color: wgpu::Color,
     clear_enabled: bool,
     ambient_color: [f32; 3],
@@ -2485,7 +2685,8 @@ impl SceneRenderer {
             .objects
             .iter()
             .find(|o| o.camera.as_deref() == Some("default"))
-            .or_else(|| doc.objects.iter().find(|o| o.camera.is_some()));
+            .or_else(|| doc.objects.iter().find(|o| o.camera.is_some()))
+            .filter(|o| obj_is_visible(o, &user_props));
 
         let mut camera_path_files: Vec<String> = Vec::new();
         if let Some(cam_obj) = active_cam_obj
@@ -2556,11 +2757,49 @@ impl SceneRenderer {
                 far_z: doc.general.farz.unwrap_or(10000.0),
             }
         };
-        let zoom = active_cam_obj
-            .and_then(|o| o.zoom)
-            .or(doc.general.zoom)
+        let zoom_value = active_cam_obj
+            .and_then(|o| o.zoom.as_ref())
+            .or(doc.general.zoom.as_ref());
+        let zoom = zoom_value
+            .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(1.0)
-            .max(0.01);
+            .max(MIN_ZOOM);
+        let camera_timeline = |property: &str| {
+            let animation_of = |property: &str| match property {
+                "zoom" => zoom_value?.animation_json(),
+                "origin" => active_cam_obj?.origin.as_ref()?.animation_json(),
+                _ => None,
+            };
+            let owner = active_cam_obj.map_or("", |o| o.name.as_str());
+            BoundTimeline::new(
+                animation_of(property)?,
+                owner,
+                property,
+                &scripted_timelines,
+                animation_of,
+            )
+        };
+        let zoom_timeline = camera_timeline("zoom");
+        let zoom_moves =
+            zoom_timeline.is_some() || zoom_value.is_some_and(|zoom| zoom.has_script());
+        let largest_zoom = zoom_timeline
+            .as_ref()
+            .map_or(zoom, |timeline| timeline.track.largest_f32(zoom).max(zoom));
+        let resting_zoom = zoom_timeline.as_ref().map_or(zoom, |timeline| {
+            timeline.track.resting_f32(zoom).unwrap_or(largest_zoom)
+        });
+        // Textures reduced to the size of the screen would be blurred by the zoom.
+        let max_uncompressed_tex_dim = max_uncompressed_tex_dim.map(|side| {
+            let zoomed = (side as f32 * largest_zoom.max(1.0)) as u32;
+            zoomed.min(MAX_RT_DIM).max(side)
+        });
+        // A camera object pans an orthographic scene from its center. The `camera` block of the file
+        // does not: there it only holds the last view of the editor.
+        let camera_origin = active_cam_obj
+            .and_then(|o| o.origin.as_ref())
+            .and_then(|d| dynamic_to_vec3(d, &user_props))
+            .unwrap_or_default();
+        let camera_origin_timeline = camera_timeline("origin").map(|t| (t, camera_origin));
         let ambient_color = doc
             .general
             .ambientcolor
@@ -2918,18 +3157,21 @@ impl SceneRenderer {
         let layers_can_grow = any_script(&doc.objects, |source| {
             script_assigns(source, ".scale") || source.contains("createLayer")
         });
-        let pixels_per_unit = match scaled_viewport {
-            Some((w, h)) if !layers_can_grow && doc.general.orthogonalprojection.is_some() => {
-                let to_fill = (w as f32 / ortho_w as f32).max(h as f32 / ortho_h as f32);
-                // A centered scene is not reduced to fit, so its layers need at least their own size.
-                let size = if quality.alignment == SceneAlignment::Center {
-                    to_fill.max(1.0)
-                } else {
-                    to_fill
-                };
-                size * zoom
+        let fitted_viewport =
+            scaled_viewport.filter(|_| doc.general.orthogonalprojection.is_some());
+        let pixels_per_unit = fitted_viewport.map_or(f32::INFINITY, |(w, h)| {
+            let to_fill = (w as f32 / ortho_w as f32).max(h as f32 / ortho_h as f32);
+            // A centered scene is not reduced to fit, so its layers need at least their own size.
+            if quality.alignment == SceneAlignment::Center {
+                to_fill.max(1.0)
+            } else {
+                to_fill
             }
-            _ => f32::INFINITY,
+        });
+        let largest_pixels_per_unit = if layers_can_grow {
+            f32::INFINITY
+        } else {
+            pixels_per_unit * largest_zoom
         };
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats {
@@ -2944,7 +3186,7 @@ impl SceneRenderer {
             &user_props,
             has_dynamic_layer_scripts,
             max_uncompressed_tex_dim,
-            pixels_per_unit,
+            largest_pixels_per_unit,
             &mut tex_cache,
             &mut stats,
         );
@@ -3604,8 +3846,8 @@ impl SceneRenderer {
                                 text_tex.texture_size.1,
                                 rt_max_dim,
                             );
-                            let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
-                            let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
+                            let ping_a = rt_pool.get_or_alloc(gpu, (rt_w, rt_h), 0);
+                            let ping_b = rt_pool.get_or_alloc(gpu, (rt_w, rt_h), 1);
                             let eff_layer_info = ScriptLayerInfo {
                                 name: obj.name.clone(),
                                 origin,
@@ -3751,6 +3993,7 @@ impl SceneRenderer {
                                     vertex_buffer,
                                     unpadded_vertex_buffer: None,
                                     rt_size: [rt_w as f32, rt_h as f32],
+                                    fitted: None,
                                     puppet_vb: None,
                                     puppet_ib: None,
                                     puppet_index_count: 0,
@@ -4261,6 +4504,30 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([1.0, 1.0, 1.0]);
+            let fitted = fitted_viewport
+                .filter(|_| !is_compose && composite_source.is_none())
+                .filter(|_| has_puppet || zoom_moves)
+                .and_then(|(width, height)| {
+                    let nominal = rt_w.max(rt_h);
+                    let unit = pixels_per_unit * unit_length(&parent_transform, scale);
+                    // While the zoom enlarges a layer, only a part of it is on the screen.
+                    let while_zoomed = (width.max(height) * 2).min(MAX_RT_DIM);
+                    let (pixels_wide, limits) = if let Some((mesh, ..)) = &loaded_puppet {
+                        let shown = quad_size[0].max(quad_size[1]) * mesh_stretch(mesh, quad_size);
+                        let detailed = shown * EFFECT_DETAIL;
+                        let largest = while_zoomed.max((detailed * unit * resting_zoom) as u32);
+                        (detailed, [nominal.min(64), nominal.min(largest)])
+                    } else {
+                        let whole = quad_size[0].max(quad_size[1]) as u32;
+                        let largest = whole.min(while_zoomed).max(nominal);
+                        (nominal as f32 / (unit * resting_zoom), [nominal, largest])
+                    };
+                    let fitted = FittedTargets::new(pixels_wide, (rt_w, rt_h), limits, unit * zoom);
+                    (limits[0] < limits[1]).then_some(fitted)
+                });
+            let rt_size = fitted
+                .as_ref()
+                .map_or_else(|| (rt_w, rt_h).into(), FittedTargets::size);
             let brightness = obj
                 .brightness
                 .as_ref()
@@ -4319,8 +4586,8 @@ impl SceneRenderer {
 
             if !visible_effects.is_empty() {
                 // Reuse shared ping-pong RTs from `rt_pool` instead of allocating fresh per-layer RTs.
-                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
-                let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
+                let ping_b = rt_pool.get_or_alloc(gpu, rt_size, 1);
 
                 let simple_base_shader = mat_pass.shader.as_deref().is_none_or(|s| {
                     s.eq_ignore_ascii_case("genericimage2")
@@ -4505,7 +4772,7 @@ impl SceneRenderer {
                     } else if tint_can_change {
                         // The effects read the texture of the layer, unless there is something to
                         // apply to it first.
-                        let image = rt_pool.tinted_image(gpu, rt_w, rt_h);
+                        let image = rt_pool.tinted_image(gpu, rt_size);
                         let mut tint_pass = compile_material_pass(
                             gpu,
                             assets,
@@ -4556,7 +4823,7 @@ impl SceneRenderer {
                 let source = if let Some(rt) = blend_source {
                     rt
                 } else {
-                    let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                    let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                     prepared_passes.push(compile_material_pass(
                         gpu,
                         assets,
@@ -4578,7 +4845,7 @@ impl SceneRenderer {
                 };
                 let (w, h) = scene.texture_size;
                 let below = (0..)
-                    .map(|slot| rt_pool.get_or_alloc(gpu, w, h, slot))
+                    .map(|slot| rt_pool.get_or_alloc(gpu, (w, h), slot))
                     .find(|rt| !Arc::ptr_eq(rt, &source))
                     .expect("the pool has a second target");
                 prepared_passes.push(build_compiled_pass(
@@ -4611,7 +4878,7 @@ impl SceneRenderer {
             // (or effects failed to compile), allocate an offscreen atlas RT so channelmaps can
             // composite onto the unskinned base texture before skeletal deformation.
             if has_channelmaps && puppet_channelmap_rt.is_none() {
-                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                 let base_pass = compile_material_pass(
                     gpu,
                     assets,
@@ -4641,7 +4908,7 @@ impl SceneRenderer {
                     Some(rt) => rt,
                     None if is_compose => continue,
                     None => {
-                        let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                        let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                         prepared_passes.push(compile_material_pass(
                             gpu,
                             assets,
@@ -5086,6 +5353,7 @@ impl SceneRenderer {
                 vertex_buffer,
                 unpadded_vertex_buffer,
                 rt_size: [rt_w as f32, rt_h as f32],
+                fitted,
                 puppet_vb,
                 puppet_ib,
                 puppet_index_count,
@@ -5196,6 +5464,39 @@ impl SceneRenderer {
                 dynamic_templates.insert(key, tpl);
             }
         }
+
+        let zoom_script =
+            zoom_value
+                .and_then(DynamicValue::script_binding)
+                .and_then(|(source, properties)| {
+                    let engine = ensure_script_engine(
+                        &mut script_engine,
+                        (ortho_w, ortho_h),
+                        &user_props,
+                        &doc.objects,
+                    )?;
+                    let compiled = engine.compile_property(
+                        "scene.zoom",
+                        source,
+                        properties,
+                        &user_props,
+                        &ScriptValue::Float(zoom),
+                        &ScriptLayerInfo::default(),
+                    );
+                    match compiled {
+                        Ok((handle, _)) => {
+                            stats.scripts_loaded += 1;
+                            Some(ScriptedF32 {
+                                handle,
+                                current: Cell::new(zoom),
+                            })
+                        }
+                        Err(err) => {
+                            tracing::warn!("{err}");
+                            None
+                        }
+                    }
+                });
 
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
@@ -5336,7 +5637,13 @@ impl SceneRenderer {
             skip_text: quality.skip_text,
             camera_mode,
             camera_path,
-            zoom,
+            zoom: Cell::new(zoom),
+            zoom_timeline: zoom_timeline.map(|t| (t, zoom)),
+            zoom_script,
+            camera_offset: Cell::new([camera_origin[0], camera_origin[1]]),
+            camera_origin_timeline,
+            visible_size: Cell::new([ortho_w as f32, ortho_h as f32]),
+            pixels_per_unit,
             clear_color,
             clear_enabled,
             ambient_color,
@@ -5486,6 +5793,8 @@ impl SceneRenderer {
             || !self.dynamic_nodes.borrow().is_empty()
             || self.parallax_enabled
             || self.camera_path.is_some()
+            || self.zoom_timeline.is_some()
+            || self.camera_origin_timeline.is_some()
             || self.uses_audio
             || self.uses_media
             || self.uses_pointer_buttons
@@ -5626,12 +5935,7 @@ impl SceneRenderer {
                 let SceneNode::Image(layer) = node else {
                     continue;
                 };
-                let puppets = &mut layer.secondary_puppets;
-                let passes = layer
-                    .passes
-                    .iter_mut()
-                    .chain(puppets.iter_mut().map(|puppet| &mut puppet.submesh.pass));
-                for pass in passes {
+                for pass in layer.all_passes_mut() {
                     pass.replace_texture(gpu.device(), &slot.shown, &texture, &self.fallback_white);
                 }
             }
@@ -5639,13 +5943,58 @@ impl SceneRenderer {
         }
     }
 
+    /// Draws the effects of each layer at the size that the layer has on screen now. Call it before
+    /// each frame.
+    pub fn fit_effect_targets(&mut self, gpu: &GpuContext, time_sec: f32) {
+        self.step_camera_timelines(time_sec, None);
+        let pixels = self.pixels_per_unit * self.zoom.get();
+        // Layers that share their images still share them after changing to the same size.
+        let mut changed: Vec<[Arc<GpuTexture>; 2]> = Vec::new();
+        for node in &mut self.nodes {
+            let SceneNode::Image(layer) = node else {
+                continue;
+            };
+            let unit = unit_length(&layer.parent_transform.get(), layer.scale.get());
+            let Some(fitted) = &mut layer.fitted else {
+                continue;
+            };
+            if !fitted.follow(pixels * unit, time_sec) {
+                continue;
+            }
+            let size = fitted.size();
+            for old in layer.fitted_targets() {
+                let known = changed
+                    .iter()
+                    .find(|[from, to]| Arc::ptr_eq(from, &old) && TargetSize::of(to) == size);
+                let new = if let Some([_, new]) = known {
+                    Arc::clone(new)
+                } else {
+                    let new = size.allocate(gpu, "rt-fitted");
+                    changed.push([Arc::clone(&old), Arc::clone(&new)]);
+                    new
+                };
+                layer.replace_target(gpu.device(), &old, &new, &self.fallback_white);
+            }
+        }
+    }
+
+    /// Point of an orthographic scene at the center of the screen.
+    fn view_center(&self) -> [f32; 2] {
+        let [x, y] = self.camera_offset.get();
+        [self.ortho_width * 0.5 + x, self.ortho_height * 0.5 + y]
+    }
+
     fn cursor_world_pos(&self, norm_x: f32, norm_y: f32) -> [f32; 3] {
         match self.camera_mode {
-            SceneCameraMode::Ortho => [
-                norm_x * self.ortho_width,
-                (1.0 - norm_y) * self.ortho_height,
-                0.0,
-            ],
+            SceneCameraMode::Ortho => {
+                let [cx, cy] = self.view_center();
+                let [width, height] = self.visible_size.get();
+                [
+                    cx + (norm_x - 0.5) * width,
+                    cy + (0.5 - norm_y) * height,
+                    0.0,
+                ]
+            }
             SceneCameraMode::Perspective { center, .. } => [
                 center[0] + (norm_x - 0.5) * self.ortho_width,
                 center[1] + (0.5 - norm_y) * self.ortho_height,
@@ -5791,7 +6140,23 @@ impl SceneRenderer {
         }
     }
 
+    fn step_camera_timelines(&self, time_sec: f32, script_frames: Option<&[f32]>) {
+        if let Some((timeline, base)) = &self.zoom_timeline
+            && let Some(frame) = timeline.frame_due(time_sec, script_frames)
+        {
+            let [zoom] = timeline.track.eval_frame(frame, [*base]);
+            self.zoom.set(zoom.max(MIN_ZOOM));
+        }
+        if let Some((timeline, base)) = &self.camera_origin_timeline
+            && let Some(frame) = timeline.frame_due(time_sec, script_frames)
+        {
+            let [x, y, _] = timeline.track.eval_frame(frame, *base);
+            self.camera_offset.set([x, y]);
+        }
+    }
+
     fn step_layer_timelines(&self, time_sec: f32, script_frames: Option<&[f32]>) {
+        self.step_camera_timelines(time_sec, script_frames);
         for node in &self.nodes {
             match node {
                 SceneNode::Image(layer) => layer.timelines.apply_to(
@@ -6055,6 +6420,12 @@ impl SceneRenderer {
     }
 
     fn step_layer_scripts(&self, gpu: &GpuContext, se: &mut SceneScriptEngine, time_sec: f32) {
+        if let Some(script) = &self.zoom_script {
+            let zoom = se.update_f32(script.handle, self.zoom.get());
+            if zoom.is_finite() {
+                self.zoom.set(zoom.max(MIN_ZOOM));
+            }
+        }
         for (name, script) in &self.sound_volume_scripts {
             let previous = script.current.get();
             let volume = se.update_f32(script.handle, previous).clamp(0.0, 1.0);
@@ -6358,11 +6729,11 @@ impl SceneRenderer {
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
             SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
-        vis_w /= self.zoom;
-        vis_h /= self.zoom;
+        vis_w /= self.zoom.get();
+        vis_h /= self.zoom.get();
+        self.visible_size.set([vis_w, vis_h]);
 
-        let cx = self.ortho_width * 0.5;
-        let cy = self.ortho_height * 0.5;
+        let [cx, cy] = self.view_center();
         let (mouse_x, mouse_y) = cursor_norm.unwrap_or((0.5, 0.5));
         let frametime = match self.last_time_sec.replace(Some(time_sec)) {
             Some(prev) => (time_sec - prev).clamp(1.0 / 240.0, 0.1),
@@ -6425,7 +6796,7 @@ impl SceneRenderer {
                     .camera_path
                     .as_ref()
                     .map_or((eye, center, up), |path| path.evaluate(time_sec));
-                let eff_fov = (fov_deg / self.zoom).clamp(5.0, 160.0).to_radians();
+                let eff_fov = (fov_deg / self.zoom.get()).clamp(5.0, 160.0).to_radians();
                 let proj = Mat4::perspective_wgpu_rh(eff_fov, view_aspect, near_z, far_z);
                 let view = Mat4::look_at_rh(act_eye, act_center, act_up);
                 persp_cam_frame = Some((proj, act_eye, act_center, act_up));
@@ -9870,7 +10241,7 @@ fn build_layer_effect_passes(
                     &format!("rt-persist-{}-{}", layer_name, fbo.name),
                 ))
             } else {
-                rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx)
+                rt_pool.get_or_alloc(gpu, (fw, fh), 2 + fbo_idx)
             };
             fbo_map.insert(fbo.name.clone(), rt);
         }
@@ -10227,12 +10598,7 @@ fn build_layer_effect_passes(
             {
                 let mut snap = None;
                 for slot in 0..32usize {
-                    let cand = rt_pool.get_or_alloc(
-                        gpu,
-                        target_rt.texture_size.0,
-                        target_rt.texture_size.1,
-                        slot,
-                    );
+                    let cand = rt_pool.get_or_alloc(gpu, TargetSize::of(&target_rt), slot);
                     if !Arc::ptr_eq(&cand, &target_rt)
                         && !resolved_textures.iter().any(|t| Arc::ptr_eq(t, &cand))
                     {
@@ -11062,6 +11428,7 @@ fn create_shadow_map_pass(
         texture_size: (atlas_dim, atlas_dim),
         image_size: (atlas_dim, atlas_dim),
         natural_size: (atlas_dim, atlas_dim),
+        shader_size: None,
         flags: 0,
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
@@ -11234,6 +11601,7 @@ fn create_ssao_pass(
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            shader_size: None,
             flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -13281,6 +13649,9 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
+/// Smallest zoom of a scene, so that the view keeps a size.
+const MIN_ZOOM: f32 = 0.01;
+
 /// How many levels of parents a layer can have.
 const MAX_PARENTS: usize = 16;
 
@@ -13420,6 +13791,15 @@ fn default_object_origin(obj: &SceneObject, ortho_w: f32, ortho_h: f32) -> [f32;
     } else {
         [ortho_w * 0.5, ortho_h * 0.5, 0.0]
     }
+}
+
+/// Length in the scene of a unit of a layer, along the axis that is enlarged the most.
+fn unit_length(parent: &Mat4, scale: [f32; 3]) -> f32 {
+    let along = |axis: usize| {
+        let [x, y, z] = std::array::from_fn(|row| parent.0[axis * 4 + row]);
+        (x * x + y * y + z * z).sqrt() * scale[axis].abs()
+    };
+    along(0).max(along(1))
 }
 
 fn compute_parent_transform(
@@ -16016,6 +16396,226 @@ void main() {
         play(&mut renderer, None);
         let stopped = center(&renderer, 8.0);
         assert!(is_near(stopped, [51, 128, 255]), "{stopped:?}");
+    }
+
+    #[test]
+    fn the_zoom_of_a_scene_follows_its_timeline_script_and_option() {
+        // Workshop 2887099508 opens at 3x and shows the whole scene 15 seconds later.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let timeline = r#"{ "animation": {
+            "c0": [{ "frame": 0, "value": 3 }, { "frame": 60, "value": 1 }],
+            "options": { "fps": 30, "length": 60, "mode": "single" } }, "value": 3 }"#;
+        let script = r#"{ "script": "export function update(value) { return 1; }", "value": 3 }"#;
+        let option = r#"{ "user": "zoom", "value": 3 }"#;
+        let camera = r#", { "camera": "default", "name": "", "origin": "16 0 0", "zoom": 2 }"#;
+        let hidden = r#", { "camera": "default", "name": "", "zoom": 3, "visible": false }"#;
+        // Zoom of the scene, other objects, time, and the columns that the 10 unit dot covers.
+        let cases = [
+            ("1", "", 0.0, 27..37),
+            (timeline, "", 0.0, 17..47),
+            (timeline, "", 2.0, 27..37),
+            (script, "", 0.0, 27..37),
+            (option, "", 0.0, 22..42),
+            ("1", camera, 0.0, 0..10),
+            ("1", hidden, 0.0, 27..37),
+        ];
+        for (zoom, objects, time_sec, dot) in cases {
+            let scene = format!(
+                r#"{{ "general": {{ "orthogonalprojection": {{ "width": 64, "height": 64 }},
+                    "clearcolor": "0 0 0", "zoom": {zoom} }},
+                    "objects": [{{ "name": "Dot", "image": "models/bg.json", "origin": "32 32 0",
+                        "size": "10 10" }}{objects}] }}"#
+            );
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None)
+                .with_user_property_overrides([("zoom".to_string(), Value::from(2))].into());
+            let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load scene");
+            // Scripts run once the camera is set, so what they do to it shows in the next frame.
+            let draw = || renderer.render_to_rgba(&gpu, 64, 64, time_sec, None);
+            draw().expect("first frame");
+            let rgba = draw().expect("frame");
+            for x in [2, 13, 19, 24, 32, 40, 45, 50] {
+                let expected = if dot.contains(&x) { [255; 3] } else { [0; 3] };
+                let color = color_at(&rgba, x, 32);
+                assert!(
+                    is_near(color, expected),
+                    "{color:?} at {x} for zoom {zoom}{objects} at {time_sec} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_pointer_stays_on_what_a_zoomed_scene_shows() {
+        let gpu = headless_gpu();
+        let scene = br#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+            "zoom": 4 }, "objects": [] }"#;
+        let renderer = load_test_scene(&gpu, &[("scene.json", scene)]);
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert_eq!(renderer.cursor_world_pos(0.5, 0.5), [32.0, 32.0, 0.0]);
+        assert_eq!(renderer.cursor_world_pos(1.0, 0.0), [40.0, 40.0, 0.0]);
+    }
+
+    #[test]
+    fn images_of_effects_follow_the_size_on_screen() {
+        // A layer 2048 units wide, on a screen that shows eight of them in each pixel.
+        let mut fitted =
+            FittedTargets::new(2048.0 * EFFECT_DETAIL, (2048, 1024), [64, 2048], 0.125);
+        let size = |fitted: &FittedTargets| fitted.size().drawn;
+        assert_eq!(size(&fitted), (512, 256));
+        assert_eq!(fitted.size().nominal, Some((2048, 1024)));
+        assert!(!fitted.follow(0.13, 10.0), "too small a change");
+        // It grows at once, with some margin, and shrinks when it has not needed the size for a while.
+        assert!(fitted.follow(0.25, 10.1));
+        assert_eq!(size(&fitted), (1152, 576));
+        assert!(!fitted.follow(0.125, 10.2));
+        assert!(fitted.follow(0.125, 13.0));
+        assert_eq!(size(&fitted), (1024, 512));
+        assert!(fitted.follow(0.125, 16.0));
+        assert_eq!(size(&fitted), (512, 256));
+        // Never larger than the image itself, nor so small that nothing is left.
+        assert!(fitted.follow(100.0, 17.0));
+        assert_eq!(size(&fitted), (2048, 1024));
+        assert!(!fitted.follow(0.0, 18.0));
+        assert!(fitted.follow(0.0, 30.0) || fitted.follow(0.0, 40.0));
+        assert_eq!(size(&fitted), (64, 32));
+    }
+
+    #[test]
+    fn a_layer_changes_its_images_when_the_zoom_ends() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        // The first effect turns white after a second, so an image that is not drawn again shows.
+        let clock = br#"
+uniform float g_Time;
+void main() {
+    gl_FragColor = vec4(vec3(step(1.0, g_Time)), 1.0);
+}
+"#;
+        // The second one draws nothing if it is not told the same size all the time.
+        let copy = br#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Texture0Resolution;
+varying vec2 v_TexCoord;
+void main() {
+    float same = step(abs(g_Texture0Resolution.x - 256.0), 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb * same + 0.2, 1.0);
+}
+"#;
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 2048, "height": 2048 }, "zoom": {
+                "animation": { "c0": [{ "frame": 0, "value": 3 }, { "frame": 60, "value": 1 }],
+                    "options": { "fps": 30, "length": 60, "mode": "single" } }, "value": 3 } },
+            "objects": [{ "name": "Back", "image": "models/bg.json", "origin": "1024 1024 0",
+                "size": "2048 2048", "effects": [
+                    { "file": "effects/clock/effect.json" }, { "file": "effects/copy/effect.json" }] }]
+        }"#;
+        let files: [(&str, &[u8]); 12] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+            (
+                "effects/clock/effect.json",
+                br#"{"passes":[{"material":"materials/clock.json"}]}"#,
+            ),
+            (
+                "effects/copy/effect.json",
+                br#"{"passes":[{"material":"materials/copy.json"}]}"#,
+            ),
+            (
+                "materials/clock.json",
+                br#"{"passes":[{"shader":"effects/clock"}]}"#,
+            ),
+            (
+                "materials/copy.json",
+                br#"{"passes":[{"shader":"effects/copy"}]}"#,
+            ),
+            ("shaders/effects/clock.vert", vert),
+            ("shaders/effects/clock.frag", clock),
+            ("shaders/effects/copy.vert", vert),
+            ("shaders/effects/copy.frag", copy),
+        ];
+        let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        let mut renderer =
+            SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((256, 256)))
+                .expect("load scene");
+        assert_eq!(renderer.report().effects_loaded, 2);
+        // It keeps the large images until it has not needed them for a second.
+        for (time_sec, side, expected) in [
+            (0.0, 512, [51; 3]),
+            (5.0, 512, [255; 3]),
+            (7.0, 256, [255; 3]),
+        ] {
+            renderer.fit_effect_targets(&gpu, time_sec);
+            let SceneNode::Image(layer) = &renderer.nodes[0] else {
+                panic!("not an image layer");
+            };
+            let targets = layer.fitted_targets();
+            assert!(!targets.is_empty());
+            for target in targets {
+                assert_eq!(target.texture_size, (side, side), "at {time_sec} s");
+            }
+            let rgba = renderer
+                .render_to_rgba(&gpu, 64, 64, time_sec, None)
+                .expect("frame");
+            let color = color_at(&rgba, 32, 32);
+            assert!(is_near(color, expected), "{color:?} at {time_sec} s");
+        }
+    }
+
+    #[test]
+    fn a_mesh_needs_the_detail_of_its_most_stretched_part() {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]];
+        // The same triangle, taken from a piece of the image as large as it is and from a half of it.
+        let vertices = [0.1, 0.05].into_iter().flat_map(|size: f32| {
+            corners.map(|[x, y]| frame_pkg::MdlVertex {
+                position: [x, y, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                tex_coord: [x / 10.0 * size, y / 10.0 * size],
+                tex_coord_extra: [0.0; 2],
+                blend_indices: [0; 4],
+                blend_weights: [0.0; 4],
+            })
+        });
+        let mut mesh = frame_pkg::MdlSubmesh {
+            material_path: String::new(),
+            submesh_kind: 0,
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            vertex_flags: 0,
+            vertices: vertices.collect(),
+            indices: vec![0, 1, 2],
+            morph_slots: Vec::new(),
+        };
+        assert!((mesh_stretch(&mesh, [100.0, 100.0]) - 1.0).abs() < 1e-3);
+        mesh.indices = vec![0, 1, 2, 3, 4, 5];
+        assert!((mesh_stretch(&mesh, [100.0, 100.0]) - 2.0).abs() < 1e-3);
     }
 
     #[test]
