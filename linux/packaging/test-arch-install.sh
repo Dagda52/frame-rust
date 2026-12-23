@@ -71,7 +71,9 @@ verify_programs() {
 
 create_user_files() {
     as_user mkdir -p "$(dirname "$settings")" "$wallpaper"
+    # shellcheck disable=SC2016 # "$1" is for the inner shell
     as_user bash -c 'printf "%s\n" "{\"master_volume\":37}" > "$1"' _ "$settings"
+    # shellcheck disable=SC2016 # "$1" is for the inner shell
     as_user bash -c 'printf "%s\n" "{\"general\":{\"orthogonalprojection\":{\"width\":64,\"height\":64},\"clearcolor\":\"0.1 0.2 0.3\"},\"objects\":[]}" > "$1"' _ "$wallpaper/scene.json"
     settings_hash=$(sha256sum "$settings")
     wallpaper_hash=$(sha256sum "$wallpaper/scene.json")
