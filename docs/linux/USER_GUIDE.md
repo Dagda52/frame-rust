@@ -300,7 +300,9 @@ own playlist, every display shows its own wallpaper; this has no effect in **Clo
 | Ctrl + Alt + M | Mute or unmute |
 | Ctrl + Alt + N | Next wallpaper |
 
-These work everywhere on GNOME 48 and newer. GNOME asks you to confirm them. On GNOME 46 and 47
+These work everywhere on GNOME 48 and newer. GNOME asks you once to confirm them.
+**Cancel** turns **Enable global shortcuts** off; you can turn it on again at any time in
+**Settings**, **Playlists & Hotkeys**. On GNOME 46 and 47
 they do not work, even though the Settings page still lists them.
 
 Inside the app window: **/** searches, **Space** pauses, **Esc** closes menus.

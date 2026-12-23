@@ -978,6 +978,18 @@ impl UiApp {
                     HotkeyAction::NextWallpaper => self.handle_tray(TrayCommand::NextWallpaper),
                 }
             }
+            // A no to the desktop's shortcut question turns the setting off, which keeps the answer.
+            #[cfg(target_os = "linux")]
+            if self
+                .hotkeys
+                .as_mut()
+                .is_some_and(GlobalHotkeys::take_refusal)
+            {
+                self.hotkeys = None;
+                self.settings.global_hotkeys_enabled = false;
+                self.save_settings();
+                self.push_state_to_ui(None);
+            }
 
             // 4. Drain completed background Steam Workshop, external free sources, update check, and MSI download results.
             while let Ok(page_res) = self.workshop_rx.try_recv() {
