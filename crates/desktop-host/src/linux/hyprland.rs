@@ -110,7 +110,7 @@ fn parse_snapshot(raw: &[u8]) -> Option<ShellState> {
     Some(shell)
 }
 
-fn socket_directory() -> Option<PathBuf> {
+pub(crate) fn socket_directory() -> Option<PathBuf> {
     if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP")
         && !desktop
             .split(':')
@@ -145,9 +145,25 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 }
 
 fn query(path: &Path) -> Option<ShellState> {
+    parse_snapshot(&query_bytes(path, SNAPSHOT_REQUEST, MAX_RESPONSE_BYTES)?)
+}
+
+#[derive(Deserialize)]
+struct CursorPosition {
+    x: i32,
+    y: i32,
+}
+
+pub(crate) fn query_cursor(path: &Path) -> Option<(i32, i32)> {
+    let report: CursorPosition =
+        serde_json::from_slice(&query_bytes(path, b"j/cursorpos", 4096)?).ok()?;
+    Some((report.x, report.y))
+}
+
+fn query_bytes(path: &Path, request: &[u8], max_size: usize) -> Option<Vec<u8>> {
     let mut socket = connect(path).ok()?;
     socket.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-    socket.write_all(SNAPSHOT_REQUEST).ok()?;
+    socket.write_all(request).ok()?;
     let deadline = Instant::now() + IO_TIMEOUT;
     let mut raw = Vec::new();
     let mut buffer = [0; 8192];
@@ -159,9 +175,9 @@ fn query(path: &Path) -> Option<ShellState> {
         socket.set_read_timeout(Some(remaining)).ok()?;
         let count = socket.read(&mut buffer).ok()?;
         if count == 0 {
-            return parse_snapshot(&raw);
+            return Some(raw);
         }
-        if raw.len() + count > MAX_RESPONSE_BYTES {
+        if raw.len() + count > max_size {
             return None;
         }
         raw.extend_from_slice(&buffer[..count]);

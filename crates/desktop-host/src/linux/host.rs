@@ -22,6 +22,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::{Connection, EventQueue};
 
 use super::backend::{BackendKind, ShellBackend, create_backend, select_backend};
+use super::cursor::CursorWatch;
 use super::gnome::{StageMonitor, apply_primary, cursor_snapshot_from_signal, stage_monitors};
 use super::monitor::monitors_from_state;
 use super::signals::{self, AppIdentity, ShellState};
@@ -75,6 +76,7 @@ pub struct DesktopHost {
     stage: Vec<Option<StageMonitor>>,
     last_cursor: Option<CursorSnapshot>,
     last_cursor_report: Option<(i32, i32, i32)>,
+    cursor_watch: Option<CursorWatch>,
     pause_states: Arc<HashMap<String, PauseReason>>,
     app_rule_mute: bool,
     /// Names of the last focused application, so `/proc` is read once per focus change.
@@ -168,6 +170,7 @@ impl DesktopHost {
             closed_outputs: HashSet::new(),
             last_cursor: None,
             last_cursor_report: None,
+            cursor_watch: None,
             connection_dead: false,
             hidden: false,
             backend,
@@ -206,8 +209,13 @@ impl DesktopHost {
         self.last_cursor.as_ref()
     }
 
-    /// Refreshes the cursor from the extension's latest report and returns the snapshot.
+    /// Starts optional layer-shell tracking on demand and returns the latest cursor snapshot.
     pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            self.cursor_watch
+                .get_or_insert_with(CursorWatch::start)
+                .request();
+        }
         self.refresh_cursor();
         self.last_cursor.as_ref()
     }
@@ -600,6 +608,17 @@ impl DesktopHost {
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
     fn refresh_cursor(&mut self) -> Option<CursorSnapshot> {
+        if self.backend.kind() == BackendKind::WlrLayerShell {
+            let snapshot = self
+                .cursor_watch
+                .as_ref()
+                .and_then(|watch| watch.snapshot(&self.state, &self.monitors_cache));
+            if self.last_cursor == snapshot {
+                return None;
+            }
+            self.last_cursor = snapshot;
+            return self.last_cursor.clone();
+        }
         let report = self.backend.latest_cursor()?;
         if self.last_cursor_report == Some(report) {
             return None;

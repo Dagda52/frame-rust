@@ -8,6 +8,7 @@
 //! Free functions return a neutral value or `Unsupported`.
 
 mod backend;
+mod cursor;
 mod event;
 mod gnome;
 mod host;
