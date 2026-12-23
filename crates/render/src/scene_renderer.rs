@@ -2435,6 +2435,7 @@ impl SceneRenderer {
         max_viewport: Option<(u32, u32)>,
         quality: SceneQualityConfig,
     ) -> Result<Self> {
+        let _shared_pipelines = SharedPipelines::begin();
         let scale_f = f32::from(quality.render_scale_percent.clamp(50, 100)) / 100.0;
         let scaled_viewport = max_viewport.map(|(w, h)| {
             (
@@ -10786,6 +10787,40 @@ fn apply_user_shader_values(
     }
 }
 
+/// Everything that makes one pass's pipeline differ from another's: both shaders, then the
+/// fixed-function state.
+type PipelineKey = (String, String, String);
+
+#[derive(Clone)]
+struct BuiltPipeline {
+    pipeline: wgpu::RenderPipeline,
+    vs_layout: wgpu::BindGroupLayout,
+    fs_layout: wgpu::BindGroupLayout,
+}
+
+thread_local! {
+    static LOAD_PIPELINES: RefCell<Option<HashMap<PipelineKey, BuiltPipeline>>> =
+        const { RefCell::new(None) };
+}
+
+/// While this lives, identical passes built on this thread share one pipeline. Scenes often put
+/// the same effect on dozens of layers, and every compiled copy holds driver and compiler memory
+/// for as long as the wallpaper runs. It ends with the load, so nothing outlives its device.
+struct SharedPipelines;
+
+impl SharedPipelines {
+    fn begin() -> Self {
+        LOAD_PIPELINES.set(Some(HashMap::new()));
+        Self
+    }
+}
+
+impl Drop for SharedPipelines {
+    fn drop(&mut self) {
+        LOAD_PIPELINES.set(None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_compiled_pass(
     device: &wgpu::Device,
@@ -10807,21 +10842,32 @@ fn build_compiled_pass(
     pre_copies: Vec<(Arc<GpuTexture>, Arc<GpuTexture>)>,
     fallback_white: &Arc<GpuTexture>,
 ) -> Result<CompiledPass> {
+    let cull_mode = match cullmode {
+        Some("normal") => Some(wgpu::Face::Back),
+        _ => None,
+    };
+    let key: PipelineKey = (
+        vs_meta.wgsl.clone(),
+        fs_meta.wgsl.clone(),
+        format!(
+            "{target_format:?} {blend:?} {write_mask:?} {depth_stencil:?} {cull_mode:?} {:?}",
+            vs_meta.attribute_locations
+        ),
+    );
+    let shared = LOAD_PIPELINES.with_borrow(|built| built.as_ref()?.get(&key).cloned());
+
     let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let (vs_layout, vs_ubo, vs_bind_group) = create_stage_bindings(
-        device,
-        &vs_meta,
-        wgpu::ShaderStages::VERTEX,
-        &textures,
-        fallback_white,
-    );
-    let (fs_layout, fs_ubo, fs_bind_group) = create_stage_bindings(
-        device,
-        &fs_meta,
-        wgpu::ShaderStages::FRAGMENT,
-        &textures,
-        fallback_white,
-    );
+    let (vs_layout, fs_layout) = match &shared {
+        Some(built) => (built.vs_layout.clone(), built.fs_layout.clone()),
+        None => (
+            create_stage_layout(device, &vs_meta, wgpu::ShaderStages::VERTEX),
+            create_stage_layout(device, &fs_meta, wgpu::ShaderStages::FRAGMENT),
+        ),
+    };
+    let (vs_ubo, vs_bind_group) =
+        create_stage_bindings(device, &vs_layout, &vs_meta, &textures, fallback_white);
+    let (fs_ubo, fs_bind_group) =
+        create_stage_bindings(device, &fs_layout, &fs_meta, &textures, fallback_white);
     let mut page_fs_bind_groups = Vec::new();
     if spritesheet_pages.len() > 1 {
         let mut page_tex_slots = textures.clone();
@@ -10841,69 +10887,84 @@ fn build_compiled_pass(
         }
     }
 
-    let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&shader_module_label("vs", label)),
-        source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.clone().into()),
-    });
-    let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&shader_module_label("fs", label)),
-        source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.clone().into()),
-    });
+    let pipeline = match &shared {
+        Some(built) => built.pipeline.clone(),
+        None => {
+            let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&shader_module_label("vs", label)),
+                source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.clone().into()),
+            });
+            let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&shader_module_label("fs", label)),
+                source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.clone().into()),
+            });
 
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("pl-{label}")),
-        bind_group_layouts: &[Some(&vs_layout), Some(&fs_layout)],
-        immediate_size: 0,
-    });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&format!("pl-{label}")),
+                bind_group_layouts: &[Some(&vs_layout), Some(&fs_layout)],
+                immediate_size: 0,
+            });
 
-    let cull_mode = match cullmode {
-        Some("normal") => Some(wgpu::Face::Back),
-        _ => None,
+            let vert_attrs = SceneVertex::build_attributes(&vs_meta.attribute_locations);
+            let vert_layout = wgpu::VertexBufferLayout {
+                array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vert_attrs,
+            };
+
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("rp-{label}")),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vs_module,
+                    entry_point: Some("main"),
+                    buffers: &[Some(vert_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fs_module,
+                    entry_point: Some("main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(blend),
+                        write_mask,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        }
     };
-
-    let vert_attrs = SceneVertex::build_attributes(&vs_meta.attribute_locations);
-    let vert_layout = wgpu::VertexBufferLayout {
-        array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &vert_attrs,
-    };
-
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("rp-{label}")),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &vs_module,
-            entry_point: Some("main"),
-            buffers: &[Some(vert_layout)],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &fs_module,
-            entry_point: Some("main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: target_format,
-                blend: Some(blend),
-                write_mask,
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode,
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
 
     if let Some(err) = pollster::block_on(error_scope.pop()) {
         return Err(RenderError::ShaderCompile(err.to_string()));
+    }
+
+    if shared.is_none() {
+        LOAD_PIPELINES.with_borrow_mut(|built| {
+            if let Some(built) = built {
+                built.insert(
+                    key,
+                    BuiltPipeline {
+                        pipeline: pipeline.clone(),
+                        vs_layout: vs_layout.clone(),
+                        fs_layout: fs_layout.clone(),
+                    },
+                );
+            }
+        });
     }
 
     Ok(CompiledPass {
@@ -12719,15 +12780,13 @@ fn write_json_uniform(dst: &mut [u8], offset: usize, glsl_type: &str, val: &Valu
     }
 }
 
-fn create_stage_bindings(
+fn create_stage_layout(
     device: &wgpu::Device,
     shader: &TranslatedShader,
     visibility: wgpu::ShaderStages,
-    layer_textures: &[Arc<GpuTexture>],
-    fallback_white: &Arc<GpuTexture>,
-) -> (wgpu::BindGroupLayout, Option<wgpu::Buffer>, wgpu::BindGroup) {
+) -> wgpu::BindGroupLayout {
     let mut layout_entries = Vec::new();
-    let ubo = if !shader.uniforms.is_empty() {
+    if !shader.uniforms.is_empty() {
         layout_entries.push(wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility,
@@ -12738,16 +12797,7 @@ fn create_stage_bindings(
             },
             count: None,
         });
-        let size = u64::from(shader.uniform_buffer_size.max(16));
-        Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("we-stage-ubo"),
-            size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }))
-    } else {
-        None
-    };
+    }
 
     for s in &shader.samplers {
         layout_entries.push(wgpu::BindGroupLayoutEntry {
@@ -12772,21 +12822,37 @@ fn create_stage_bindings(
         });
     }
 
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("we-stage-bgl"),
         entries: &layout_entries,
-    });
+    })
+}
 
+/// The uniform buffer and bindings of one stage of one pass.
+fn create_stage_bindings(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shader: &TranslatedShader,
+    layer_textures: &[Arc<GpuTexture>],
+    fallback_white: &Arc<GpuTexture>,
+) -> (Option<wgpu::Buffer>, wgpu::BindGroup) {
+    let ubo = (!shader.uniforms.is_empty()).then(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("we-stage-ubo"),
+            size: u64::from(shader.uniform_buffer_size.max(16)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
     let bind_group = create_stage_bind_group_with_layout(
         device,
-        &layout,
+        layout,
         &shader.samplers,
         ubo.as_ref(),
         layer_textures,
         fallback_white,
     );
-
-    (layout, ubo, bind_group)
+    (ubo, bind_group)
 }
 
 fn create_stage_bind_group_with_layout(
