@@ -3,6 +3,7 @@
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use image::DynamicImage;
 use image::imageops::FilterType;
 
 /// Longest side kept. Wallpapers show covers small, but some players send 3000 px.
@@ -42,7 +43,14 @@ impl MediaCover {
     /// Decodes the image file (PNG, JPEG, WebP, BMP or GIF) a player gave as cover.
     #[must_use]
     pub fn decode(file: &[u8]) -> Option<Self> {
-        let image = image::load_from_memory(file).ok()?;
+        Self::decode_from(file, "")
+    }
+
+    /// [`Self::decode`] for the picture the player `source_app_id` gave, without what that player
+    /// adds around the cover.
+    #[must_use]
+    pub fn decode_from(file: &[u8], source_app_id: &str) -> Option<Self> {
+        let image = without_player_frame(image::load_from_memory(file).ok()?, source_app_id);
         let image = if image.width().max(image.height()) > MAX_SIDE {
             image.resize(MAX_SIDE, MAX_SIDE, FilterType::Triangle)
         } else {
@@ -98,6 +106,45 @@ impl MediaCover {
             .copied()
             .collect();
         (crop_width, crop_height, pixels)
+    }
+}
+
+/// Spotify hands Windows a 300x300 picture: the cover in a 234x234 square at the top, plain margins
+/// at its sides and its logo below. Returns the cover alone, at the size it was sent.
+///
+/// The margins are checked first, so that a version that sends the whole cover is left as it is.
+#[must_use]
+pub fn without_player_frame(image: DynamicImage, source_app_id: &str) -> DynamicImage {
+    const SIZE: u32 = 300;
+    const LEFT: u32 = 33;
+    const SIDE: u32 = 234;
+    if !source_app_id.to_ascii_lowercase().contains("spotify")
+        || (image.width(), image.height()) != (SIZE, SIZE)
+    {
+        return image;
+    }
+    let pixels = image.to_rgba8();
+    let margin = *pixels.get_pixel(0, 0);
+    // Compression leaves plain areas slightly uneven, and hidden pixels may hold any color.
+    let is_margin = |x: u32, y: u32| {
+        let pixel = pixels.get_pixel(x, y);
+        (pixel[3] < 8 && margin[3] < 8)
+            || pixel
+                .0
+                .iter()
+                .zip(margin.0)
+                .all(|(a, b)| a.abs_diff(b) <= 8)
+    };
+    // One column next to the cover is left out, where its edge may be smoothed.
+    let framed = (0..SIDE).all(|y| {
+        (0..LEFT - 1)
+            .chain(LEFT + SIDE + 1..SIZE)
+            .all(|x| is_margin(x, y))
+    });
+    if framed {
+        image.crop_imm(LEFT, 0, SIDE, SIDE)
+    } else {
+        image
     }
 }
 
@@ -333,6 +380,40 @@ mod tests {
         assert_eq!(cover, MediaCover::decode(&red).expect("decode"));
         assert_ne!(cover, MediaCover::decode(&blue).expect("decode"));
         assert!(MediaCover::decode(b"not an image").is_none());
+    }
+
+    #[test]
+    fn takes_the_frame_off_what_spotify_sends() {
+        // The layout Spotify uses: cover, plain margins, logo below.
+        let framed = |margin: [u8; 4]| {
+            image::RgbaImage::from_fn(300, 300, |x, y| {
+                image::Rgba(match (x, y) {
+                    (33..267, 0..234) => [x as u8, y as u8, 90, 255],
+                    (90..210, 250..285) => [30, 215, 96, 255],
+                    _ => margin,
+                })
+            })
+        };
+        for margin in [[0, 0, 0, 0], [0, 0, 0, 255], [255, 255, 255, 255]] {
+            let cover = without_player_frame(framed(margin).into(), "Spotify.exe").into_rgba8();
+            assert_eq!(cover.dimensions(), (234, 234), "{margin:?}");
+            assert_eq!(cover.get_pixel(0, 0).0, [33, 0, 90, 255]);
+            assert_eq!(cover.get_pixel(233, 233).0, [10, 233, 90, 255]);
+        }
+        let store = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        assert_eq!(
+            without_player_frame(framed([0; 4]).into(), store).width(),
+            234
+        );
+        // Other players, and a cover that fills the whole picture, are left alone.
+        let other = without_player_frame(framed([0; 4]).into(), "chrome.exe");
+        assert_eq!(other.width(), 300);
+        let whole =
+            image::RgbaImage::from_fn(300, 300, |x, y| image::Rgba([x as u8, y as u8, 90, 255]));
+        assert_eq!(
+            without_player_frame(whole.into(), "Spotify.exe").width(),
+            300
+        );
     }
 
     #[test]

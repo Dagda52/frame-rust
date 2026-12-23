@@ -354,7 +354,9 @@ fn smtc_worker_loop(
         let now = Instant::now();
         if snap.thumbnail_rev != last_sent.thumbnail_rev {
             let image = snap.thumbnail_bytes.as_deref();
-            cover = image.and_then(MediaCover::decode).map(Arc::new);
+            cover = image
+                .and_then(|file| MediaCover::decode_from(file, &snap.source_app_id))
+                .map(Arc::new);
         }
         snap.cover.clone_from(&cover);
 

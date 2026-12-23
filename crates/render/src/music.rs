@@ -12,7 +12,9 @@ use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
 };
 use fontdue::{Font, FontSettings};
-use frame_audio::{AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState};
+use frame_audio::{
+    AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState, without_player_frame,
+};
 use image::GenericImageView;
 use image::imageops::FilterType;
 use wgpu::util::DeviceExt;
@@ -684,7 +686,7 @@ impl MusicRenderer {
         let thumb_changed = snap.thumbnail_rev != self.last_thumbnail_rev;
         if thumb_changed {
             self.last_thumbnail_rev = snap.thumbnail_rev;
-            self.apply_thumbnail(gpu, snap.thumbnail_bytes.as_deref());
+            self.apply_thumbnail(gpu, snap.thumbnail_bytes.as_deref(), &snap.source_app_id);
         }
         self.media = snap;
         self.media_synced_at = now;
@@ -987,14 +989,17 @@ impl MusicRenderer {
         pos
     }
 
-    fn apply_thumbnail(&mut self, gpu: &GpuContext, bytes: Option<&[u8]>) {
+    fn apply_thumbnail(&mut self, gpu: &GpuContext, bytes: Option<&[u8]>, source: &str) {
         std::mem::swap(&mut self.bg_prev, &mut self.bg_curr);
         std::mem::swap(&mut self.art_prev, &mut self.art_curr);
         self.has_art_prev = self.has_art_curr;
         self.art_aspect_prev = self.art_aspect_curr;
         self.palette_prev = self.palette_curr;
 
-        if let Some(img) = bytes.and_then(decode_thumbnail_bounded) {
+        let cover = bytes
+            .and_then(decode_thumbnail_bounded)
+            .map(|img| without_player_frame(img, source));
+        if let Some(img) = cover {
             let (src_w, src_h) = img.dimensions();
             self.art_aspect_curr = (src_w.max(1) as f32 / src_h.max(1) as f32).clamp(0.4, 2.5);
 
