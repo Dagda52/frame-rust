@@ -20,6 +20,7 @@ use windows::Media::Control::{
 use windows::Storage::Streams::DataReader;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+use crate::cover::MediaCover;
 pub use crate::media_types::{
     MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
 };
@@ -311,6 +312,7 @@ fn smtc_worker_loop(
     let mut manager = request_smtc_manager(stop_flag);
     let mut last_sent = MediaMetadataSnapshot::default();
     let mut art_cache = ArtworkCache::default();
+    let mut cover: Option<Arc<MediaCover>> = None;
     let mut initialized = false;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -329,7 +331,7 @@ fn smtc_worker_loop(
             }
         }
 
-        let snap = manager
+        let mut snap = manager
             .as_ref()
             .map(|m| {
                 query_current_media(
@@ -350,6 +352,11 @@ fn smtc_worker_loop(
                 }
             });
         let now = Instant::now();
+        if snap.thumbnail_rev != last_sent.thumbnail_rev {
+            let image = snap.thumbnail_bytes.as_deref();
+            cover = image.and_then(MediaCover::decode).map(Arc::new);
+        }
+        snap.cover.clone_from(&cover);
 
         let meta_changed = !initialized || snap.metadata_or_state_differs(&last_sent);
         let timeline_changed = !initialized

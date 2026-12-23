@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "vorbis", "wav", "flac"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 tracing = "0.1.44"
 
 [target.'cfg(windows)'.dependencies]

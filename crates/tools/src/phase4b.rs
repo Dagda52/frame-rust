@@ -8,6 +8,7 @@ use std::collections::HashMap;
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::Ordering;
 #[cfg(any(windows, target_os = "linux"))]
@@ -15,10 +16,13 @@ use std::time::Duration;
 use std::time::Instant;
 
 use frame_audio::{
-    AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
+    AudioSpectrumSnapshot, MediaCover, MediaMetadataSnapshot,
+    MediaPlaybackState as AudioMediaPlaybackState,
 };
 #[cfg(any(windows, target_os = "linux"))]
-use frame_audio::{OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
+use frame_audio::{
+    MediaSourceFilter, OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
+};
 #[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -61,6 +65,12 @@ fn apply_sound_ops(player: &mut SceneSoundPlayer, ops: Vec<ScriptSoundOp>) {
             ScriptSoundOp::Volume(name, volume) => player.set_layer_volume(&name, volume),
         }
     }
+}
+
+/// Follows what is playing, with its cover: scenes show it and take colors from it.
+#[cfg(any(windows, target_os = "linux"))]
+fn start_media_monitor() -> SmtcMediaMonitor {
+    SmtcMediaMonitor::start_with_options(MediaSourceFilter::All, true, false)
 }
 
 /// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
@@ -137,7 +147,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
     }
     let t0 = Instant::now();
-    let renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
+    let mut renderer = SceneRenderer::load_offscreen_for_viewport_with_quality(
         &gpu,
         &assets,
         Some((width, height)),
@@ -159,7 +169,15 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         renderer.set_audio_spectrum(snap);
     }
     if demo_media {
-        renderer.dispatch_media(&MediaMetadataSnapshot {
+        // Four squares, to tell how the cover is placed.
+        let side = 128;
+        let pixels = (0..side * side).flat_map(|i| match (i % side < 64, i / side < 64) {
+            (true, true) => [230, 30, 60, 255],
+            (false, true) => [20, 160, 230, 255],
+            (true, false) => [240, 200, 40, 255],
+            (false, false) => [40, 200, 120, 255],
+        });
+        let media = MediaMetadataSnapshot {
             title: "Bohemian Rhapsody - Remastered 2011".to_string(),
             artist: "Queen".to_string(),
             sub_title: String::new(),
@@ -168,8 +186,10 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             state: AudioMediaPlaybackState::Playing,
             position_sec: 42.0,
             duration_sec: 354.0,
+            cover: MediaCover::from_rgba(side, side, pixels.collect()).map(Arc::new),
             ..Default::default()
-        });
+        };
+        renderer.dispatch_media(&gpu, &media);
         // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
         let mut t = 0.0f32;
         while t < time_sec {
@@ -653,7 +673,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .renderer
         .uses_audio()
         .then(WasapiLoopbackCapture::start);
-    let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
+    let mut smtc_monitor = bundle.renderer.uses_media().then(start_media_monitor);
     let mut media_rev = 0u64;
     let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
     // Added music plays instead of the scene's own sounds, at the wallpaper's volume.
@@ -864,6 +884,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
                 unpainted = crate::unpainted_monitors(&host);
+                media_rev = 0;
             }
             if manual_paused || ev.all_monitors_paused() {
                 #[cfg(target_os = "linux")]
@@ -1020,7 +1041,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if let Some(ref smtc) = smtc_monitor
             && let Some(snap) = smtc.snapshot_if_changed(&mut media_rev)
         {
-            bundle.renderer.dispatch_media(&snap);
+            bundle.renderer.dispatch_media(&bundle.gpu, &snap);
         }
         let cursor = if bundle.renderer.needs_cursor_tracking() {
             host.sample_cursor_now().cloned()

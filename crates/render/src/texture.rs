@@ -7,6 +7,7 @@ use crate::context::GpuContext;
 use crate::error::{RenderError, Result};
 
 /// GPU-resident texture + sampler pair with WE padding UV scaling metadata.
+#[derive(Clone)]
 pub struct GpuTexture {
     /// Underlying `wgpu::Texture` (kept alive for `view`).
     pub texture: wgpu::Texture,
@@ -184,6 +185,46 @@ impl GpuTexture {
             format: wgpu::TextureFormat::Rgba8Unorm,
             we_format_id: 0,
         }
+    }
+
+    /// Like [`Self::from_rgba_pixels`], with mipmaps, for images shown much smaller than they are.
+    #[must_use]
+    pub fn from_rgba_mipmapped(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        flags_raw: u32,
+        label: &str,
+    ) -> Self {
+        let Some(image) = image::RgbaImage::from_raw(width, height, rgba) else {
+            return Self::solid_rgba(gpu, [0, 0, 0, 0], label);
+        };
+        let mut images = vec![image];
+        while let Some(last) = images.last()
+            && last.width().max(last.height()) > 1
+        {
+            let (w, h) = ((last.width() / 2).max(1), (last.height() / 2).max(1));
+            images.push(image::imageops::thumbnail(last, w, h));
+        }
+        let levels: Vec<(u32, u32, &[u8], u32, u32)> = images
+            .iter()
+            .map(|i| {
+                let (w, h) = i.dimensions();
+                (w, h, i.as_raw().as_slice(), w * 4, h)
+            })
+            .collect();
+        upload_raw_2d_mips(
+            gpu,
+            label,
+            wgpu::TextureFormat::Rgba8Unorm,
+            (width, height),
+            (width, height),
+            &levels,
+            flags_raw,
+            false,
+            0,
+        )
     }
 
     /// Creates an uncompressed `Rgba8Unorm` GPU texture usable as both a sampled texture and a

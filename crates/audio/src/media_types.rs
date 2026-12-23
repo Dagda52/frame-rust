@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::cover::MediaCover;
+
 /// Transport action dispatched to the active OS media session via SMTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaTransportCommand {
@@ -142,6 +144,8 @@ pub struct MediaMetadataSnapshot {
     pub thumbnail_bytes: Option<Arc<[u8]>>,
     /// Monotonic revision incremented only when `thumbnail_bytes` changes.
     pub thumbnail_rev: u64,
+    /// The image in `thumbnail_bytes`, with its colors.
+    pub cover: Option<Arc<MediaCover>>,
 }
 
 impl PartialEq for MediaMetadataSnapshot {
@@ -173,6 +177,16 @@ impl MediaMetadataSnapshot {
             || self.source_app_id != other.source_app_id
             || self.state != other.state
             || self.thumbnail_rev != other.thumbnail_rev
+    }
+
+    /// Returns `true` if anything about the track itself differs.
+    #[must_use]
+    pub fn track_differs(&self, other: &Self) -> bool {
+        self.title != other.title
+            || self.artist != other.artist
+            || self.sub_title != other.sub_title
+            || self.album_title != other.album_title
+            || self.album_artist != other.album_artist
     }
 
     /// Returns `true` when both snapshots refer to the same track (used to avoid re-reading
