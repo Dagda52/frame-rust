@@ -1034,6 +1034,8 @@ dependencies = [
  "png",
  "raw-window-handle",
  "rustix",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "tracing",
  "wayland-backend",

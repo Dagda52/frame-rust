@@ -23,6 +23,9 @@ Setups with several displays were tested with virtual displays only, not with re
 
 ## Install
 
+On Arch Linux, use the [Arch package recipe](../../linux/packaging/arch/README.md).
+The steps below are for Debian and Ubuntu.
+
 There is no ready-made Linux package on the project's releases page yet. You need a
 `frame-rust_<version>_amd64.deb` file from someone who built it, or you can
 [build it yourself](../linux.md#packaging).

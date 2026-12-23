@@ -1,0 +1,56 @@
+# Development package. Publish to the AUR only once Linux desktop support is merged upstream.
+pkgname=frame-rust-git
+pkgver=2.5.2.r588.g7cdd071f87dd
+pkgrel=1
+pkgdesc='Animated desktop wallpapers for Wayland (experimental)'
+arch=('x86_64')
+url='https://github.com/aliumutidiz/frame-rust'
+license=('GPL-3.0-only')
+depends=('alsa-lib' 'bubblewrap' 'ca-certificates' 'cairo' 'gdk-pixbuf2' 'glib2'
+         'glibc' 'gtk3' 'gtk-layer-shell' 'hicolor-icon-theme' 'libgcc' 'libglvnd'
+         'libpulse' 'libsoup3' 'mpv' 'pango' 'ttf-dejavu' 'vulkan-driver'
+         'vulkan-icd-loader' 'wayland' 'webkit2gtk-4.1' 'xdg-dbus-proxy' 'xdg-utils')
+makedepends=('git' 'imagemagick' 'rust')
+optdepends=('ffmpeg: merge YouTube video and audio tracks'
+            'yt-dlp: YouTube wallpapers'
+            'gst-plugins-good: media playback in web wallpapers'
+            'gst-plugins-bad: additional web wallpaper codecs'
+            'gst-libav: additional web wallpaper codecs'
+            'xdg-desktop-portal: global shortcuts on supported desktops')
+provides=('frame-rust')
+conflicts=('frame-rust')
+# Cargo already strips the release binaries and uses thin LTO. GCC LTO objects
+# in native dependencies (such as aws-lc-sys) cannot be linked by rust-lld.
+options=('!debug' '!lto')
+source=("frame-rust::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/frame-rust"
+    local version
+    version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+    printf '%s.r%s.g%s\n' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=12 HEAD)"
+}
+
+prepare() {
+    cd "$srcdir/frame-rust"
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "$srcdir/frame-rust"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    unset FRAME_UI_BIN FRAME_TOOLS_BIN
+    source linux/packaging/common.sh
+    CARGO_NET_OFFLINE=true build_binaries
+}
+
+package() {
+    cd "$srcdir/frame-rust"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    source linux/packaging/common.sh
+    FRAME_UI_BIN="$TARGET_DIR/release/frame-ui" \
+        FRAME_TOOLS_BIN="$TARGET_DIR/release/frame-tools" build_binaries
+    install_tree "$pkgdir/usr"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

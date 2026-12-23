@@ -9,11 +9,23 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 use super::backend::{BackendKind, BackendMonitor, ShellBackend};
+use super::hyprland::HyprlandWatch;
+use super::signals::ShellState;
 use super::wayland::WaylandState;
 use crate::{DesktopHostError, MonitorInfo, Result};
 
 /// Layer shell places windows directly; output discovery is handled by the Wayland host.
-pub(crate) struct LayerShellBackend;
+pub(crate) struct LayerShellBackend {
+    hyprland: Option<HyprlandWatch>,
+}
+
+impl LayerShellBackend {
+    pub(crate) fn new() -> Self {
+        Self {
+            hyprland: HyprlandWatch::start(),
+        }
+    }
+}
 
 impl ShellBackend for LayerShellBackend {
     fn kind(&self) -> BackendKind {
@@ -30,6 +42,20 @@ impl ShellBackend for LayerShellBackend {
 
     fn latest_cursor(&self) -> Option<(i32, i32, i32)> {
         None
+    }
+
+    fn window_state(&self) -> Option<ShellState> {
+        self.hyprland.as_ref()?.state()
+    }
+
+    fn window_state_pending(&self) -> bool {
+        self.hyprland.as_ref().is_some_and(HyprlandWatch::pending)
+    }
+
+    fn take_window_state_changed(&self) -> bool {
+        self.hyprland
+            .as_ref()
+            .is_some_and(HyprlandWatch::take_changed)
     }
 }
 

@@ -1,6 +1,6 @@
 # Linux manual test list
 
-Checks that need a real GNOME Wayland session, real hardware or downloaded media. This is the
+Checks that need a real Wayland session, real hardware or downloaded media. This is the
 Linux counterpart of [`docs/MANUAL_TESTS.md`](../MANUAL_TESTS.md). Copy the tables into your
 report and mark each row Pass, Fail or Not run.
 
@@ -35,8 +35,51 @@ env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- bash linux/scripts/run-dbu
 linux/packaging/build-deb.sh
 ```
 
-Tests that need a compositor run in a private headless GNOME Shell. See the header of
-`linux/scripts/headless-gnome.sh`. Do not run them against your own desktop session.
+GNOME integration tests run in a private headless GNOME Shell. See the header of
+`linux/scripts/headless-gnome.sh`. Do not run those tests against your own desktop session.
+
+## Native Hyprland regression checks
+
+Run from an active Hyprland session after building the new branch. The smoke script requires
+`hyprctl`, `jq`, `ffmpeg` and GNU `timeout`. It creates its own scene and video and temporarily
+maps muted wallpapers for a few seconds. Settings and generated files are isolated in a temporary
+directory. It does not change compositor configuration, dispatch window commands, install anything
+or require the GNOME extension.
+
+```sh
+linux/scripts/test-hyprland.sh
+```
+
+The script checks the selected layer-shell backend, output count, repeated host configuration,
+color rendering on one and all outputs, scene and video rendering, clean process exit and a named
+error for an invalid output. It checks actual Wayland buffer attachments. It cannot tell whether
+another wallpaper daemon obscures those surfaces, whether the pixels look correct or whether input
+is unaffected. Verify those separately on the desktop.
+
+Use the existing pause diagnostic to record transitions while exercising the following steps.
+Run in a terminal, then focus the test application. Keep the terminal open until the diagnostic
+finishes.
+
+```sh
+FRAME_PAUSE_SECONDS=90 cargo test --locked -p frame-desktop-host print_pause_states -- --ignored --nocapture
+```
+
+| Action | Expected policy behavior |
+| --- | --- |
+| Fullscreen a window on the active workspace, then exit fullscreen | Covered output pauses, then resumes |
+| Maximize a window, then unmaximize | With pause-on-maximized enabled, covered output pauses, then resumes |
+| Switch to a workspace without the fullscreen window; return | Wallpaper resumes while the fullscreen window is hidden, and pauses on return |
+| Focus a different output while a fullscreen window remains visible | Covered output stays paused; other outputs remain active |
+| Move the fullscreen window to a different output | Old output resumes, new covered output pauses |
+| Float a window without covering the output | Wallpaper stays active |
+| Run with `FRAME_PAUSE_RULES=app_id=keep` or `app_id=pause` (replace `app_id` with a real Wayland app ID) | Foreground app rule takes effect and clears when focus leaves |
+| Stop a live wallpaper with Ctrl+C, then start it again | No stale surface; the worker starts and stops cleanly |
+| Move the mouse and type with the wallpaper running | Normal windows receive input; the wallpaper receives no input |
+
+For the existing foreign-toplevel fallback, maximized and visible but unfocused fullscreen windows
+are known limitations. Record actual outcomes separately from desired policy behavior. See
+[GNOME details](GNOME.md#auto-pause) for the fallback limitations. Rows requiring a second output,
+real hotplug or mixed scale are **Not run** unless that hardware is available.
 
 ## Install and first start
 
@@ -122,6 +165,7 @@ Tests that need a compositor run in a private headless GNOME Shell. See the head
 | Ubuntu 26.10, GNOME 51 | Passed in a virtual machine with software rendering. |
 | GNOME 46 | Partial checks only; see [known limits](GNOME.md#known-limits). |
 | GNOME 47, 48, 49 | Not run |
+| Hyprland 0.56.2, Omarchy (Arch), Intel Iris Xe, eDP-1 1920×1080 at 60 Hz and scale 1.25 | PR #92 baseline `7cdd071`: native smoke script passed. Fullscreen paused, switching away resumed, returning paused again, and closing resumed. Maximized window left the wallpaper active (known fallback limitation). Actual desktop input and multi-output behavior were not tested. |
 | Several real monitors, real hotplug | Not run (virtual displays only) |
 | Drag and drop from a file manager | Not run |
 | NVIDIA-only systems | Not run |

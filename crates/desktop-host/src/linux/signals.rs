@@ -172,12 +172,26 @@ pub(crate) fn pause_signals(
     }
 }
 
+/// Maps workspace-aware fullscreen reports onto known output handles.
+pub(crate) fn fullscreen_monitors(monitors: &[MonitorInfo], shell: &ShellState) -> Vec<isize> {
+    shell
+        .monitors
+        .iter()
+        .filter(|window| window.fullscreen)
+        .filter_map(|window| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.device_name == window.connector)
+        })
+        .map(|monitor| monitor.handle)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        AppRuleBehavior, PausePolicy, PauseReason, evaluate_app_rule_mute, evaluate_pause_states,
-    };
+    use crate::pause::evaluate_pause_states_with_fullscreen;
+    use crate::{AppRuleBehavior, PausePolicy, PauseReason, evaluate_app_rule_mute};
 
     fn monitors() -> Vec<MonitorInfo> {
         [("Meta-0", 1, 0), ("Meta-1", 2, 1920)]
@@ -218,10 +232,15 @@ mod tests {
     fn reasons(shell: &ShellState, system: SystemState, policy: &PausePolicy) -> Vec<PauseReason> {
         let monitors = monitors();
         let signals = pause_signals(&monitors, Some(shell), system, None);
-        evaluate_pause_states(&monitors, &signals, policy)
-            .into_iter()
-            .map(|(_, reason)| reason)
-            .collect()
+        evaluate_pause_states_with_fullscreen(
+            &monitors,
+            &signals,
+            policy,
+            &fullscreen_monitors(&monitors, shell),
+        )
+        .into_iter()
+        .map(|(_, reason)| reason)
+        .collect()
     }
 
     #[test]
@@ -250,6 +269,96 @@ mod tests {
         assert_eq!(
             reasons(&shell("Meta-0", false, false), none, &no_maximized),
             [BorderlessFullscreen, Active]
+        );
+    }
+
+    #[test]
+    fn visible_unfocused_fullscreen_pauses_even_without_maximized_policy() {
+        use crate::FullscreenPauseScope;
+        let shell = ShellState {
+            monitors: vec![MonitorWindows {
+                connector: "Meta-1".to_owned(),
+                fullscreen: true,
+                maximized: false,
+            }],
+            ..ShellState::default()
+        };
+        let mut policy = PausePolicy {
+            pause_on_maximized: false,
+            ..PausePolicy::default()
+        };
+        assert_eq!(
+            reasons(&shell, SystemState::default(), &policy),
+            [PauseReason::Active, PauseReason::BorderlessFullscreen]
+        );
+        policy.fullscreen_scope = FullscreenPauseScope::AllMonitors;
+        assert_eq!(
+            reasons(&shell, SystemState::default(), &policy),
+            [PauseReason::BorderlessFullscreen; 2]
+        );
+    }
+
+    #[test]
+    fn targeted_worker_applies_fullscreen_scope_and_foreground_keep_running() {
+        use crate::FullscreenPauseScope;
+        let monitors = monitors();
+        let shell = ShellState {
+            monitors: vec![MonitorWindows {
+                connector: "Meta-1".to_owned(),
+                fullscreen: true,
+                maximized: false,
+            }],
+            focus: Some(FocusedWindow {
+                connector: "Meta-0".to_owned(),
+                fullscreen: false,
+                maximized: false,
+                covers: false,
+                app: AppIdentity::AppId("editor".to_owned()),
+            }),
+            ..ShellState::default()
+        };
+        let mut policy = PausePolicy {
+            pause_on_maximized: false,
+            fullscreen_scope: FullscreenPauseScope::AllMonitors,
+            ..PausePolicy::default()
+        };
+        let signals = pause_signals(
+            &monitors,
+            Some(&shell),
+            SystemState::default(),
+            Some("editor".into()),
+        );
+        let fullscreen = fullscreen_monitors(&monitors, &shell);
+        assert_eq!(
+            evaluate_pause_states_with_fullscreen(&monitors[..1], &signals, &policy, &fullscreen)
+                [0]
+            .1,
+            PauseReason::BorderlessFullscreen
+        );
+        policy.fullscreen_scope = FullscreenPauseScope::PerMonitor;
+        assert_eq!(
+            evaluate_pause_states_with_fullscreen(&monitors[..1], &signals, &policy, &fullscreen)
+                [0]
+            .1,
+            PauseReason::Active
+        );
+        policy.app_rules.push(AppPauseRule {
+            exe_name: "editor".into(),
+            behavior: AppRuleBehavior::KeepRunning,
+        });
+        policy.fullscreen_scope = FullscreenPauseScope::AllMonitors;
+        assert_eq!(
+            evaluate_pause_states_with_fullscreen(&monitors, &signals, &policy, &fullscreen),
+            [
+                ("Meta-0".into(), PauseReason::Active),
+                ("Meta-1".into(), PauseReason::BorderlessFullscreen),
+            ]
+        );
+        policy.pause_on_fullscreen = false;
+        assert!(
+            evaluate_pause_states_with_fullscreen(&monitors, &signals, &policy, &fullscreen)
+                .iter()
+                .all(|(_, reason)| *reason == PauseReason::Active)
         );
     }
 
