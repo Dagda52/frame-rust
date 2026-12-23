@@ -326,6 +326,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         if let Some(ref ua) = resolved.user_agent {
             let _ = player.set_user_agent(ua);
         }
+        #[cfg(windows)]
+        player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
         player
             .load_stream(&resolved.video_url, &load_opts)
             .map_err(|e| e.to_string())?;
@@ -384,6 +386,14 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
             break;
         }
 
+        #[cfg(windows)]
+        for win in host.windows() {
+            let monitor = win.monitor();
+            if let Some(player) = players.get(&monitor.device_name) {
+                player.fit_to_display(monitor.bounds.width(), monitor.bounds.height());
+            }
+        }
+
         if !events.topology_diff.is_empty() {
             for removed in &events.topology_diff.removed {
                 players.remove(removed);
@@ -416,6 +426,11 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     if let Some(ref ua) = resolved.user_agent {
                         let _ = player.set_user_agent(ua);
                     }
+                    #[cfg(windows)]
+                    player.fit_to_display(
+                        win.monitor().bounds.width(),
+                        win.monitor().bounds.height(),
+                    );
                     player
                         .load_stream(&resolved.video_url, &load_opts)
                         .map_err(|e| e.to_string())?;

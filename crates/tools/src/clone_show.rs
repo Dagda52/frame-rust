@@ -58,6 +58,11 @@ impl CloneShow {
         }
     }
 
+    /// The size of the one picture all displays show.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// A player for these windows, with `media` loaded.
     pub(crate) fn player(
         &self,
@@ -70,6 +75,7 @@ impl CloneShow {
             ..config.clone()
         };
         let player = VideoPlayer::compose(lib, config)?;
+        player.fit_to_display(self.size.0, self.size.1);
         player.load_file(media)?;
         Ok(player)
     }

@@ -1,5 +1,7 @@
 //! Hardware-accelerated, efficiency-tuned `libmpv` video wallpaper player.
 
+#[cfg(windows)]
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -243,6 +245,42 @@ pub struct VideoPlayer {
     volume: f64,
     scale_mode: VideoScaleMode,
     backend: MpvRenderBackend,
+    /// Mirrored by a filter, which the video processor scaler cannot be combined with.
+    #[cfg(windows)]
+    flipped: bool,
+    /// The size the video is shown at, once [`Self::fit_to_display`] has said it.
+    #[cfg(windows)]
+    display: Cell<Option<(u32, u32)>>,
+    /// The factor of the scaler now in the filter chain.
+    #[cfg(windows)]
+    shrunk_by: Cell<Option<f64>>,
+}
+
+/// A video is shrunk only if it is at least this much larger than the display needs.
+const SHRINK_AT: f64 = 0.75;
+
+/// Codecs GPUs decode. Others end up in system memory, where the video processor scaler would
+/// only add a copy.
+#[cfg(windows)]
+const SHRINKABLE_CODECS: [&str; 4] = ["h264", "hevc", "vp9", "av1"];
+
+/// The factor a `video` sized picture can be shrunk by and still have a pixel for every pixel of
+/// a `display` it fills, or `None` to leave it as it is.
+#[must_use]
+pub fn shrink_factor(video: (u32, u32), display: (u32, u32), mode: VideoScaleMode) -> Option<f64> {
+    if video.0 == 0 || video.1 == 0 || display.0 == 0 || display.1 == 0 {
+        return None;
+    }
+    let across = f64::from(display.0) / f64::from(video.0);
+    let down = f64::from(display.1) / f64::from(video.1);
+    let factor = match mode {
+        VideoScaleMode::Fill | VideoScaleMode::Stretch => across.max(down),
+        VideoScaleMode::Fit => across.min(down),
+        // Shown pixel for pixel.
+        VideoScaleMode::Center => return None,
+    };
+    // Rounded up, so that the scaler's truncation never leaves a row or column short.
+    (factor <= SHRINK_AT).then(|| (factor * 1e6).ceil() / 1e6)
 }
 
 impl VideoPlayer {
@@ -511,7 +549,121 @@ impl VideoPlayer {
             volume: clamped_vol,
             scale_mode: config.scale_mode,
             backend: config.backend,
+            flipped: config.flip_x || config.flip_y,
+            display: Cell::new(None),
+            shrunk_by: Cell::new(None),
         })
+    }
+
+    /// Shrinks a video far larger than its display on the video processor, before the renderer
+    /// sees it (#126): about 110 MB less graphics memory for a 4K video on a 1080p display, and
+    /// less GPU time.
+    ///
+    /// Call it before loading a file, so that the scaler is in place before the decoder is
+    /// created (the decoder keeps the memory of the chain it starts with), and then regularly:
+    /// it takes the scaler out again where the decoded picture turns out not to suit it.
+    #[cfg(windows)]
+    pub fn fit_to_display(&self, width: u32, height: u32) {
+        if self.display.replace(Some((width, height))).is_none() {
+            // Without hooks the video is left as it is.
+            self.handle.add_preload_hook();
+        }
+        let Some(factor) = self.shrunk_by.get() else {
+            return;
+        };
+        // The picture's size is reported before the decoder is.
+        if self.handle.get_property_string("hwdec-current").is_none() {
+            return;
+        }
+        let size = |name| {
+            self.handle
+                .get_property_i64(name)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let (Some(video_width), Some(video_height)) =
+            (size("video-params/w"), size("video-params/h"))
+        else {
+            return;
+        };
+        let wanted = self
+            .decoded_picture_suits_the_scaler()
+            .then(|| {
+                shrink_factor(
+                    (video_width, video_height),
+                    (width, height),
+                    self.scale_mode,
+                )
+            })
+            .flatten();
+        // Only ever to take it out, or to make it less: adding it while playing keeps the memory.
+        if wanted != Some(factor) && wanted.is_none_or(|w| w > factor) {
+            self.set_shrink(wanted);
+        }
+    }
+
+    /// Called by mpv when a file is open and no decoder exists yet: what the file says about its
+    /// video decides whether the scaler goes in.
+    #[cfg(windows)]
+    fn before_decoding(&self) {
+        let factor = self.display.get().and_then(|display| {
+            let video = self.video_of_the_file()?;
+            shrink_factor(video, display, self.scale_mode)
+        });
+        if factor != self.shrunk_by.get() {
+            self.set_shrink(factor);
+        }
+    }
+
+    /// The size of the file's video, if the scaler is worth putting in: a codec the GPU
+    /// decodes, upright, with square pixels, and not mirrored. The pixel format is not known
+    /// yet; [`Self::decoded_picture_suits_the_scaler`] looks at it later.
+    #[cfg(windows)]
+    fn video_of_the_file(&self) -> Option<(u32, u32)> {
+        if self.flipped {
+            return None;
+        }
+        let count = self.handle.get_property_i64("track-list/count")?;
+        for n in 0..count {
+            let text = |field: &str| {
+                self.handle
+                    .get_property_string(&format!("track-list/{n}/{field}"))
+            };
+            if text("type").as_deref() != Some("video")
+                || text("albumart").as_deref() == Some("yes")
+            {
+                continue;
+            }
+            let suits = text("codec").is_some_and(|c| SHRINKABLE_CODECS.contains(&&*c))
+                && text("demux-rotation").is_none_or(|r| r == "0")
+                && text("demux-par").is_none_or(|p| p.parse::<f64>() == Ok(1.0));
+            let size = |field| text(field).and_then(|v| v.parse::<u32>().ok());
+            return suits
+                .then(|| size("demux-w").zip(size("demux-h")))
+                .flatten();
+        }
+        None
+    }
+
+    /// Whether the GPU decoded the picture itself, without copying, as 8 bit SDR: what the file
+    /// cannot say before the decoder exists.
+    #[cfg(windows)]
+    fn decoded_picture_suits_the_scaler(&self) -> bool {
+        let text = |name| self.handle.get_property_string(name);
+        text("hwdec-current").as_deref() == Some("d3d11va")
+            && text("video-params/hw-pixelformat").as_deref() == Some("nv12")
+            && !matches!(text("video-params/gamma").as_deref(), Some("pq" | "hlg"))
+    }
+
+    #[cfg(windows)]
+    fn set_shrink(&self, factor: Option<f64>) {
+        let filter = factor.map_or_else(String::new, |f| format!("d3d11vpp=scale={f:.6}"));
+        match self.handle.set_property_string("vf", &filter) {
+            Ok(()) => {
+                self.shrunk_by.set(factor);
+                eprintln!("video processor scaling: vf=`{filter}`");
+            }
+            Err(err) => eprintln!("could not scale the video on the video processor: {err}"),
+        }
     }
 
     /// Loads and starts playing a local video file.
@@ -605,7 +757,15 @@ impl VideoPlayer {
     /// Drains pending `libmpv` events without blocking, returning structured lifecycle events.
     #[must_use]
     pub fn drain_events_detailed(&self) -> Vec<MpvEventKind> {
-        self.handle.drain_events_detailed()
+        let events = self.handle.drain_events_detailed();
+        #[cfg(windows)]
+        for event in &events {
+            if let MpvEventKind::Hook { id } = *event {
+                self.before_decoding();
+                self.handle.continue_hook(id);
+            }
+        }
+        events
     }
 
     /// Pauses or resumes video decoding & presentation (no-op if state is unchanged).
@@ -659,7 +819,8 @@ impl VideoPlayer {
 
     /// Drains pending `libmpv` events without blocking. Returns `true` on shutdown.
     pub fn drain_events(&self) -> bool {
-        self.handle.drain_events()
+        self.drain_events_detailed()
+            .contains(&MpvEventKind::Shutdown)
     }
 
     /// Creates a player that belongs to no window: it draws into a swapchain of
@@ -743,6 +904,35 @@ impl VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_much_larger_videos_are_shrunk_and_never_below_the_display() {
+        let fill = VideoScaleMode::Fill;
+        assert_eq!(shrink_factor((3840, 2160), (1920, 1080), fill), Some(0.5));
+        // 4K on 1440p: rounded up, so the scaler's truncation still gives 2560.
+        let factor = shrink_factor((3840, 2160), (2560, 1440), fill).unwrap();
+        assert!(3840.0 * factor >= 2560.0 && 2160.0 * factor >= 1440.0);
+        // Barely larger, equal or smaller than the display: left alone.
+        assert_eq!(shrink_factor((2560, 1440), (2160, 1215), fill), None);
+        assert_eq!(shrink_factor((1920, 1080), (1920, 1080), fill), None);
+        assert_eq!(shrink_factor((1280, 720), (1920, 1080), fill), None);
+        // Filling a portrait display needs the whole height; fitting into it does not.
+        assert_eq!(shrink_factor((3840, 2160), (1080, 1920), fill), None);
+        assert_eq!(
+            shrink_factor((3840, 2160), (1080, 1920), VideoScaleMode::Fit),
+            Some(0.28125)
+        );
+        // Stretching keeps enough for the axis that needs more.
+        assert_eq!(
+            shrink_factor((3840, 2160), (1920, 1200), VideoScaleMode::Stretch),
+            Some(0.555556)
+        );
+        assert_eq!(
+            shrink_factor((3840, 2160), (1920, 1080), VideoScaleMode::Center),
+            None
+        );
+        assert_eq!(shrink_factor((0, 0), (1920, 1080), fill), None);
+    }
 
     #[test]
     fn backend_options_enable_d3d11va_zero_copy_by_default() {
