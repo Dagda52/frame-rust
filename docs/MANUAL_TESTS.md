@@ -414,3 +414,12 @@ Needs two displays of the same aspect ratio.
 - [ ] Unplug and replug a display, then change a resolution: the picture returns on both.
 - [ ] Switch wallpapers ten times: no black screen, no freeze.
 - [ ] Turn the setting off: playback is as before.
+
+## Scaled video (#126)
+
+- [ ] A 4K video on a 1080p or 1440p display looks as sharp as before; the worker log says `video processor scaling`.
+- [ ] A 1080p video on a 1080p display is left alone.
+- [ ] HDR and 10 bit videos keep their colours.
+- [ ] Portrait display, and each scale mode (fill, fit, stretch, center).
+- [ ] Switching wallpapers is as quick as before, with no black flash.
+- [ ] Move the wallpaper to a larger display: it turns sharp again.

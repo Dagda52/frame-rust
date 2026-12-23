@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-23)** — `#126` memory: videos at least 4/3 larger than their display are scaled on the video processor before decoding (graphics memory for a 4K video on 1080p: about 110 MB less, 3D load roughly halved), and the video workers give back load-time pages. Merged `#127` (Arch package tests). `#91` confirmed fixed by its reporter with the diagnostic build. Still heavy and untouched: scenes with embedded 4K videos (`3761154611`, ~1.2 GB graphics memory) or very large animation sheets (`3577990983`).
 - **Unreleased (`main`, 2026-12-23)** — Merged `#124` (Seraph919, interactive wallpapers on Hyprland; Windows behaviour unchanged) and `#125` (Karahann, wallpaper windows follow their monitor when the desktop origin moves).
 - **Unreleased (`main`, 2026-12-23)** — `#91`: the reporter's logs show mpv playing while the picture is frozen. A wallpaper window that sinks behind Windows' own wallpaper layer is now moved back and logged; unconfirmed as the cause. `#122`: the Workshop resolution filter uses Steam's tag names (the old ultrawide, dual and portrait options found nothing).
 - **`v3.0.0` released (2026-12-23)** — everything marked unreleased below is in it. Still open: `#91` (waiting for the reporter to try the restart), `#110` (cause unknown, logging added), `#30`, `#117`, and `#85` (single-decode Clone is experimental until tried on two displays).
