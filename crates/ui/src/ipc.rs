@@ -28,7 +28,7 @@ pub enum UiRequest {
     Bootstrap,
     /// Persist and apply the selected UI language immediately.
     SetLanguage {
-        /// Language code (`"en"`, `"zh-CN"`, or `"tr"`).
+        /// Language code (`"en"`, `"zh-CN"`, `"tr"`, or `"es"`).
         language: String,
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
@@ -246,7 +246,7 @@ pub enum UiRequest {
         playlist_favorites_only: Option<bool>,
         /// Shuffle playlist rotation order.
         playlist_shuffle: Option<bool>,
-        /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
+        /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, or `"es"`).
         #[serde(default)]
         language: Option<String>,
         /// Optional manual WE `assets/` path override.
@@ -694,7 +694,7 @@ impl UiMusicSettingsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
-    /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
+    /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, or `"es"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,

@@ -491,6 +491,7 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
         0x001f => "tr",
+        0x000a => "es",
         _ => "en",
     }
 }
@@ -1474,6 +1475,7 @@ impl UiApp {
                 self.settings.language = match language.as_str() {
                     "zh-CN" => "zh-CN",
                     "tr" => "tr",
+                    "es" => "es",
                     _ => "en",
                 }
                 .to_string();
@@ -3412,6 +3414,9 @@ mod tests {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
         assert_eq!(language_from_windows_lang_id(0x0404), "zh-CN"); // Chinese (Taiwan)
         assert_eq!(language_from_windows_lang_id(0x041f), "tr"); // Turkish (Turkey)
+        assert_eq!(language_from_windows_lang_id(0x0c0a), "es"); // Spanish (Spain)
+        assert_eq!(language_from_windows_lang_id(0x240a), "es"); // Spanish (Colombia)
+        assert_eq!(language_from_windows_lang_id(0x080a), "es"); // Spanish (Mexico)
         assert_eq!(language_from_windows_lang_id(0x0409), "en"); // English (US)
         assert_eq!(language_from_windows_lang_id(0x0411), "en"); // Japanese
     }
