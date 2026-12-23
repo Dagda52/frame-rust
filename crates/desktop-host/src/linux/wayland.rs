@@ -11,17 +11,21 @@ use std::sync::{Arc, Weak};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::seat::pointer::ThemedPointer;
 use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::{delegate_output, delegate_registry, registry_handlers};
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::wl_output;
+use wayland_client::protocol::{wl_output, wl_seat};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
+use super::pointer::PointerInput;
 use super::toplevel::Toplevels;
 use super::window::WindowShared;
 use crate::{DesktopHostError, Result};
@@ -43,6 +47,11 @@ pub(crate) struct WaylandState {
     windows: HashMap<ObjectId, Weak<WindowShared>>,
     /// Other applications' windows, on compositors with `zwlr_foreign_toplevel_manager_v1`.
     pub(crate) toplevels: Toplevels,
+    pub(crate) seat_state: SeatState,
+    pub(crate) shm: Option<Shm>,
+    pub(crate) pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
+    pub(crate) pointer_requested: bool,
+    pub(crate) pointer_input: PointerInput,
 }
 
 impl WaylandState {
@@ -113,6 +122,11 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
         outputs_dirty: false,
         windows: HashMap::new(),
         toplevels: Toplevels::default(),
+        seat_state: SeatState::new(&globals, &qh),
+        shm: Shm::bind(&globals, &qh).ok(),
+        pointer: None,
+        pointer_requested: false,
+        pointer_input: PointerInput::default(),
     };
     let roundtrip = |queue: &mut EventQueue<WaylandState>, state: &mut WaylandState| {
         queue
@@ -170,7 +184,7 @@ impl ProvidesRegistryState for WaylandState {
         &mut self.registry_state
     }
 
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_output!(WaylandState);

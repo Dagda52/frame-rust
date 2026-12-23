@@ -15,6 +15,7 @@ mod host;
 mod hyprland;
 mod layer_shell;
 mod monitor;
+mod pointer;
 mod process;
 mod signals;
 mod system;

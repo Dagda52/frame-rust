@@ -119,6 +119,7 @@ struct SharedInner {
     preferred_scale: Option<u32>,
     /// Set when the compositor asked the surface to close.
     close_requested: bool,
+    pointer_enabled: bool,
     /// Viewport that maps the physical-size buffer onto the logical size.
     viewport: Option<WpViewport>,
     /// Scale used until the compositor reports a preferred one.
@@ -174,6 +175,10 @@ impl WindowShared {
         inner.acked_configure = true;
         inner.configured = Some(size);
         inner.update_viewport();
+    }
+
+    pub(crate) fn pointer_enabled(&self) -> bool {
+        self.lock().pointer_enabled
     }
 
     fn lock(&self) -> MutexGuard<'_, SharedInner> {
@@ -317,6 +322,26 @@ impl WallpaperWindow {
     #[must_use]
     pub const fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    pub(crate) fn enable_pointer_input(&self) {
+        if matches!(self.window, WindowRole::Layer(_)) {
+            // The next renderer present applies this pending state. Committing a
+            // Vulkan-owned surface here would violate its explicit-sync state.
+            self.window.wl_surface().set_input_region(None);
+            self.shared.lock().pointer_enabled = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_surface(&self) -> &WlSurface {
+        self.window.wl_surface()
+    }
+
+    pub(crate) fn pointer_surface_id(&self) -> Option<u32> {
+        self.shared
+            .pointer_enabled()
+            .then(|| self.window.wl_surface().id().protocol_id())
     }
 
     /// Returns the window's bounds in its own physical pixel space (origin at 0,0).

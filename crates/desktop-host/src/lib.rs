@@ -125,7 +125,7 @@ pub struct DesktopHostConfig {
     pub composition_hint: SurfaceCompositionHint,
     /// Fullscreen / battery saver / lock-screen pause policy.
     pub pause_policy: PausePolicy,
-    /// Enable background Raw Input cursor tracking (`RIDEV_INPUTSINK`).
+    /// Enable primary-button input (background Raw Input on Windows, exposed layer-shell surfaces on Linux).
     pub enable_raw_mouse_input: bool,
     /// Use a synthetic 24H2 host window instead of live Explorer `Progman` (for tests/sandboxes).
     pub synthetic_host: bool,
@@ -145,7 +145,7 @@ impl Default for DesktopHostConfig {
         Self {
             composition_hint: SurfaceCompositionHint::DirectCompositionChild,
             pause_policy: PausePolicy::default(),
-            enable_raw_mouse_input: true,
+            enable_raw_mouse_input: cfg!(windows),
             synthetic_host: false,
             target_monitor: None,
             start_hidden: false,
