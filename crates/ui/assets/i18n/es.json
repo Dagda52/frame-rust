@@ -816,5 +816,11 @@
   "linux.music.showArtHint": "Muestra la carátula que indique el reproductor: un archivo local o una descarga desde una dirección https.",
   "linux.music.disclaimer": "La información de la pista llega del reproductor de este equipo mediante MPRIS. La carátula se lee del archivo o la dirección https que indique el reproductor. Sin cuentas, claves de API ni búsqueda de letras.",
   "tray.nextPlaylist": "Siguiente lista",
-  "toast.playlistNow": "Lista: {name}"
+  "toast.playlistNow": "Lista: {name}",
+  "inspector.ownMusic": "Tu propia música",
+  "inspector.chooseMusic": "Elegir archivo",
+  "inspector.removeMusic": "Quitar",
+  "inspector.ownMusicSub": "Suena en lugar del audio del fondo",
+  "dialog.musicTitle": "Elegir música",
+  "dialog.filter.music": "Música (*.mp3, *.ogg, *.wav, *.flac)"
 }

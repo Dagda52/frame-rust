@@ -383,6 +383,27 @@ pub fn pick_wallpaper_file_dialog(owner: Option<gtk::Window>, language: &str) ->
     run_dialog(&dialog)
 }
 
+/// Opens the desktop's file chooser for music to play with a wallpaper.
+#[must_use]
+pub fn pick_music_file_dialog(owner: Option<gtk::Window>, language: &str) -> Option<PathBuf> {
+    let dialog = gtk::FileChooserNative::new(
+        Some(tr_or(language, "dialog.musicTitle", "Choose Music")),
+        owner.as_ref(),
+        gtk::FileChooserAction::Open,
+        None,
+        None,
+    );
+    dialog.add_filter(filter(
+        tr_or(
+            language,
+            "dialog.filter.music",
+            "Music (*.mp3, *.ogg, *.wav, *.flac)",
+        ),
+        "*.mp3;*.ogg;*.wav;*.flac",
+    ));
+    run_dialog(&dialog)
+}
+
 /// Opens the desktop's folder chooser.
 #[must_use]
 pub fn pick_folder_dialog(owner: Option<gtk::Window>, title: &str) -> Option<PathBuf> {

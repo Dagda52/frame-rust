@@ -645,7 +645,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
     let mut media_rev = 0u64;
     let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
-    let sound_specs = bundle.renderer.take_sound_specs();
+    // Added music plays instead of the scene's own sounds, at the wallpaper's volume.
+    let own_music = crate::own_music::music_layer(args).map(|mut layer| {
+        layer.volume = 1.0;
+        layer
+    });
+    let sound_specs = match &own_music {
+        Some(layer) => vec![layer.clone()],
+        None => bundle.renderer.take_sound_specs(),
+    };
     // Skip spinning up the sound decoding/playback thread completely when managed by `frame-ui`
     // (`--no-tray`) and muted/zero-volume — zero extra RAM and CPU.
     let spawn_sound =
@@ -769,7 +777,10 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                 we_assets.as_deref(),
                                 preset_dir.as_deref(),
                             )?;
-                            let specs = rebuilt.renderer.take_sound_specs();
+                            let specs = match &own_music {
+                                Some(layer) => vec![layer.clone()],
+                                None => rebuilt.renderer.take_sound_specs(),
+                            };
                             sound_player = (!specs.is_empty()).then(|| {
                                 SceneSoundPlayer::start(
                                     specs,

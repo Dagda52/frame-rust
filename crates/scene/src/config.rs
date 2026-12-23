@@ -23,6 +23,9 @@ pub struct WallpaperAudioOverride {
     /// Optional per-wallpaper volume percentage (`0..=100`); `None` inherits `master_volume`.
     #[serde(default)]
     pub volume: Option<u8>,
+    /// Music file played in a loop instead of the wallpaper's own sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_path: Option<PathBuf>,
 }
 
 /// Action to take when a specific Windows application (`.exe`) is in the foreground.
@@ -749,18 +752,27 @@ impl AppSettings {
         muted: bool,
         volume: Option<u8>,
     ) {
+        let ov = WallpaperAudioOverride {
+            muted,
+            volume: volume.map(|v| v.min(100)),
+            music_path: self.audio_override_for_path(wallpaper_path).music_path,
+        };
+        self.store_audio_override(wallpaper_path, ov);
+    }
+
+    /// Sets or removes the music played with `wallpaper_path`.
+    pub fn set_wallpaper_music(&mut self, wallpaper_path: &Path, music_path: Option<PathBuf>) {
+        let mut ov = self.audio_override_for_path(wallpaper_path);
+        ov.music_path = music_path;
+        self.store_audio_override(wallpaper_path, ov);
+    }
+
+    fn store_audio_override(&mut self, wallpaper_path: &Path, ov: WallpaperAudioOverride) {
         let key = normalize_wallpaper_key(wallpaper_path);
-        let clamped_vol = volume.map(|v| v.min(100));
-        if !muted && clamped_vol.is_none() {
+        if ov == WallpaperAudioOverride::default() {
             self.wallpaper_audio.remove(&key);
         } else {
-            self.wallpaper_audio.insert(
-                key,
-                WallpaperAudioOverride {
-                    muted,
-                    volume: clamped_vol,
-                },
-            );
+            self.wallpaper_audio.insert(key, ov);
         }
     }
 
@@ -1251,6 +1263,15 @@ mod tests {
         assert_eq!(cfg.effective_audio_for_path(wp), (35, true));
 
         cfg.set_audio_override_for_path(wp, false, None);
+        // Added music survives a volume change, and an entry with only music is kept.
+        cfg.set_wallpaper_music(wp, Some(PathBuf::from("song.mp3")));
+        cfg.set_audio_override_for_path(wp, false, Some(40));
+        cfg.set_audio_override_for_path(wp, false, None);
+        assert_eq!(
+            cfg.audio_override_for_path(wp).music_path,
+            Some(PathBuf::from("song.mp3"))
+        );
+        cfg.set_wallpaper_music(wp, None);
         assert!(cfg.wallpaper_audio.is_empty());
     }
 

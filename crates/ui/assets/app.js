@@ -3138,6 +3138,11 @@
       ? Number(wp.audioVolume)
       : Number((state.settings && state.settings.masterVolume != null) ? state.settings.masterVolume : 100);
 
+    const nameEl = document.getElementById("wp-music-name");
+    nameEl.textContent = wp.musicName || t("inspector.ownMusicSub", "Plays instead of the wallpaper's sound");
+    nameEl.title = wp.musicName || "";
+    document.getElementById("wp-music-remove").hidden = !wp.musicName;
+
     enabledInp.checked = isEnabled;
     volInp.value = String(effectiveVol);
     volVal.textContent = `${effectiveVol}%`;
@@ -4726,6 +4731,13 @@
         apply_now: true,
       });
     });
+
+    for (const [id, cmd] of [["wp-music-pick", "pickWallpaperMusic"], ["wp-music-remove", "clearWallpaperMusic"]]) {
+      document.getElementById(id).addEventListener("click", () => {
+        const wp = selectedWallpaper();
+        if (wp) post({ cmd, path: wp.path });
+      });
+    }
 
     wpAudioVol.addEventListener("input", () => {
       wpAudioVolVal.textContent = `${wpAudioVol.value}%`;

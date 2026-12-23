@@ -518,6 +518,38 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option
     }
 }
 
+/// Opens the file picker for music to play with a wallpaper.
+#[must_use]
+pub fn pick_music_file_dialog(owner: Option<HWND>, language: &str) -> Option<PathBuf> {
+    let title = encode_wide(tr_or(language, "dialog.musicTitle", "Choose Music"));
+    let name = encode_wide(tr_or(
+        language,
+        "dialog.filter.music",
+        "Music (*.mp3, *.ogg, *.wav, *.flac)",
+    ));
+    let spec = encode_wide("*.mp3;*.ogg;*.wav;*.flac");
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR::from_raw(name.as_ptr()),
+        pszSpec: PCWSTR::from_raw(spec.as_ptr()),
+    }];
+    // SAFETY: Caller runs on an STA COM-initialized UI thread; all UTF-16 buffers outlive the calls.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ =
+            dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()));
+        let _ = dialog.SetFileTypes(&filters);
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw_pwstr.to_string().ok();
+        CoTaskMemFree(Some(raw_pwstr.0.cast()));
+        path_str.map(PathBuf::from)
+    }
+}
+
 /// Opens a native Windows 11 File Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
 #[must_use]
 pub fn pick_folder_dialog(owner: Option<HWND>, title: &str) -> Option<PathBuf> {

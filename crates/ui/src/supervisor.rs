@@ -1735,6 +1735,14 @@ impl WallpaperSupervisor {
         } else {
             cmd.arg("--unmute");
         }
+        if let Some(music) = settings.audio_override_for_path(wallpaper_path).music_path
+            && music.is_file()
+        {
+            cmd.arg("--music")
+                .arg(music)
+                .arg("--music-volume")
+                .arg(effective_volume.to_string());
+        }
         if settings.high_perf_gpu {
             cmd.arg("--high-perf");
         }

@@ -9,6 +9,8 @@ mod live2d;
 #[cfg(any(windows, target_os = "linux"))]
 mod music;
 #[cfg(any(windows, target_os = "linux"))]
+mod own_music;
+#[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
 mod phase4b;
@@ -1032,6 +1034,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             span_all,
             ready_event.as_deref(),
             max_seconds,
+            own_music::OwnMusic::start(flag_args, muted || synthetic),
         );
     };
     // Linux has no WebView2 media path: libmpv plays videos, GIFs and still images.
@@ -1153,6 +1156,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut logged_stats = false;
     let mut was_all_paused = false;
     let mut audio_owner = audio_owner::AudioOwner::default();
+    let mut own_music = own_music::OwnMusic::start(flag_args, muted || synthetic);
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1222,7 +1226,12 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             if let Err(err) = player.set_paused(should_pause) {
                 eprintln!("Pause update warning on {name}: {err}");
             }
-            let _ = player.set_muted(eff_muted || audible != Some(name.as_str()));
+            // Added music plays instead of the video's own sound.
+            let _ = player
+                .set_muted(own_music.is_some() || eff_muted || audible != Some(name.as_str()));
+        }
+        if let Some(music) = own_music.as_mut() {
+            music.update(events.all_monitors_paused(), eff_muted);
         }
 
         if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {
@@ -1290,6 +1299,7 @@ fn run_media_with_builtin_webview(
     span_all_monitors: bool,
     ready_event: Option<&str>,
     max_seconds: Option<u64>,
+    mut own_music: Option<own_music::OwnMusic>,
 ) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let stop = install_ctrlc_flag()?;
@@ -1358,8 +1368,9 @@ fn run_media_with_builtin_webview(
     }
     frame_desktop_host::lower_process_priority_below_normal();
 
-    let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
-        .then(start_other_audio_monitor);
+    let mut other_audio_mon = (watch_other_audio
+        && (!frame_web::is_image_media_path(media_path) || own_music.is_some()))
+    .then(start_other_audio_monitor);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1418,7 +1429,10 @@ fn run_media_with_builtin_webview(
         for (name, view) in &mut views {
             let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
             view.set_paused(should_pause);
-            view.set_muted(eff_muted || audible != Some(name.as_str()));
+            view.set_muted(own_music.is_some() || eff_muted || audible != Some(name.as_str()));
+        }
+        if let Some(music) = own_music.as_mut() {
+            music.update(events.all_monitors_paused(), eff_muted);
         }
         if !did_post_load_trim && start.elapsed() >= Duration::from_secs(4) {
             did_post_load_trim = true;

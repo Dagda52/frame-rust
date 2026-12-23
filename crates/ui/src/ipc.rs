@@ -89,6 +89,16 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
+    /// Choose a music file to play with a wallpaper, in place of its own sound.
+    PickWallpaperMusic {
+        /// Wallpaper directory or file path.
+        path: String,
+    },
+    /// Remove the music added to a wallpaper.
+    ClearWallpaperMusic {
+        /// Wallpaper directory or file path.
+        path: String,
+    },
     /// Save per-wallpaper display alignment (`cover|contain|stretch|center`), playback speed
     /// (`0.25..=2.0`), and optional color/tone adjustments (#11).
     SaveWallpaperDisplay {
@@ -641,6 +651,8 @@ pub struct UiWallpaperItem {
     pub audio_muted: bool,
     /// Optional per-wallpaper volume (`0..=100`); `None` inherits global `master_volume`.
     pub audio_volume: Option<u8>,
+    /// File name of the music added to this wallpaper.
+    pub music_name: Option<String>,
     /// Per-wallpaper display alignment (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
     pub alignment: String,
     /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
@@ -1139,6 +1151,7 @@ fn imported_path_to_ui(
             overrides: settings.property_overrides_for_path(path),
             audio_muted: settings.audio_override_for_path(path).muted,
             audio_volume: settings.audio_override_for_path(path).volume,
+            music_name: music_name(settings, path),
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
             saturation: disp.saturation,
@@ -1225,6 +1238,7 @@ fn imported_path_to_ui(
         overrides: BTreeMap::new(),
         audio_muted: settings.audio_override_for_path(path).muted,
         audio_volume: settings.audio_override_for_path(path).volume,
+        music_name: music_name(settings, path),
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         saturation: disp.saturation,
@@ -1295,6 +1309,7 @@ fn wallpaper_entry_to_ui(
         overrides,
         audio_muted: audio_ov.muted,
         audio_volume: audio_ov.volume,
+        music_name: file_name_of(audio_ov.music_path.as_deref()),
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         saturation: disp.saturation,
@@ -1626,6 +1641,19 @@ pub fn resolve_existing_dir(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn file_name_of(path: Option<&std::path::Path>) -> Option<String> {
+    path?.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+fn music_name(settings: &AppSettings, wallpaper: &std::path::Path) -> Option<String> {
+    file_name_of(
+        settings
+            .audio_override_for_path(wallpaper)
+            .music_path
+            .as_deref(),
+    )
 }
 
 #[cfg(test)]

@@ -814,5 +814,11 @@
   "music.previewTrackTitle": "Şarkı adı",
   "music.previewArtistName": "Sanatçı",
   "tray.nextPlaylist": "Sonraki Oynatma Listesi",
-  "toast.playlistNow": "Oynatma listesi: {name}"
+  "toast.playlistNow": "Oynatma listesi: {name}",
+  "inspector.ownMusic": "Kendi müziğin",
+  "inspector.chooseMusic": "Dosya seç",
+  "inspector.removeMusic": "Kaldır",
+  "inspector.ownMusicSub": "Duvar kağıdının sesi yerine çalar",
+  "dialog.musicTitle": "Müzik seç",
+  "dialog.filter.music": "Müzik (*.mp3, *.ogg, *.wav, *.flac)"
 }

@@ -814,5 +814,11 @@
   "music.previewTrackTitle": "歌曲名称",
   "music.previewArtistName": "歌手",
   "tray.nextPlaylist": "下一个播放列表",
-  "toast.playlistNow": "播放列表：{name}"
+  "toast.playlistNow": "播放列表：{name}",
+  "inspector.ownMusic": "自定义音乐",
+  "inspector.chooseMusic": "选择文件",
+  "inspector.removeMusic": "移除",
+  "inspector.ownMusicSub": "代替壁纸自带的声音播放",
+  "dialog.musicTitle": "选择音乐",
+  "dialog.filter.music": "音乐 (*.mp3, *.ogg, *.wav, *.flac)"
 }

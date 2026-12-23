@@ -224,6 +224,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         max_seconds,
         &stop,
         audio_owner,
+        crate::own_music::OwnMusic::start(flag_args, muted),
     )?;
 
     // Strict drop order: drop WebView2 controllers BEFORE destroying parent HWNDs!
@@ -556,6 +557,7 @@ fn run_web_event_loop(
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
     mut audio_owner: AudioOwner,
+    mut own_music: Option<crate::own_music::OwnMusic>,
 ) -> Result<(), String> {
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
@@ -670,7 +672,11 @@ fn run_web_event_loop(
                 if let Err(err) = view.set_paused(should_pause) {
                     eprintln!("Web pause warning on {name}: {err}");
                 }
-                view.set_muted(eff_muted || audible != Some(name.as_str()));
+                // Added music plays instead of the page's own sound.
+                view.set_muted(own_music.is_some() || eff_muted || audible != Some(name.as_str()));
+            }
+            if let Some(music) = own_music.as_mut() {
+                music.update(ev.all_monitors_paused(), eff_muted);
             }
 
             // Lazily start WASAPI loopback / SMTC even if `project.json` omitted

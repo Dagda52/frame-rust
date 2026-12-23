@@ -645,6 +645,12 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
         dst.push("--ready-event".into());
         dst.push(ev.to_string());
     }
+    for flag in ["--music", "--music-volume"] {
+        if let Some(value) = parse_str_flag(src, flag) {
+            dst.push(flag.into());
+            dst.push(value.to_string());
+        }
+    }
     for flag in [
         "--synthetic",
         "--no-pause",

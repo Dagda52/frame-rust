@@ -816,5 +816,11 @@
   "music.previewTrackTitle": "عنوان الأغنية",
   "music.previewArtistName": "الفنان",
   "tray.nextPlaylist": "قائمة التشغيل التالية",
-  "toast.playlistNow": "قائمة التشغيل: {name}"
+  "toast.playlistNow": "قائمة التشغيل: {name}",
+  "inspector.ownMusic": "موسيقاك الخاصة",
+  "inspector.chooseMusic": "اختر ملفًا",
+  "inspector.removeMusic": "إزالة",
+  "inspector.ownMusicSub": "تُشغَّل بدلًا من صوت الخلفية",
+  "dialog.musicTitle": "اختر الموسيقى",
+  "dialog.filter.music": "موسيقى (*.mp3, *.ogg, *.wav, *.flac)"
 }

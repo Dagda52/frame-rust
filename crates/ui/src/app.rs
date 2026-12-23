@@ -59,7 +59,7 @@ use crate::window::{
     ComApartmentGuard, MemoryUsageLevel, WebViewBuilderCompat as _, WebViewCompat as _,
 };
 use crate::window::{
-    UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
+    UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog, pick_music_file_dialog,
     pick_wallpaper_file_dialog, pump_thread_messages, read_windows_accent_palette,
     wait_for_ui_messages_or_event,
 };
@@ -1772,6 +1772,24 @@ impl UiApp {
         self.sync_tray_playlists();
     }
 
+    fn set_wallpaper_music(&mut self, wallpaper: &std::path::Path, music: Option<PathBuf>) {
+        self.settings.set_wallpaper_music(wallpaper, music);
+        self.save_settings();
+        self.sync_library_overrides();
+        let mut toast = None;
+        if self
+            .supervisor
+            .has_active_path(&normalize_wallpaper_key(wallpaper))
+            && let Err(message) = self.supervisor.reload(&self.settings)
+        {
+            toast = Some(UiToast {
+                kind: "error".into(),
+                message,
+            });
+        }
+        self.push_state_to_ui(toast);
+    }
+
     /// The tray offers "Next Playlist" only when there is a playlist to go to.
     fn sync_tray_playlists(&self) {
         let has_playlists = filled_playlists(&self.settings).next().is_some();
@@ -2109,6 +2127,19 @@ impl UiApp {
                     })
                 };
                 self.push_state_to_ui(toast);
+            }
+            UiRequest::PickWallpaperMusic { path } => {
+                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                let language = self.settings.language.clone();
+                if let Some(chosen) = pick_music_file_dialog(owner, &language)
+                    && chosen.is_file()
+                    && self.can_store_path(&chosen)
+                {
+                    self.set_wallpaper_music(std::path::Path::new(&path), Some(chosen));
+                }
+            }
+            UiRequest::ClearWallpaperMusic { path } => {
+                self.set_wallpaper_music(std::path::Path::new(&path), None);
             }
             UiRequest::SaveWallpaperDisplay {
                 path,
@@ -3645,6 +3676,11 @@ impl UiApp {
             let audio_ov = self.settings.audio_override_for_path(p);
             item.audio_muted = audio_ov.muted;
             item.audio_volume = audio_ov.volume;
+            item.music_name = audio_ov
+                .music_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
             let disp = self.settings.display_override_for_path(p);
             item.alignment = disp.alignment;
             item.playback_speed = disp.playback_speed;
