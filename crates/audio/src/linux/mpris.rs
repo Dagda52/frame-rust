@@ -28,6 +28,7 @@ use zbus::message::Type;
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::{Signal, artwork};
+use crate::cover::MediaCover;
 use crate::media::{
     MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
 };
@@ -131,15 +132,18 @@ struct Art {
     /// `bytes` belong to this key.
     loaded: Option<ArtKey>,
     bytes: Option<Arc<[u8]>>,
+    /// The picture in `bytes`, for scenes that show it or take colors from it.
+    cover: Option<Arc<MediaCover>>,
     /// Bumped whenever `bytes` change.
     rev: u64,
     loading: bool,
 }
 
 impl Art {
-    fn set(&mut self, bytes: Option<Arc<[u8]>>) {
+    fn set(&mut self, bytes: Option<Arc<[u8]>>, cover: Option<Arc<MediaCover>>) {
         if self.bytes.as_deref() != bytes.as_deref() {
             self.bytes = bytes;
+            self.cover = cover;
             self.rev += 1;
         }
     }
@@ -154,7 +158,7 @@ fn want_art(shared: &Arc<Shared>, key: Option<ArtKey>) {
     art.wanted.clone_from(&key);
     if key.is_none() {
         art.loaded = None;
-        art.set(None);
+        art.set(None, None);
     } else if !art.loading {
         let loader = Arc::clone(shared);
         // Detached: a download must not delay `stop`.
@@ -187,7 +191,9 @@ fn load_art(shared: &Shared) {
             tries = 0;
         }
         tries += 1;
-        let bytes = artwork::load(&key.url).map(Arc::from);
+        let bytes: Option<Arc<[u8]>> = artwork::load(&key.url).map(Arc::from);
+        // Decoded here, so that neither the monitor nor the wallpaper waits for it.
+        let cover = bytes.as_deref().and_then(MediaCover::decode).map(Arc::new);
         // A player may name a file before it has written it.
         let retry = bytes.is_none() && tries < ART_TRIES && key.url.starts_with("file:");
         let mut art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
@@ -200,7 +206,7 @@ fn load_art(shared: &Shared) {
             continue;
         }
         art.loaded = Some(key);
-        art.set(bytes);
+        art.set(bytes, cover);
         drop(art);
         shared.mailbox().art_ready = true;
         shared.mail.notify_all();
@@ -673,9 +679,9 @@ fn snapshot_of(shared: &Arc<Shared>, player: Option<&Player>) -> MediaMetadataSn
                 }),
         );
     }
-    let (thumbnail_bytes, thumbnail_rev) = {
+    let (thumbnail_bytes, cover, thumbnail_rev) = {
         let art = shared.art.lock().unwrap_or_else(PoisonError::into_inner);
-        (art.bytes.clone(), art.rev)
+        (art.bytes.clone(), art.cover.clone(), art.rev)
     };
     let Some(player) = player else {
         return MediaMetadataSnapshot {
@@ -687,6 +693,7 @@ fn snapshot_of(shared: &Arc<Shared>, player: Option<&Player>) -> MediaMetadataSn
         source_app_id: player.source.clone(),
         thumbnail_bytes,
         thumbnail_rev,
+        cover,
         title: player.track.title.clone(),
         artist: player.track.artist.clone(),
         sub_title: String::new(),

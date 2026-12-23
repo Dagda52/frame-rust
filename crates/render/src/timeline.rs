@@ -204,11 +204,14 @@ fn cubic_bezier_deriv(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
 /// Multi-channel (`c0`..`c3`) Wallpaper Engine timeline animation track.
 #[derive(Debug, Clone)]
 pub struct TimelineTrack {
+    name: String,
     fps: f32,
     length: f32,
     mode: TimelineMode,
     wrap_loop: bool,
     relative: bool,
+    starts_paused: bool,
+    linked_to: Option<String>,
     channels: [TimelineChannel; 4],
 }
 
@@ -279,7 +282,23 @@ impl TimelineTrack {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let name = opts
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let starts_paused = opts
+            .and_then(|o| o.get("startpaused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let linked_to = opts
+            .and_then(|o| o.get("parent"))
+            .and_then(|parent| parent.get("key"))
+            .and_then(Value::as_str);
+
         Some(Self {
+            name: name.to_string(),
+            starts_paused,
+            linked_to: linked_to.map(str::to_string),
             fps: if fps > 0.0 { fps } else { 30.0 },
             length: length.max(0.0),
             mode,
@@ -295,9 +314,39 @@ impl TimelineTrack {
         self.mode
     }
 
+    /// Name given in the editor, or an empty string.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Frames per second.
+    #[must_use]
+    pub const fn fps(&self) -> f32 {
+        self.fps
+    }
+
+    /// Frames until the timeline ends or repeats.
+    #[must_use]
+    pub const fn length(&self) -> f32 {
+        self.length
+    }
+
+    /// Whether the timeline stays on its first frame until a script plays it.
+    #[must_use]
+    pub const fn starts_paused(&self) -> bool {
+        self.starts_paused
+    }
+
+    /// Property of the same object whose timeline this one follows, if they are combined.
+    #[must_use]
+    pub fn linked_to(&self) -> Option<&str> {
+        self.linked_to.as_deref()
+    }
+
     /// Computes the wrapped timeline frame coordinate at `time_sec`.
     #[must_use]
-    fn frame_at(&self, time_sec: f32) -> f32 {
+    pub fn frame_at(&self, time_sec: f32) -> f32 {
         if self.length <= 0.0 || self.fps <= 0.0 {
             return 0.0;
         }
@@ -323,6 +372,12 @@ impl TimelineTrack {
             Some(v) => v,
             None => base,
         }
+    }
+
+    /// Evaluates every channel against its `base` value at a `frame` from 0 to [`Self::length`].
+    #[must_use]
+    pub fn eval_frame<const N: usize>(&self, frame: f32, base: [f32; N]) -> [f32; N] {
+        std::array::from_fn(|channel| self.eval_channel(channel, frame, base[channel]))
     }
 
     /// Evaluates a scalar (`f32`) animated property against its `base` value at `time_sec`.
@@ -417,5 +472,25 @@ mod tests {
         });
         let ts = TimelineTrack::from_animation_json(&single).expect("single track");
         assert!((ts.eval_f32(5.0, 0.0) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reads_what_scripts_and_linked_timelines_need() {
+        let track = TimelineTrack::from_animation_json(&json!({
+            "c0": [{ "frame": 0, "value": 1 }, { "frame": 60, "value": 0 }],
+            "options": {
+                "fps": 60, "length": 60, "mode": "single", "name": "Blend Cover",
+                "startpaused": true, "parent": { "key": "origin" }, "wraploop": null
+            }
+        }))
+        .expect("track");
+        assert_eq!(
+            (track.name(), track.fps(), track.length()),
+            ("Blend Cover", 60.0, 60.0)
+        );
+        assert!(track.starts_paused());
+        assert_eq!(track.linked_to(), Some("origin"));
+        assert_eq!(track.eval_frame(0.0, [5.0]), [1.0]);
+        assert_eq!(track.eval_frame(30.0, [5.0, 7.0]), [0.5, 7.0]);
     }
 }

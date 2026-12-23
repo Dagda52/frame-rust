@@ -444,8 +444,38 @@ class Vec3 {
     toString() { return this.x + ' ' + this.y + ' ' + this.z; }
 }
 
+// Position, rotation and scale of a layer, as 16 numbers in column-major order.
+class Mat4 {
+    constructor(m) {
+        this.m = m ? Array.from(m.m || m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    }
+    // Rotates around X, then Y, then Z.
+    static compose(position, angles, scale) {
+        const [a, b, c] = [angles.x, angles.y, angles.z].map(v => v * Math.PI / 180);
+        const [sa, ca, sb, cb] = [Math.sin(a), Math.cos(a), Math.sin(b), Math.cos(b)];
+        const [sc, cc] = [Math.sin(c), Math.cos(c)];
+        const [x, y, z] = [scale.x, scale.y, scale.z];
+        return new Mat4([
+            cb * cc * x, cb * sc * x, -sb * x, 0,
+            (sa * sb * cc - ca * sc) * y, (sa * sb * sc + ca * cc) * y, sa * cb * y, 0,
+            (ca * sb * cc + sa * sc) * z, (ca * sb * sc - sa * cc) * z, ca * cb * z, 0,
+            position.x, position.y, position.z, 1,
+        ]);
+    }
+    multiply(other) {
+        const out = new Mat4();
+        for (let i = 0; i < 16; i++) {
+            const column = i - i % 4;
+            out.m[i] = [0, 1, 2, 3].reduce((sum, k) => sum + this.m[i % 4 + k * 4] * other.m[column + k], 0);
+        }
+        return out;
+    }
+    translation() { return new Vec3(this.m[12], this.m[13], this.m[14]); }
+}
+
 globalThis.Vec2 = Vec2;
 globalThis.Vec3 = Vec3;
+globalThis.Mat4 = Mat4;
 globalThis.__weMakeVec2 = (x, y) => new Vec2(x, y);
 globalThis.__weMakeVec3 = (x, y, z) => new Vec3(x, y, z);
 
@@ -581,6 +611,8 @@ globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
 globalThis.__weSoundOps = [];
 globalThis.__weNextDynId = 1;
+globalThis.__weTimelines = [];
+globalThis.__weEffects = [];
 
 globalThis.localStorage = (function() {
     const store = Object.create(null);
@@ -681,11 +713,16 @@ globalThis.__weRegisterLayer = function(d) {
         return existing;
     }
     const name = d.name;
-    const markDirty = () => { globalThis.__weMutatedLayers[name] = true; };
+    const markDirty = (property) => {
+        const changes = globalThis.__weMutatedLayers;
+        (changes[name] || (changes[name] = Object.create(null)))[property] = true;
+    };
     const layer = {
         // Layers that share a name have a number after it, which scripts do not see.
         name: name.split('\u0001')[0],
         __key: name,
+        __parent: d.parent || '',
+        __markDirty: markDirty,
         __origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
         __scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
         __angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
@@ -701,21 +738,21 @@ globalThis.__weRegisterLayer = function(d) {
         __texControlled: false,
         __texElapsed: 0.0,
         get origin() { return this.__origin.copy(); },
-        set origin(v) { this.__origin = new Vec3(v); markDirty(); },
+        set origin(v) { this.__origin = new Vec3(v); markDirty('origin'); },
         get scale() { return this.__scale.copy(); },
-        set scale(v) { this.__scale = new Vec3(v); markDirty(); },
+        set scale(v) { this.__scale = new Vec3(v); markDirty('scale'); },
         get angles() { return this.__angles.copy(); },
-        set angles(v) { this.__angles = new Vec3(v); markDirty(); },
+        set angles(v) { this.__angles = new Vec3(v); markDirty('angles'); },
         get alpha() { return this.__alpha; },
-        set alpha(v) { this.__alpha = Number(v) || 0; markDirty(); },
+        set alpha(v) { this.__alpha = Number(v) || 0; markDirty('alpha'); },
         get visible() { return this.__visible; },
-        set visible(v) { this.__visible = Boolean(v); markDirty(); },
+        set visible(v) { this.__visible = Boolean(v); markDirty('visible'); },
         get color() { return this.__color.copy(); },
-        set color(v) { this.__color = new Vec3(v); markDirty(); },
+        set color(v) { this.__color = new Vec3(v); markDirty('color'); },
         get text() { return this.__text; },
-        set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
+        set text(v) { this.__text = String(v == null ? '' : v); markDirty('text'); },
         get alignment() { return this.__alignment; },
-        set alignment(v) { this.__alignment = String(v || 'center'); markDirty(); },
+        set alignment(v) { this.__alignment = String(v || 'center'); markDirty('alignment'); },
         __soundPlaying: false,
         __volume: 1.0,
         play() {
@@ -748,7 +785,7 @@ globalThis.__weRegisterLayer = function(d) {
         },
         getEffectCount() { return 0; },
         getAnimation(animName) {
-            return {
+            return globalThis.__weFindTimeline(name, animName) || {
                 name: String(animName == null ? '' : animName),
                 rate: 1.0,
                 blend: 1.0,
@@ -783,8 +820,13 @@ globalThis.__weRegisterLayer = function(d) {
                 getDuration() { return 0; },
             };
         },
-        getParent() { return null; },
-        getChildren() { return []; },
+        getParent() { return globalThis.__weLayers[this.__parent] || null; },
+        getChildren() { return globalThis.__weLayerList.filter(l => l.__parent === name); },
+        getTransformMatrix() {
+            const local = Mat4.compose(this.__origin, this.__angles, this.__scale);
+            const parent = this.getParent();
+            return parent ? parent.getTransformMatrix().multiply(local) : local;
+        },
         size: new Vec2(100, 100),
         parallaxDepth: new Vec2(0, 0),
         solid: false,
@@ -802,7 +844,7 @@ globalThis.__weRegisterLayer = function(d) {
                     }
                     if (self.__texFrame !== n) {
                         self.__texFrame = n;
-                        markDirty();
+                        markDirty('texFrame');
                     }
                 },
                 getFrame() {
@@ -818,7 +860,7 @@ globalThis.__weRegisterLayer = function(d) {
                     if (self.__texFrame == null) {
                         self.__texFrame = 0;
                     }
-                    markDirty();
+                    markDirty('texFrame');
                 },
                 pause() {
                     self.__texControlled = true;
@@ -826,7 +868,7 @@ globalThis.__weRegisterLayer = function(d) {
                     if (self.__texFrame == null) {
                         self.__texFrame = this.getFrame();
                     }
-                    markDirty();
+                    markDirty('texFrame');
                 },
                 stop() {
                     self.__texControlled = true;
@@ -835,7 +877,7 @@ globalThis.__weRegisterLayer = function(d) {
                     if (self.__texFrame !== 0) {
                         self.__texFrame = 0;
                     }
-                    markDirty();
+                    markDirty('texFrame');
                 },
                 isPlaying() { return !!self.__texPlaying; },
                 get frameCount() { return Math.max(1, self.__texFrameCount | 0); },
@@ -868,6 +910,98 @@ globalThis.__weSetSoundPlaying = function(name, playing) {
     if (l) l.__soundPlaying = playing;
 };
 
+// Adds a timeline animation that scripts can reach with `getAnimation()`.
+globalThis.__weAddTimeline = function(d) {
+    const single = d.mode === 'single';
+    const period = d.mode === 'mirror' ? d.length * 2 : d.length;
+    let position = 0;
+    let since = 0;
+    let rate = 1;
+    let playing = !d.startPaused;
+    // Frames played so far, before wrapping them to the length.
+    const played = () => playing
+        ? position + (globalThis.engine.runtime - since) * d.fps * rate
+        : position;
+    const moveTo = (frame) => { position = frame; since = globalThis.engine.runtime; };
+    const isOver = () => single && (rate < 0 ? played() <= 0 : played() >= d.length);
+    globalThis.__weTimelines.push({
+        owner: d.owner,
+        property: d.property,
+        leader: d.leader,
+        animation: {
+            name: d.name,
+            fps: d.fps,
+            frameCount: d.length,
+            duration: d.length / d.fps,
+            get rate() { return rate; },
+            set rate(v) { moveTo(played()); rate = Number(v) || 0; },
+            play() {
+                moveTo(isOver() ? (rate < 0 ? d.length : 0) : played());
+                playing = true;
+            },
+            pause() { moveTo(played()); playing = false; },
+            stop() { moveTo(0); playing = false; },
+            isPlaying() { return playing && !isOver(); },
+            getFrame() {
+                if (!(period > 0)) return 0;
+                if (single) return Math.min(Math.max(played(), 0), d.length);
+                const frame = ((played() % period) + period) % period;
+                return frame > d.length ? period - frame : frame;
+            },
+            setFrame(frame) { moveTo(Number(frame) || 0); },
+        },
+    });
+};
+
+// Finds a timeline by its name or by the property it animates. One that is linked to another is
+// played through that other one.
+globalThis.__weFindTimeline = function(owner, name) {
+    if (name == null || name === '') return null;
+    const list = globalThis.__weTimelines;
+    const found = list.find(t => t.owner === owner && (t.property === name || t.animation.name === name));
+    return found ? list[found.leader].animation : null;
+};
+
+globalThis.__weTimelineFrames = function() {
+    const list = globalThis.__weTimelines;
+    return list.map(t => list[t.leader].animation.getFrame());
+};
+
+// Object a script sees as `thisObject`: its layer, but `getAnimation()` finds the timeline of the
+// property the script belongs to, and for an effect `visible` is the one of the effect.
+globalThis.__weBindObject = function(layer, owner, property, effectIndex) {
+    const own = Object.create(null);
+    own.getAnimation = function(name) {
+        return globalThis.__weFindTimeline(owner, name == null ? property : name) || layer.getAnimation(name);
+    };
+    const effect = globalThis.__weEffects[effectIndex];
+    if (effect) {
+        Object.defineProperty(own, 'visible', {
+            get() { return effect.visible; },
+            set(v) { effect.visible = Boolean(v); },
+        });
+    }
+    return new Proxy(layer, {
+        get(target, key) { return key in own ? own[key] : target[key]; },
+        set(target, key, value) {
+            if (key in own) own[key] = value;
+            else target[key] = value;
+            return true;
+        },
+    });
+};
+
+// Runs the script on the visibility of an effect and returns whether the effect is shown.
+globalThis.__weStepEffect = function(script, effectIndex) {
+    const effect = globalThis.__weEffects[effectIndex];
+    const rec = globalThis.__weScripts[script];
+    if (rec && rec.update) {
+        const shown = rec.update(effect.visible);
+        if (shown !== undefined) effect.visible = Boolean(shown);
+    }
+    return effect.visible;
+};
+
 globalThis.__weSetLayerTexAnim = function(name, frameCount, duration) {
     const l = globalThis.__weLayers[name];
     if (!l) return;
@@ -883,18 +1017,12 @@ globalThis.__weTakeLayerMutations = function() {
         const k = keys[i];
         const l = globalThis.__weLayers[k];
         if (!l) continue;
-        out.push({
-            name: l.__key,
-            origin: [l.__origin.x, l.__origin.y, l.__origin.z],
-            scale: [l.__scale.x, l.__scale.y, l.__scale.z],
-            angles: [l.__angles.x, l.__angles.y, l.__angles.z],
-            alpha: l.__alpha,
-            visible: l.__visible,
-            color: [l.__color.x, l.__color.y, l.__color.z],
-            text: l.__text,
-            texFrame: l.__texFrame,
-            alignment: l.__alignment,
-        });
+        const change = { name: k };
+        for (const property in globalThis.__weMutatedLayers[k]) {
+            const v = l['__' + property];
+            change[property] = v instanceof Vec3 ? [v.x, v.y, v.z] : v;
+        }
+        out.push(change);
     }
     globalThis.__weMutatedLayers = Object.create(null);
     return JSON.stringify(out);
@@ -1010,7 +1138,7 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
                 const f = Math.min(fc - 1, Math.floor((l.__texElapsed / dur) * fc));
                 if (l.__texFrame !== f) {
                     l.__texFrame = f;
-                    globalThis.__weMutatedLayers[l.__key] = true;
+                    l.__markDirty('texFrame');
                 }
             }
         }
@@ -1065,40 +1193,41 @@ globalThis.__weHasAudioBuffers = function() {
 globalThis.__weHasMediaListeners = function() {
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
-        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged || rec.mediaTimelineChanged || rec.mediaStatusChanged)) {
+        if (rec && (rec.mediaPropertiesChanged || rec.mediaThumbnailChanged || rec.mediaPlaybackChanged || rec.mediaTimelineChanged || rec.mediaStatusChanged)) {
             return true;
         }
     }
     return false;
 };
 
-globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, durationSec) {
-    const statusEvent = { enabled: true };
-    const playbackEvent = {
-        state: playbackState,
-        isPlaying() { return playbackState === 1; },
-        isPaused() { return playbackState === 2; },
-        isStopped() { return playbackState === 0; },
-    };
-    const timelineEvent = {
-        position: Number(positionSec) || 0,
-        duration: Number(durationSec) || 0,
-    };
-    for (let i = 0; i < globalThis.__weScripts.length; i++) {
-        const rec = globalThis.__weScripts[i];
+// Tells every script what changed in the media that is playing. Parts that stayed the same are
+// missing from `change`.
+globalThis.__weDispatchMedia = function(change) {
+    const { status, properties, thumbnail, playback, timeline } = change;
+    for (const rec of globalThis.__weScripts) {
         if (!rec) continue;
-        if (rec.mediaStatusChanged) {
-            try { rec.mediaStatusChanged(statusEvent); } catch (_) {}
-        }
-        if (rec.mediaPropertiesChanged) {
-            try { rec.mediaPropertiesChanged(propsEvent); } catch (_) {}
-        }
-        if (rec.mediaPlaybackChanged) {
-            try { rec.mediaPlaybackChanged(playbackEvent); } catch (_) {}
-        }
-        if (rec.mediaTimelineChanged) {
-            try { rec.mediaTimelineChanged(timelineEvent); } catch (_) {}
-        }
+        const send = (handler, event) => {
+            if (event && rec[handler]) {
+                try { rec[handler](event); } catch (_) {}
+            }
+        };
+        send('mediaStatusChanged', status);
+        send('mediaPropertiesChanged', properties);
+        send('mediaThumbnailChanged', thumbnail && {
+            hasThumbnail: thumbnail.hasThumbnail,
+            primaryColor: new Vec3(...thumbnail.primaryColor),
+            secondaryColor: new Vec3(...thumbnail.secondaryColor),
+            tertiaryColor: new Vec3(...thumbnail.tertiaryColor),
+            textColor: new Vec3(...thumbnail.textColor),
+            highContrastColor: new Vec3(...thumbnail.highContrastColor),
+        });
+        send('mediaPlaybackChanged', playback && {
+            state: playback.state,
+            isPlaying() { return playback.state === 1; },
+            isPaused() { return playback.state === 2; },
+            isStopped() { return playback.state === 0; },
+        });
+        send('mediaTimelineChanged', timeline);
     }
 };
 
@@ -1185,13 +1314,28 @@ globalThis.__weHasCursorHandlers = function() {
     return false;
 };
 
+// Scripts can read from any layer the value of a property that another script computes.
+globalThis.__weShareValue = function(rec, value) {
+    const layer = globalThis.__weLayers[rec.__layer];
+    const changes = globalThis.__weMutatedLayers[rec.__layer];
+    // What a script has just set on the layer counts more.
+    if (!layer || value == null || (changes && changes[rec.__property])) return;
+    const key = '__' + rec.__property;
+    const old = layer[key];
+    if (old instanceof Vec3) layer[key] = new Vec3(value);
+    else if (typeof old === typeof value) layer[key] = value;
+};
+
 globalThis.__weEvalInit = function(id, initialVal) {
     const rec = globalThis.__weScripts[id];
     if (!rec) return initialVal;
     let res = initialVal;
     if (rec.init) {
         const out = rec.init(initialVal);
-        if (out !== undefined) res = out;
+        if (out !== undefined) {
+            res = out;
+            globalThis.__weShareValue(rec, res);
+        }
     }
     if (rec.applyUserProperties) {
         try { rec.applyUserProperties(globalThis.engine.userProperties || {}); } catch (_) {}
@@ -1202,8 +1346,11 @@ globalThis.__weEvalInit = function(id, initialVal) {
 globalThis.__weEvalUpdate = function(id, currentVal) {
     const rec = globalThis.__weScripts[id];
     if (!rec || !rec.update) return currentVal;
+    globalThis.__weShareValue(rec, currentVal);
     const res = rec.update(currentVal);
-    return res === undefined ? currentVal : res;
+    if (res === undefined) return currentVal;
+    globalThis.__weShareValue(rec, res);
+    return res;
 };
 "#;
 
@@ -1276,6 +1423,7 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              layer: thisLayer,\n\
              _hovered: false,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
+             mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' ? mediaThumbnailChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,\n\
              mediaStatusChanged: typeof mediaStatusChanged === 'function' ? mediaStatusChanged : null,\n\

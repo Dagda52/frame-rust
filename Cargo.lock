@@ -1018,6 +1018,7 @@ dependencies = [
 name = "frame-audio"
 version = "3.0.0"
 dependencies = [
+ "image",
  "libloading 0.9.1",
  "rodio",
  "rustix",

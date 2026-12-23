@@ -70,6 +70,43 @@ pub enum ScriptValue {
 /// Separates a layer's name from the number that tells it apart from others with the same name.
 pub const LAYER_KEY_SEPARATOR: char = '\u{1}';
 
+/// Timeline animation that scripts can play, pause and move with `getAnimation()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptTimeline {
+    /// Object it belongs to: the unique name of a layer, or the key of one of its effects.
+    pub owner: String,
+    /// Property it animates.
+    pub property: String,
+    /// Name given in the editor, if any.
+    pub name: String,
+    /// Frames per second.
+    pub fps: f32,
+    /// Frames until it ends or repeats.
+    pub length: f32,
+    /// `"loop"`, `"mirror"` or `"single"`.
+    pub mode: &'static str,
+    /// Whether it waits for a script.
+    pub starts_paused: bool,
+    /// Number of the timeline it is linked to, or its own.
+    pub leader: usize,
+}
+
+/// What a script is attached to. Decides its `thisObject`, and which timeline `getAnimation()`
+/// returns when called without a name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptTarget<'a> {
+    /// [`ScriptTimeline::owner`] of the object.
+    pub owner: &'a str,
+    /// Property the script computes.
+    pub property: &'a str,
+    /// The effect whose visibility it controls.
+    pub effect: Option<ScriptedEffect>,
+}
+
+/// An effect whose visibility is controlled by a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptedEffect(usize);
+
 /// Layer metadata exposed to SceneScript via `thisLayer`.
 #[derive(Debug, Clone)]
 pub struct ScriptLayerInfo {
@@ -93,6 +130,44 @@ pub struct ScriptLayerInfo {
     pub tex_frame: Option<usize>,
     /// Point of the layer that sits on its origin (`thisLayer.alignment`, e.g. `"bottom"`).
     pub alignment: Option<String>,
+}
+
+/// Properties of a layer that scripts have changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScriptLayerChanges {
+    /// New position relative to the parent layer.
+    pub origin: Option<[f32; 3]>,
+    /// New scale.
+    pub scale: Option<[f32; 3]>,
+    /// New Euler angles in degrees.
+    pub angles: Option<[f32; 3]>,
+    /// New opacity.
+    pub alpha: Option<f32>,
+    /// New visibility of the layer itself.
+    pub visible: Option<bool>,
+    /// New color.
+    pub color: Option<[f32; 3]>,
+    /// New text.
+    pub text: Option<String>,
+    /// Frame of the texture animation to show.
+    pub tex_frame: Option<usize>,
+    /// New alignment.
+    pub alignment: Option<String>,
+}
+
+impl ScriptLayerChanges {
+    /// Adds later changes, which count more than these.
+    pub fn update(&mut self, newer: Self) {
+        self.origin = newer.origin.or(self.origin);
+        self.scale = newer.scale.or(self.scale);
+        self.angles = newer.angles.or(self.angles);
+        self.alpha = newer.alpha.or(self.alpha);
+        self.visible = newer.visible.or(self.visible);
+        self.color = newer.color.or(self.color);
+        self.text = newer.text.or(self.text.take());
+        self.tex_frame = newer.tex_frame.or(self.tex_frame);
+        self.alignment = newer.alignment.or(self.alignment.take());
+    }
 }
 
 impl Default for ScriptLayerInfo {
@@ -166,6 +241,8 @@ pub struct ScriptHandle(usize);
 struct CompiledScriptMeta {
     label: String,
     faulted: bool,
+    /// Whether the script exports `update`. Many only react to events.
+    has_update: bool,
 }
 
 /// Shared QuickJS-NG SceneScript host for one loaded Wallpaper Engine scene.
@@ -179,6 +256,10 @@ pub struct SceneScriptEngine {
     uses_media: bool,
     has_cursor_handlers: bool,
     sent_silent_audio: bool,
+    /// Media the scripts already know about.
+    last_media: Option<MediaMetadataSnapshot>,
+    timeline_count: usize,
+    effect_count: usize,
 }
 
 impl SceneScriptEngine {
@@ -221,6 +302,9 @@ impl SceneScriptEngine {
             uses_media: false,
             has_cursor_handlers: false,
             sent_silent_audio: true,
+            last_media: None,
+            timeline_count: 0,
+            effect_count: 0,
         };
 
         // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
@@ -249,8 +333,7 @@ impl SceneScriptEngine {
         self.uses_audio
     }
 
-    /// Returns `true` if any compiled SceneScript exports `mediaPropertiesChanged`
-    /// or `mediaPlaybackChanged`.
+    /// Returns `true` if any compiled SceneScript listens to media events.
     #[must_use]
     pub const fn uses_media(&self) -> bool {
         self.uses_media
@@ -270,8 +353,8 @@ impl SceneScriptEngine {
     }
 
     /// Registers or refreshes a scene layer's metadata in `thisScene.getLayer(name)`.
-    pub fn register_layer_snapshot(&mut self, info: &ScriptLayerInfo) {
-        let layer_json = layer_info_to_json(info);
+    pub fn register_layer_snapshot(&mut self, info: &ScriptLayerInfo, parent: Option<&str>) {
+        let layer_json = layer_info_to_json(info, parent);
         let _ = self.with_timeout(|ctx| {
             let reg: Function = ctx
                 .globals()
@@ -355,7 +438,7 @@ impl SceneScriptEngine {
 
     /// Drains any cross-layer property mutations written via `thisScene.getLayer(name)` during
     /// `init`, `cursorDown`, or `update` (zero allocations when no cross-layer writes occurred).
-    pub fn take_layer_mutations(&mut self) -> HashMap<String, ScriptLayerInfo> {
+    pub fn take_layer_mutations(&mut self) -> HashMap<String, ScriptLayerChanges> {
         let json_opt = self
             .with_timeout(|ctx| {
                 let take: Function = ctx
@@ -381,44 +464,25 @@ impl SceneScriptEngine {
             let Some(name) = item.get("name").and_then(JsonValue::as_str) else {
                 continue;
             };
-            let vec3 = |key: &str, def: [f32; 3]| -> [f32; 3] {
-                item.get(key)
-                    .and_then(JsonValue::as_array)
-                    .filter(|a| a.len() >= 3)
-                    .map_or(def, |a| {
-                        [
-                            a[0].as_f64().unwrap_or(f64::from(def[0])) as f32,
-                            a[1].as_f64().unwrap_or(f64::from(def[1])) as f32,
-                            a[2].as_f64().unwrap_or(f64::from(def[2])) as f32,
-                        ]
-                    })
+            let number = |key: &str| Some(item.get(key)?.as_f64()? as f32);
+            let string = |key: &str| Some(item.get(key)?.as_str()?.to_string());
+            let vec3 = |key: &str| {
+                let v = item.get(key)?.as_array()?;
+                let at = |i: usize| Some(v.get(i)?.as_f64()? as f32);
+                Some([at(0)?, at(1)?, at(2)?])
             };
             out.insert(
                 name.to_string(),
-                ScriptLayerInfo {
-                    name: name.to_string(),
-                    origin: vec3("origin", [0.0, 0.0, 0.0]),
-                    scale: vec3("scale", [1.0, 1.0, 1.0]),
-                    angles: vec3("angles", [0.0, 0.0, 0.0]),
-                    alpha: item.get("alpha").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32,
-                    visible: item
-                        .get("visible")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(true),
-                    color: vec3("color", [1.0, 1.0, 1.0]),
-                    text: item
-                        .get("text")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    tex_frame: item
-                        .get("texFrame")
-                        .and_then(JsonValue::as_u64)
-                        .map(|n| n as usize),
-                    alignment: item
-                        .get("alignment")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_string),
+                ScriptLayerChanges {
+                    origin: vec3("origin"),
+                    scale: vec3("scale"),
+                    angles: vec3("angles"),
+                    alpha: number("alpha"),
+                    visible: item.get("visible").and_then(JsonValue::as_bool),
+                    color: vec3("color"),
+                    text: string("text"),
+                    tex_frame: number("texFrame").map(|n| n as usize),
+                    alignment: string("alignment"),
                 },
             );
         }
@@ -507,38 +571,113 @@ impl SceneScriptEngine {
         ops
     }
 
-    /// Dispatches live Windows SMTC media metadata and playback state to all scripts
-    /// exporting `mediaPropertiesChanged` / `mediaPlaybackChanged`.
+    /// Tells the scripts what changed in the media that is playing: the track, its cover, the
+    /// playback state or the position. The first call sends everything.
     pub fn dispatch_media(&mut self, snap: &MediaMetadataSnapshot) {
         if !self.uses_media {
             return;
         }
-        let props_json = serde_json::json!({
-            "title": snap.title,
-            "artist": snap.artist,
-            "subTitle": snap.sub_title,
-            "albumTitle": snap.album_title,
-            "albumArtist": snap.album_artist,
-            "genres": "",
-            "contentType": "music",
-        })
-        .to_string();
-        let state_u32 = snap.state.as_we_u32();
-        let pos_sec = snap.position_sec;
-        let dur_sec = snap.duration_sec;
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
-                .globals()
-                .get("__weDispatchMedia")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            let props_obj: JsValue = ctx
-                .eval(format!("({props_json})"))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((props_obj, state_u32, pos_sec, dur_sec))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
+        let last = self.last_media.replace(snap.clone());
+        let last = last.as_ref();
+        let mut change = serde_json::json!({
+            "timeline": { "position": snap.position_sec, "duration": snap.duration_sec },
         });
+        if last.is_none() {
+            change["status"] = serde_json::json!({ "enabled": true });
+        }
+        if last.is_none_or(|last| last.track_differs(snap)) {
+            change["properties"] = serde_json::json!({
+                "title": snap.title,
+                "artist": snap.artist,
+                "subTitle": snap.sub_title,
+                "albumTitle": snap.album_title,
+                "albumArtist": snap.album_artist,
+                "genres": "",
+                "contentType": "music",
+            });
+        }
+        if last.is_none_or(|last| last.cover != snap.cover) {
+            let colors = snap.cover.as_ref().map(|c| c.colors).unwrap_or_default();
+            change["thumbnail"] = serde_json::json!({
+                "hasThumbnail": snap.cover.is_some(),
+                "primaryColor": colors.primary,
+                "secondaryColor": colors.secondary,
+                "tertiaryColor": colors.tertiary,
+                "textColor": colors.text,
+                "highContrastColor": colors.high_contrast,
+            });
+        }
+        if last.is_none_or(|last| last.state != snap.state) {
+            change["playback"] = serde_json::json!({ "state": snap.state.as_we_u32() });
+        }
+        let _ = self.with_timeout(|ctx| {
+            ctx.eval::<(), _>(format!("globalThis.__weDispatchMedia({change});"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Registers the timelines that `getAnimation()` can return, before the scripts that use them
+    /// are compiled. Their numbers follow the order of `timelines`.
+    pub fn add_timelines(&mut self, timelines: &[ScriptTimeline]) {
+        for timeline in timelines {
+            let json = serde_json::json!({
+                "owner": timeline.owner,
+                "property": timeline.property,
+                "name": timeline.name,
+                "fps": timeline.fps,
+                "length": timeline.length,
+                "mode": timeline.mode,
+                "startPaused": timeline.starts_paused,
+                "leader": timeline.leader,
+            });
+            let _ = self.with_timeout(|ctx| {
+                ctx.eval::<(), _>(format!("globalThis.__weAddTimeline({json});"))
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+            });
+        }
+        self.timeline_count += timelines.len();
+    }
+
+    /// Current frame of every registered timeline.
+    pub fn timeline_frames(&mut self) -> Vec<f32> {
+        if self.timeline_count == 0 {
+            return Vec::new();
+        }
+        self.with_timeout(|ctx| {
+            let frames: Function = ctx
+                .globals()
+                .get("__weTimelineFrames")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            frames
+                .call::<_, Vec<f32>>(())
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        })
+        .unwrap_or_default()
+    }
+
+    /// Registers an effect whose visibility a script controls, for [`ScriptTarget::effect`].
+    pub fn add_effect(&mut self, visible: bool) -> ScriptedEffect {
+        let _ = self.with_timeout(|ctx| {
+            ctx.eval::<(), _>(format!(
+                "globalThis.__weEffects.push({{ visible: {visible} }});"
+            ))
+            .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+        self.effect_count += 1;
+        ScriptedEffect(self.effect_count - 1)
+    }
+
+    /// Runs the script of an effect's visibility and returns whether the effect is shown.
+    pub fn update_effect(&mut self, handle: ScriptHandle, effect: ScriptedEffect) -> bool {
+        self.with_timeout(|ctx| {
+            let step: Function = ctx
+                .globals()
+                .get("__weStepEffect")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            step.call::<_, bool>((handle.0, effect.0))
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
+        })
+        .unwrap_or(true)
     }
 
     /// Compiles one SceneScript property into an isolated scope, injects resolved
@@ -553,12 +692,41 @@ impl SceneScriptEngine {
         initial_value: &ScriptValue,
         layer_info: &ScriptLayerInfo,
     ) -> Result<(ScriptHandle, ScriptValue), ScriptError> {
+        self.compile_property_of(
+            ScriptTarget::default(),
+            label,
+            source,
+            script_properties,
+            user_props,
+            initial_value,
+            layer_info,
+        )
+    }
+
+    /// Like [`Self::compile_property`], for a script that may use the timeline of its property or
+    /// belongs to an effect instead of the layer itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_property_of(
+        &mut self,
+        target: ScriptTarget<'_>,
+        label: &str,
+        source: &str,
+        script_properties: Option<&JsonValue>,
+        user_props: &BTreeMap<String, JsonValue>,
+        initial_value: &ScriptValue,
+        layer_info: &ScriptLayerInfo,
+    ) -> Result<(ScriptHandle, ScriptValue), ScriptError> {
         let factory_js = wrap_scenescript_factory(source);
         let overrides_json = resolve_script_properties_json(script_properties, user_props);
-        let layer_json = layer_info_to_json(layer_info);
+        let layer_json = layer_info_to_json(layer_info, None);
         let id = self.scripts.len();
 
-        let after_init = self.with_timeout(|ctx| {
+        // Most scripts only need their layer.
+        let needs_object = target.effect.is_some()
+            || (!target.owner.is_empty()
+                && (source.contains("thisObject") || source.contains("getAnimation")));
+
+        let (after_init, has_update) = self.with_timeout(|ctx| {
             let factory: Function = ctx.eval(factory_js).map_err(|e| ScriptError::Compile {
                 label: label.to_string(),
                 message: format_js_error(&ctx, e),
@@ -586,13 +754,55 @@ impl SceneScriptEngine {
                         message: format_js_error(&ctx, e),
                     })?;
 
+            let this_object = if needs_object {
+                ctx.globals()
+                    .get::<_, Function>("__weBindObject")
+                    .and_then(|bind| {
+                        bind.call((
+                            this_layer.clone(),
+                            target.owner,
+                            target.property,
+                            target.effect.map(|e| e.0),
+                        ))
+                    })
+                    .map_err(|e| ScriptError::Compile {
+                        label: label.to_string(),
+                        message: format!("thisObject: {}", format_js_error(&ctx, e)),
+                    })?
+            } else {
+                this_layer.clone()
+            };
+            // On a script of the layer itself, both names mean the same.
+            let this_layer = if target.effect.is_none() && target.owner == layer_info.name {
+                this_object.clone()
+            } else {
+                this_layer
+            };
+
             let record: JsValue = factory
-                .call((this_layer.clone(), this_scene, this_layer, overrides_val))
+                .call((this_layer, this_scene, this_object, overrides_val))
                 .map_err(|e| ScriptError::Compile {
                     label: label.to_string(),
                     message: format!("instantiate: {}", format_js_error(&ctx, e)),
                 })?;
 
+            if target.effect.is_none()
+                && target.owner == layer_info.name
+                && let Some(record) = record.as_object()
+            {
+                record
+                    .set("__layer", target.owner)
+                    .and_then(|()| record.set("__property", target.property))
+                    .map_err(|e| ScriptError::Compile {
+                        label: label.to_string(),
+                        message: format_js_error(&ctx, e),
+                    })?;
+            }
+            let has_update = record.as_object().is_some_and(|record| {
+                record
+                    .get::<_, JsValue>("update")
+                    .is_ok_and(|update| update.is_function())
+            });
             let scripts_arr: Object =
                 ctx.globals()
                     .get("__weScripts")
@@ -624,12 +834,13 @@ impl SceneScriptEngine {
                         message: format!("init(): {}", format_js_error(&ctx, e)),
                     })?;
 
-            Ok(js_to_script_value(&init_res, initial_value))
+            Ok((js_to_script_value(&init_res, initial_value), has_update))
         })?;
 
         self.scripts.push(CompiledScriptMeta {
             label: label.to_string(),
             faulted: false,
+            has_update,
         });
 
         // Refresh audio & media listener flags after instantiating this script.
@@ -804,11 +1015,16 @@ impl SceneScriptEngine {
         }
     }
 
+    /// Runs `update(current)` for a property of any type, keeping the type of `current`.
+    pub fn update_value(&mut self, handle: ScriptHandle, current: &ScriptValue) -> ScriptValue {
+        self.eval_update(handle, current)
+    }
+
     fn eval_update(&mut self, handle: ScriptHandle, fallback: &ScriptValue) -> ScriptValue {
         let Some(meta) = self.scripts.get(handle.0) else {
             return fallback.clone();
         };
-        if meta.faulted {
+        if meta.faulted || !meta.has_update {
             return fallback.clone();
         }
         let result = self.with_timeout(|ctx| {
@@ -1011,7 +1227,7 @@ fn json_loosely_equal(a: &JsonValue, b: &JsonValue) -> bool {
     sa.eq_ignore_ascii_case(&sb)
 }
 
-fn layer_info_to_json(info: &ScriptLayerInfo) -> String {
+fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
     serde_json::json!({
         "name": info.name,
         "origin": info.origin,
@@ -1022,6 +1238,7 @@ fn layer_info_to_json(info: &ScriptLayerInfo) -> String {
         "color": info.color,
         "text": info.text,
         "alignment": info.alignment,
+        "parent": parent,
     })
     .to_string()
 }
@@ -1058,10 +1275,13 @@ export function update(value) {
         let user_props = BTreeMap::new();
         let mut engine = SceneScriptEngine::new((1920, 1080), &user_props).expect("engine init");
         for name in ["day", "night"] {
-            engine.register_layer_snapshot(&ScriptLayerInfo {
-                name: name.into(),
-                ..ScriptLayerInfo::default()
-            });
+            engine.register_layer_snapshot(
+                &ScriptLayerInfo {
+                    name: name.into(),
+                    ..ScriptLayerInfo::default()
+                },
+                None,
+            );
             engine.set_sound_state(name, false, 0.5);
         }
         let (handle, _) = engine
@@ -1519,7 +1739,10 @@ export function update() {
                 &info,
             )
             .expect("script compiles");
-        assert_eq!(engine.take_layer_mutations()[&second].text, "2 0");
+        assert_eq!(
+            engine.take_layer_mutations()[&second].text.as_deref(),
+            Some("2 0")
+        );
     }
 
     #[test]
@@ -1534,8 +1757,8 @@ export function update() {
             name: format!("Spiral{LAYER_KEY_SEPARATOR}10"),
             ..Default::default()
         };
-        engine.register_layer_snapshot(&hidden);
-        engine.register_layer_snapshot(&shown);
+        engine.register_layer_snapshot(&hidden, None);
+        engine.register_layer_snapshot(&shown, None);
         let source = "
             export function init() {
                 thisLayer.text = thisLayer.name + thisScene.getLayerIndex('Spiral');
@@ -1553,8 +1776,8 @@ export function update() {
             .expect("script compiles");
         let changes = engine.take_layer_mutations();
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[&shown.name].text, "Spiral0");
-        assert!(changes[&shown.name].visible);
+        assert_eq!(changes[&shown.name].text.as_deref(), Some("Spiral0"));
+        assert_eq!(changes[&shown.name].visible, None);
     }
 
     #[test]
@@ -1604,8 +1827,8 @@ export function update() {
             visible: false,
             ..Default::default()
         };
-        engine.register_layer_snapshot(&walk_info);
-        engine.register_layer_snapshot(&jump_info);
+        engine.register_layer_snapshot(&walk_info, None);
+        engine.register_layer_snapshot(&jump_info, None);
 
         let (handle, _) = engine
             .compile_property(
@@ -1621,8 +1844,8 @@ export function update() {
         // Trigger jump via desktop click.
         engine.dispatch_cursor_down([150.0, 100.0, 0.0]);
         let after_click = engine.take_layer_mutations();
-        assert!(!after_click["mario_walk_1"].visible);
-        assert!(after_click["vita_jump"].visible);
+        assert_eq!(after_click["mario_walk_1"].visible, Some(false));
+        assert_eq!(after_click["vita_jump"].visible, Some(true));
 
         // Advance one frame and verify jump sprite rises upward.
         engine.begin_frame(
@@ -1634,7 +1857,7 @@ export function update() {
         let _ = engine.update_bool(handle, false);
         let after_tick = engine.take_layer_mutations();
         assert!(
-            after_tick["vita_jump"].origin[1] > 40.0,
+            after_tick["vita_jump"].origin.is_some_and(|o| o[1] > 40.0),
             "expected jump sprite to rise upward, got {:?}",
             after_tick["vita_jump"].origin
         );
@@ -1693,7 +1916,7 @@ export function update(value) {
             visible: true,
             ..Default::default()
         };
-        engine.register_layer_snapshot(&info);
+        engine.register_layer_snapshot(&info, None);
         let (handle, _) = engine
             .compile_property(
                 "number.am.pm.visible",
@@ -1743,7 +1966,7 @@ export function init(value) {
             name: "BG".into(),
             ..Default::default()
         };
-        engine.register_layer_snapshot(&bg);
+        engine.register_layer_snapshot(&bg, None);
         let (_h, init_val) = engine
             .compile_property(
                 "BG.alpha",
@@ -1779,7 +2002,7 @@ export function update(value) {
             name: "firework".into(),
             ..Default::default()
         };
-        engine.register_layer_snapshot(&info);
+        engine.register_layer_snapshot(&info, None);
         engine.set_layer_texture_animation("firework", 10, 2.0);
         let (handle, _) = engine
             .compile_property(
@@ -1844,5 +2067,240 @@ export function update() {
             out,
             "Tuesday, December 22, 2026 | 2026年十二月22日 星期二 | 14:05 | 2:05 PM | 2026/12/22 火"
         );
+    }
+
+    fn engine() -> SceneScriptEngine {
+        SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine")
+    }
+
+    fn compile(
+        engine: &mut SceneScriptEngine,
+        target: ScriptTarget<'_>,
+        source: &str,
+        initial: &ScriptValue,
+    ) -> ScriptHandle {
+        let layer = ScriptLayerInfo {
+            name: "Cover".to_string(),
+            ..Default::default()
+        };
+        engine
+            .compile_property_of(
+                target,
+                "test",
+                source,
+                None,
+                &BTreeMap::new(),
+                initial,
+                &layer,
+            )
+            .expect("script compiles")
+            .0
+    }
+
+    fn cover(shade: u8) -> Option<std::sync::Arc<frame_audio::MediaCover>> {
+        let pixels = [shade, 0, 0, 255].repeat(4);
+        frame_audio::MediaCover::from_rgba(2, 2, pixels).map(std::sync::Arc::new)
+    }
+
+    #[test]
+    fn cover_event_is_sent_once_per_cover() {
+        let mut engine = engine();
+        let source = "
+            let log = '';
+            export function mediaThumbnailChanged(event) {
+                log += event.hasThumbnail ? 'cover ' + event.primaryColor.x.toFixed(1) + ';' : 'none;';
+            }
+            export function mediaPropertiesChanged(event) { log += event.title + ';'; }
+            export function mediaPlaybackChanged(event) { log += event.state + ';'; }
+            export function update() { return log; }";
+        let text = ScriptValue::String(String::new());
+        let log = compile(&mut engine, ScriptTarget::default(), source, &text);
+        assert!(engine.uses_media());
+
+        // The first call describes everything, even if nothing is playing.
+        let mut media = MediaMetadataSnapshot::default();
+        engine.dispatch_media(&media);
+        assert_eq!(engine.update_string(log, ""), ";none;0;");
+        media.title = "A".to_string();
+        media.cover = cover(255);
+        media.state = frame_audio::MediaPlaybackState::Playing;
+        engine.dispatch_media(&media);
+        // The next track of the album has the same cover.
+        media.title = "B".to_string();
+        engine.dispatch_media(&media);
+        media.state = frame_audio::MediaPlaybackState::Paused;
+        engine.dispatch_media(&media);
+        media.cover = cover(128);
+        engine.dispatch_media(&media);
+        assert_eq!(
+            engine.update_string(log, ""),
+            ";none;0;A;cover 1.0;1;B;2;cover 0.5;"
+        );
+    }
+
+    #[test]
+    fn scripts_play_the_timeline_of_their_property() {
+        let mut engine = engine();
+        let timeline = |owner: &str, property: &str, name: &str, leader| ScriptTimeline {
+            owner: owner.to_string(),
+            property: property.to_string(),
+            name: name.to_string(),
+            fps: 10.0,
+            length: 20.0,
+            mode: "single",
+            starts_paused: true,
+            leader,
+        };
+        engine.add_timelines(&[
+            timeline("Cover/effect", "multiply", "Blend Cover", 0),
+            timeline("Cover", "alpha", "", 2),
+            timeline("Cover", "origin", "Slide", 2),
+        ]);
+        let play = "
+            export function mediaThumbnailChanged(event) { thisObject.getAnimation().play(); }";
+        let target = |owner, property| ScriptTarget {
+            owner,
+            property,
+            effect: None,
+        };
+        let one = ScriptValue::Float(1.0);
+        compile(&mut engine, target("Cover/effect", "multiply"), play, &one);
+        // `alpha` is linked to `origin`, so both move.
+        compile(&mut engine, target("Cover", "alpha"), play, &one);
+        let audio = AudioSpectrumSnapshot::SILENT;
+        let frames_at = |engine: &mut SceneScriptEngine, time: f32| {
+            engine.begin_frame(0.1, time, &audio, [0.0; 3]);
+            engine.timeline_frames()
+        };
+        assert_eq!(frames_at(&mut engine, 5.0), [0.0; 3]);
+
+        let mut media = MediaMetadataSnapshot {
+            cover: cover(1),
+            ..Default::default()
+        };
+        engine.dispatch_media(&media);
+        assert_eq!(frames_at(&mut engine, 6.0), [10.0; 3]);
+        assert_eq!(frames_at(&mut engine, 9.0), [20.0; 3]);
+        // Once over, it starts again from the beginning.
+        media.cover = cover(2);
+        engine.dispatch_media(&media);
+        assert_eq!(frames_at(&mut engine, 9.5), [5.0; 3]);
+
+        let control = "
+            export function update(value) {
+                const slide = thisLayer.getAnimation('Slide');
+                if (value === 1) slide.pause();
+                if (value === 2) slide.setFrame(3);
+                if (value === 3) slide.stop();
+                return thisLayer.getAnimation('nothing').isPlaying() ? slide.getFrame() : -1;
+            }";
+        let control = compile(&mut engine, target("Cover", "scale"), control, &one);
+        assert_eq!(engine.update_f32(control, 1.0), 5.0);
+        assert_eq!(frames_at(&mut engine, 10.0), [10.0, 5.0, 5.0]);
+        assert_eq!(engine.update_f32(control, 2.0), 3.0);
+        assert_eq!(engine.update_f32(control, 3.0), 0.0);
+    }
+
+    #[test]
+    fn scripts_show_and_hide_the_effect_they_belong_to() {
+        let mut engine = engine();
+        // From a media player of the Workshop: shows the last cover for a second.
+        let source = "
+            let cancel;
+            export function mediaThumbnailChanged(event) {
+                if (cancel) { cancel(); cancel = undefined; }
+                thisObject.visible = event.hasThumbnail;
+                if (event.hasThumbnail) {
+                    cancel = engine.setTimeout(() => { thisObject.visible = false; }, 1000);
+                }
+            }
+            export function init() { thisLayer.alpha = thisLayer.visible ? 0.5 : 0; }";
+        let effect = engine.add_effect(false);
+        let target = ScriptTarget {
+            owner: "Cover/effect",
+            property: "visible",
+            effect: Some(effect),
+        };
+        let script = compile(&mut engine, target, source, &ScriptValue::Bool(false));
+        // The layer itself stays visible.
+        let changes = engine.take_layer_mutations();
+        assert_eq!(changes["Cover"].visible, None);
+        assert_eq!(changes["Cover"].alpha, Some(0.5));
+
+        let audio = AudioSpectrumSnapshot::SILENT;
+        let shown_at = |engine: &mut SceneScriptEngine, time: f32| {
+            engine.begin_frame(0.1, time, &audio, [0.0; 3]);
+            engine.update_effect(script, effect)
+        };
+        assert!(!shown_at(&mut engine, 0.0));
+        engine.dispatch_media(&MediaMetadataSnapshot {
+            cover: cover(1),
+            ..Default::default()
+        });
+        assert!(shown_at(&mut engine, 0.5));
+        assert!(!shown_at(&mut engine, 1.5));
+
+        let blink = "export function update(value) { return !value; }";
+        let blink = compile(&mut engine, target, blink, &ScriptValue::Bool(false));
+        assert!(engine.update_effect(blink, effect));
+        assert!(!engine.update_effect(blink, effect));
+    }
+
+    #[test]
+    fn scripts_only_report_what_they_change_and_read_what_others_compute() {
+        let mut engine = engine();
+        let layer = |name: &str| ScriptLayerInfo {
+            name: name.to_string(),
+            origin: [10.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&layer("Group"), None);
+        engine.register_layer_snapshot(&layer("Cover"), Some("Group"));
+        let mut compile_for = |name: &str, property: &str, source: &str, initial: &ScriptValue| {
+            let target = ScriptTarget {
+                owner: name,
+                property,
+                effect: None,
+            };
+            let compiled = engine.compile_property_of(
+                target,
+                name,
+                source,
+                None,
+                &BTreeMap::new(),
+                initial,
+                &layer(name),
+            );
+            compiled.expect("script compiles").0
+        };
+        let grow = compile_for(
+            "Group",
+            "scale",
+            "export function update(value) { return new Vec3(value.x + 1, 1, 1); }",
+            &ScriptValue::Vec3([1.0; 3]),
+        );
+        let follow = compile_for(
+            "Cover",
+            "alpha",
+            "export function update() {
+                const group = thisLayer.getParent();
+                group.visible = group.getChildren().length === 2;
+                return thisLayer.getTransformMatrix().m[12] / 100;
+            }",
+            &ScriptValue::Float(0.0),
+        );
+        let audio = AudioSpectrumSnapshot::SILENT;
+        engine.begin_frame(0.1, 0.1, &audio, [0.0; 3]);
+        assert_eq!(engine.update_vec3(grow, [2.0, 1.0, 1.0]), [3.0, 1.0, 1.0]);
+        // 10 of the group plus 10 of the cover, which the group makes 3 times bigger.
+        assert!((engine.update_f32(follow, 0.0) - 0.4).abs() < 1e-5);
+        let changes = engine.take_layer_mutations();
+        assert_eq!(changes.len(), 1);
+        let expected = ScriptLayerChanges {
+            visible: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(changes["Group"], expected);
+        assert!(engine.take_layer_mutations().is_empty());
     }
 }
