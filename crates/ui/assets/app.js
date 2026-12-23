@@ -60,7 +60,6 @@
     Technology: "genre.technology",
     Vehicle: "genre.vehicle",
   };
-  const RESOLUTION_KEYS = { Portrait: "resolution.portrait" };
   const PRESET_KEYS = {
     low: "preset.low",
     medium: "preset.medium",
@@ -180,8 +179,10 @@
   }
 
   function resolutionLabel(value) {
-    const key = RESOLUTION_KEYS[value];
-    return key ? t(key, value) : (value || "");
+    // Portrait tags carry their size; only the word is translated.
+    const text = value || "";
+    if (!text.startsWith("Portrait ")) return text;
+    return `${t("resolution.portrait", "Portrait")} ${text.slice("Portrait ".length)}`;
   }
 
   function captureI18nDefaults() {
@@ -313,13 +314,19 @@
   // but filtered out.
   const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "GIF", "Image"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
+  // Steam's own tag names: a search for anything else finds nothing.
   const WE_RESOLUTIONS = [
     "1920 x 1080",
     "2560 x 1440",
     "3840 x 2160",
-    "3440 x 1440",
-    "3840 x 1080",
-    "Portrait",
+    "Ultrawide 2560 x 1080",
+    "Ultrawide 3440 x 1440",
+    "Dual 3840 x 1080",
+    "Dual 5120 x 1440",
+    "Dual 7680 x 2160",
+    "Triple 5760 x 1080",
+    "Portrait 1080 x 1920",
+    "Portrait 1440 x 2560",
   ];
   const WE_GENRES = [
     "Abstract",
