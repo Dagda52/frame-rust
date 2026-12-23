@@ -220,8 +220,8 @@ impl SystemTrayIcon {
         Self::new_internal(tooltip, false, None, TrayLabels::default())
     }
 
-    /// Creates a tray icon configured for the desktop GUI app (`Open frame-rust` menu item and
-    /// left double-click reopening the UI window).
+    /// Creates a tray icon configured for the desktop GUI app: a left click opens the UI window,
+    /// a right click the menu.
     pub fn new_with_ui(tooltip: &str) -> Result<Self> {
         Self::new_internal(tooltip, true, None, TrayLabels::default())
     }
@@ -636,17 +636,26 @@ unsafe extern "system" fn tray_wnd_proc(
 
         if msg == WM_TRAY_CALLBACK {
             let event = (lparam.0 as u32) & 0xFFFF;
-            if event == WM_LBUTTONDBLCLK {
+            let has_ui = state_cell.borrow().has_ui;
+            // With a window to open, a left click opens it and the menu stays on the right
+            // button (#93). A double click arrives as two releases; one request is enough.
+            if has_ui && event == WM_LBUTTONUP {
                 let mut st = state_cell.borrow_mut();
-                let cmd = if st.has_ui {
-                    TrayCommand::OpenUi
-                } else {
-                    TrayCommand::TogglePause
-                };
-                st.queue.push_back(cmd);
+                if st.queue.back() != Some(&TrayCommand::OpenUi) {
+                    st.queue.push_back(TrayCommand::OpenUi);
+                }
                 return LRESULT(0);
             }
-            // Both left-click and right-click open the matte-dark tray menu.
+            if event == WM_LBUTTONDBLCLK {
+                if !has_ui {
+                    state_cell
+                        .borrow_mut()
+                        .queue
+                        .push_back(TrayCommand::TogglePause);
+                }
+                return LRESULT(0);
+            }
+            // Workers have no window: both buttons open their menu.
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 let cmd = show_dark_tray_menu(hwnd, state_cell);
                 if let Some(cmd) = cmd {
@@ -865,6 +874,26 @@ mod tests {
             tray.update_status(true, false, "frame-rust paused");
             assert!(tray.poll_commands().is_empty());
         }
+    }
+
+    #[test]
+    fn a_left_click_asks_for_the_window_once_even_when_doubled() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let Ok(mut tray) = SystemTrayIcon::new_with_ui("frame-rust click test") else {
+            return;
+        };
+        for event in [WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            // SAFETY: The tray's own message window, on its own thread.
+            unsafe {
+                SendMessageW(
+                    tray.hwnd.raw(),
+                    WM_TRAY_CALLBACK,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(event as isize)),
+                );
+            }
+        }
+        assert_eq!(tray.poll_commands(), [TrayCommand::OpenUi]);
     }
 
     #[test]

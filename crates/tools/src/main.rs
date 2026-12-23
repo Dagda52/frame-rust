@@ -17,6 +17,8 @@ mod phase4b;
 mod phase5;
 #[cfg(any(windows, target_os = "linux"))]
 mod present_stall;
+#[cfg(windows)]
+mod stall_watch;
 #[cfg(any(windows, target_os = "linux"))]
 mod stream;
 
@@ -1177,6 +1179,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut was_all_paused = false;
     let mut audio_owner = audio_owner::AudioOwner::default();
     let mut own_music = own_music::OwnMusic::start(flag_args, muted || synthetic);
+    #[cfg(windows)]
+    let mut stall_watches: HashMap<String, stall_watch::StallWatch> = HashMap::new();
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1252,6 +1256,41 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         }
         if let Some(music) = own_music.as_mut() {
             music.update(events.all_monitors_paused(), eff_muted);
+        }
+
+        // A video that stops moving is built again, which pause and play did by hand (#91).
+        #[cfg(windows)]
+        for win in host.windows() {
+            let name = &win.monitor().device_name;
+            let Some(player) = players.get(name) else {
+                continue;
+            };
+            let playing = !events.pause_states.get(name).is_some_and(|r| r.is_paused())
+                && player.duration_secs().is_some_and(|secs| secs >= 1.0);
+            let position = player.position_secs();
+            let watch = stall_watches.entry(name.clone()).or_default();
+            if !watch.needs_rebuild(Instant::now(), playing, position) {
+                continue;
+            }
+            eprintln!(
+                "[{name}] video stopped at {position:?} s, building the player again: {:?}",
+                player.query_stats()
+            );
+            players.remove(name);
+            match VideoPlayer::attach_to_window(
+                &mpv_lib,
+                win,
+                win.monitor().bounds.width(),
+                win.monitor().bounds.height(),
+                player_cfg.clone(),
+            )
+            .and_then(|player| player.load_file(&media_path).map(|()| player))
+            {
+                Ok(player) => {
+                    players.insert(name.clone(), player);
+                }
+                Err(err) => eprintln!("[{name}] could not build the player again: {err}"),
+            }
         }
 
         if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {

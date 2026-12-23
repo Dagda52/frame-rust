@@ -651,6 +651,18 @@ impl VideoPlayer {
         self.handle.drain_events()
     }
 
+    /// Position in the file in seconds (`time-pos`), `None` before the first frame.
+    #[must_use]
+    pub fn position_secs(&self) -> Option<f64> {
+        self.handle.get_property_f64("time-pos")
+    }
+
+    /// Length of the file in seconds, `None` when unknown or for still images.
+    #[must_use]
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.handle.get_property_f64("duration")
+    }
+
     /// Returns `true` once mpv's video output (`vo-configured`) and decoded video dimensions are
     /// ready, meaning frame 1 is available for display (#91).
     #[must_use]
