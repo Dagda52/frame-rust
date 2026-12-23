@@ -2107,17 +2107,9 @@ impl SceneRenderer {
                         .and_then(|d| dynamic_to_bool(d, &user_props))
                         .unwrap_or(true)
                 });
-                let is_passthrough_local_compose = is_compose_object(obj)
-                    && obj.copybackground != Some(false)
-                    && obj
-                        .config
-                        .as_ref()
-                        .and_then(|c| c.get("passthrough"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                (is_fullscreen_compose_object(obj, ortho_w, ortho_h)
-                    || is_passthrough_local_compose)
-                    && has_visible_effects
+                let reads_scene = is_fullscreen_compose_object(obj, ortho_w, ortho_h)
+                    || (is_compose_object(obj) && copies_background(obj));
+                reads_scene && has_visible_effects
             });
 
         let (scene_rt, scene_draw_format) = if needs_scene_rt {
@@ -3730,14 +3722,7 @@ impl SceneRenderer {
                             capture_scene_into = Some(Arc::clone(&ping_a));
                         }
                     } else if is_compose {
-                        let is_passthrough = obj.copybackground != Some(false)
-                            && obj
-                                .config
-                                .as_ref()
-                                .and_then(|c| c.get("passthrough"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                        if is_passthrough
+                        if copies_background(obj)
                             && let Some(srt) = scene_rt.as_ref()
                             && let Ok((vs_meta, fs_meta)) = translate_we_shader_pair(
                                 LOCAL_COMPOSE_CAPTURE_VERT_WE,
@@ -10959,9 +10944,17 @@ fn is_compose_object(obj: &SceneObject) -> bool {
     })
 }
 
-/// Returns `true` for composition layers that cover the full framebuffer (`fullscreenlayer`,
-/// `projectlayer`, or a `composelayer` matching scene ortho dimensions), and `false` for
-/// small local `composelayer` widgets (e.g. a `240×75` audio bar) that do not need a full-screen RT.
+/// Whether a composition layer starts as a copy of the scene below it. That is the default; older
+/// versions of the editor wrote it in every layer.
+fn copies_background(obj: &SceneObject) -> bool {
+    let passthrough = obj.config.as_ref().and_then(|c| c.get("passthrough"));
+    obj.copybackground != Some(false) && passthrough.and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Returns `true` for composition layers that cover the scene and little else: a `fullscreenlayer`,
+/// a `projectlayer`, or a `composelayer` with the size and the place of the scene. They are drawn
+/// straight over it, so any other one (a `240x75` audio bar, a ring in a layer larger than the
+/// scene) would lose its own size and place.
 fn is_fullscreen_compose_object(obj: &SceneObject, ortho_w: u32, ortho_h: u32) -> bool {
     if !is_compose_object(obj) {
         return false;
@@ -10973,18 +10966,35 @@ fn is_fullscreen_compose_object(obj: &SceneObject, ortho_w: u32, ortho_h: u32) -
     if low.contains("fullscreenlayer") || low.contains("projectlayer") {
         return true;
     }
-    if let Some([w, h]) = obj.size.as_deref().and_then(parse_vec2_str) {
-        let empty_props = BTreeMap::new();
-        let [sx, sy, _] = obj
-            .scale
-            .as_ref()
-            .and_then(|d| dynamic_to_vec3(d, &empty_props))
-            .unwrap_or([1.0, 1.0, 1.0]);
-        let eff_w = w * sx.abs();
-        let eff_h = h * sy.abs();
-        return eff_w >= ortho_w as f32 * 0.9 && eff_h >= ortho_h as f32 * 0.9;
+    // Scripts, timelines and user properties can move the layer anywhere.
+    let moves = [&obj.origin, &obj.scale, &obj.angles]
+        .into_iter()
+        .flatten()
+        .any(|value| matches!(value, DynamicValue::Bound(_)));
+    if moves || obj.parent.is_some() {
+        return false;
     }
-    true
+    let no_props = BTreeMap::new();
+    let vec3 = |value: &Option<DynamicValue>, default| {
+        value
+            .as_ref()
+            .and_then(|d| dynamic_to_vec3(d, &no_props))
+            .unwrap_or(default)
+    };
+    let scene = [ortho_w as f32, ortho_h as f32];
+    let size = obj
+        .size
+        .as_deref()
+        .and_then(parse_vec2_str)
+        .unwrap_or(scene);
+    let scale = vec3(&obj.scale, [1.0; 3]);
+    let center = vec3(&obj.origin, [scene[0] * 0.5, scene[1] * 0.5, 0.0]);
+    let angles = vec3(&obj.angles, [0.0; 3]);
+    angles.iter().all(|angle| angle.abs() < 1e-3)
+        && (0..2).all(|i| {
+            (size[i] * scale[i].abs() / scene[i] - 1.0).abs() <= 0.05
+                && (center[i] / scene[i] - 0.5).abs() <= 0.02
+        })
 }
 
 fn cap_rt_dimensions_to(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
@@ -13178,6 +13188,121 @@ void main() {
     }
 
     #[test]
+    fn composition_layers_keep_their_place_and_the_scene_below() {
+        let gpu = headless_gpu();
+        let gray = build_synthetic_tex_v3(
+            0,
+            0,
+            4,
+            4,
+            4,
+            4,
+            -1,
+            false,
+            &[100, 100, 100, 255].repeat(16),
+        );
+        // A spot in the middle of a square layer: one larger than the scene, one smaller.
+        let scene = |layer: &str| {
+            format!(
+                r#"{{
+                    "general": {{
+                        "orthogonalprojection": {{ "width": 128, "height": 64 }},
+                        "clearcolor": "0 0 0"
+                    }},
+                    "objects": [
+                        {{
+                            "name": "Background", "image": "models/bg.json", "size": "128 64",
+                            "origin": "64 32 0"
+                        }},
+                        {{
+                            "name": "Spot", "image": "models/util/composelayer.json", {layer},
+                            "effects": [{{ "file": "effects/spot/effect.json", "passes": [{{}}] }}]
+                        }}
+                    ]
+                }}"#
+            )
+        };
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = br#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 below = texSample2D(g_Texture0, v_TexCoord);
+    float spot = step(length(v_TexCoord - vec2(0.5, 0.5)), 0.05);
+    gl_FragColor = vec4(below.rgb + vec3(spot, 0.0, 0.0), below.a);
+}
+"#;
+        let shows = |layer: &str, spot: [usize; 2]| {
+            let scene = scene(layer);
+            let renderer = load_test_scene(
+                &gpu,
+                &[
+                    ("scene.json", scene.as_bytes()),
+                    ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                    (
+                        "models/util/composelayer.json",
+                        br#"{"material":"materials/bg.json","passthrough":true}"#,
+                    ),
+                    (
+                        "materials/bg.json",
+                        br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                    ),
+                    ("materials/bg.tex", &gray),
+                    (
+                        "effects/spot/effect.json",
+                        br#"{"passes":[{"material":"materials/spot.json"}]}"#,
+                    ),
+                    (
+                        "materials/spot.json",
+                        br#"{"passes":[{"shader":"effects/spot"}]}"#,
+                    ),
+                    ("shaders/effects/spot.vert", vert),
+                    ("shaders/effects/spot.frag", frag),
+                ],
+            );
+            let rgba = renderer
+                .render_to_rgba(&gpu, 128, 64, 0.0, None)
+                .expect("frame");
+            let red: Vec<_> = (0..128 * 64)
+                .filter(|i| rgba[i * 4] > 200)
+                .map(|i| [i % 128, i / 128])
+                .collect();
+            let bounds = |axis: usize| {
+                let along = || red.iter().map(|p| p[axis]);
+                (along().min().unwrap_or(0), along().max().unwrap_or(0))
+            };
+            let ((left, right), (top, bottom)) = (bounds(0), bounds(1));
+            assert!(right > left + 2, "{layer}: no spot");
+            assert!(
+                (right - left).abs_diff(bottom - top) <= 1,
+                "{layer}: not round"
+            );
+            let center = [(left + right) / 2, (top + bottom) / 2];
+            let near = (0..2).all(|i| center[i].abs_diff(spot[i]) <= 1);
+            assert!(near, "{layer}: {center:?}");
+            // The corners keep the color of the scene.
+            for corner in [0, 127, 63 * 128, 64 * 128 - 1] {
+                assert!(rgba[corner * 4].abs_diff(100) <= 2, "{layer}");
+            }
+        };
+        shows(r#""size": "160 160", "origin": "60 20 0""#, [60, 44]);
+        shows(r#""size": "60 60", "origin": "90 32 0""#, [90, 32]);
+        shows(
+            r#""size": "60 60", "origin": "30 32 0", "config": { "passthrough": true }"#,
+            [30, 32],
+        );
+    }
+
+    #[test]
     fn finds_the_scripts_that_assign_a_property() {
         for source in ["thisLayer.alpha = 1", "layer.alpha=v", "l.alpha *= 0.5"] {
             assert!(script_assigns(source, ".alpha"), "{source}");
@@ -13223,6 +13348,18 @@ void main() {
             is_fullscreen_compose_object(&unscaled, 1920, 1080),
             "full-size composelayer should be treated as fullscreen"
         );
+
+        // Larger than the scene, or as large but somewhere else.
+        for place in [
+            r#""size": "2000 2000", "scale": "0.67263 0.67263 0.67263""#,
+            r#""size": "1280 720", "origin": "640 180 0""#,
+            r#""size": "1280 720", "angles": "0 0 0.5""#,
+            r#""size": "1280 720", "parent": 4"#,
+        ] {
+            let layer = format!(r#"{{ "image": "models/util/composelayer.json", {place} }}"#);
+            let layer: SceneObject = serde_json::from_str(&layer).expect("composelayer parses");
+            assert!(!is_fullscreen_compose_object(&layer, 1280, 720), "{place}");
+        }
 
         assert_eq!(alpha_output_mode_for_blending(Some("screen")), 1);
         assert_eq!(alpha_output_mode_for_blending(Some("multiply")), 1);
