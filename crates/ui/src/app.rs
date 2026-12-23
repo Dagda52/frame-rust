@@ -714,6 +714,7 @@ impl UiApp {
                         self.session = None;
                         trim_process_working_set();
                     } else {
+                        tracing::info!("window closed with close-to-tray off; exiting");
                         self.running = false;
                     }
                 }
@@ -1230,6 +1231,9 @@ impl UiApp {
             }
         }
 
+        // Without this line a log cannot tell a normal exit from the process being killed.
+        tracing::info!("event loop ended; shutting down");
+
         // Strict teardown order: cancel external subprocesses -> destroy WebView2 UI ->
         // unregister hotkeys -> remove tray -> stop workers -> release single-instance mutex.
         self.yt_probe_cancel.store(true, Ordering::Release);
@@ -1462,6 +1466,7 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             TrayCommand::Exit => {
+                tracing::info!("exit chosen from the tray menu");
                 self.running = false;
             }
         }
