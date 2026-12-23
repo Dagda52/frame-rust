@@ -74,12 +74,36 @@ FRAME_PAUSE_SECONDS=90 cargo test --locked -p frame-desktop-host print_pause_sta
 | Float a window without covering the output | Wallpaper stays active |
 | Run with `FRAME_PAUSE_RULES=app_id=keep` or `app_id=pause` (replace `app_id` with a real Wayland app ID) | Foreground app rule takes effect and clears when focus leaves |
 | Stop a live wallpaper with Ctrl+C, then start it again | No stale surface; the worker starts and stops cleanly |
-| Move the mouse and type with the wallpaper running | Normal windows receive input; the wallpaper receives no input |
+| Move the mouse and type with a non-interactive wallpaper running | Normal windows receive input; the wallpaper remains click-through |
 
 For the existing foreign-toplevel fallback, maximized and visible but unfocused fullscreen windows
 are known limitations. Record actual outcomes separately from desired policy behavior. See
 [GNOME details](GNOME.md#auto-pause) for the fallback limitations. Rows requiring a second output,
 real hotplug or mixed scale are **Not run** unless that hardware is available.
+
+### Interactive wallpaper checks
+
+Run `linux/scripts/test-hyprland-input.sh` to verify a synthetic cursor-aware scene receives
+native cursor metadata without requesting image frames. On compositors offering native pointer
+input, the following ignored diagnostic temporarily shows a wallpaper and waits for a primary
+button press and release on an exposed area:
+
+```sh
+FRAME_POINTER_SECONDS=20 cargo test --locked -p frame-desktop-host --lib \
+  layer_shell_pointer_click_and_release -- --ignored --nocapture
+```
+
+Use synthetic or locally owned interactive wallpapers for these manual checks.
+
+| Action | Expected behavior |
+| --- | --- |
+| Move the pointer across a scene with cursor-reactive text, particles or parallax | Effects follow the cursor with correct scaling |
+| Click and drag an interactive scene or Live2D surface | Press, drag and release reach the wallpaper while exposed |
+| Enable Interactive web wallpapers; click and drag on an exposed web canvas | Native web input fires once per action |
+| Disable Interactive web wallpapers | Global hover continues where supported; clicks pass through |
+| Focus, type and click in an application above an interactive wallpaper | The application receives input and wallpaper clicks do not fire |
+| Pause during interaction, resume, then close and restart | No stuck button state or stale cursor |
+| Move between displays, including negative origins and mixed display scales | The pointer maps to the correct wallpaper and local coordinates |
 
 ## Install and first start
 

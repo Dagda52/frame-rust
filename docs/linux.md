@@ -33,7 +33,7 @@ display that has its own wallpaper.
 | Video, picture, GIF, web, scene and Live2D wallpapers | Supported |
 | Application (`.exe`) wallpapers | Not supported |
 | One wallpaper spanned over several displays | Not supported |
-| Clicks on wallpapers | Not delivered; cursor movement is, on GNOME |
+| Cursor interaction | GNOME cursor motion; layer-shell cursor tracking where supported and clicks on exposed interactive wallpapers |
 | Self-update | Not supported; the app opens the release page |
 | Global shortcuts | Through the desktop portal; GNOME 48 or newer |
 | Media information for visualisers | Through MPRIS, without album art |
@@ -232,8 +232,11 @@ Known limits of stream wallpapers on Linux:
 - `SIGKILL` of a worker also stops `yt-dlp` and its helper processes. A helper
   that moves itself to another process group or session is not covered.
 
-Web wallpapers run in WebKitGTK behind the desktop. They see the cursor move, but
-clicks and drags never reach them. Application wallpapers are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
+Web wallpapers run in WebKitGTK behind the desktop. On layer-shell desktops, enable
+**Interactive web wallpapers** in Settings or pass `--interactive` to `run-web` or
+`run-wallpaper` to receive native clicks and drags on exposed wallpaper areas. The setting
+defaults to off; GNOME continues to forward cursor motion only.
+Application wallpapers are not supported on Wayland. `test-gdi-embed` and `bench-wgpu-24h2` test
 Windows-only mechanisms.
 
 The live worker tests are ignored by default. They need the isolated headless
@@ -339,8 +342,15 @@ target/debug/frame-tools run-video /path/to/video.mp4 --monitor eDP-1 --seconds 
 
 The scene example in the headless section also works as a minimal desktop smoke
 fixture. Stop any other wallpaper daemon if its background obscures frame-rust.
-Press Ctrl+C to stop the worker. No screen space is reserved, and the layer
-surface does not accept keyboard or pointer input.
+Press Ctrl+C to stop the worker. No screen space is reserved. Wallpaper surfaces never request
+keyboard focus. Non-interactive wallpapers are click-through; scenes with interactive cursor
+handlers, Live2D hit areas and Music controls can receive primary-button input when exposed.
+
+Cursor-aware wallpapers use the compositor's `ext-image-copy-capture-v1` cursor metadata.
+Only position metadata is requested, with no screen or cursor images. On Hyprland without that
+protocol, a bounded read-only `cursorpos` IPC query supplies motion while an active wallpaper
+needs it. Coordinates are translated to each output's logical and physical geometry. Clicks
+are delivered through the wallpaper's own Wayland surface; windows above it keep their input.
 
 To check layer-shell configuration and repeated startup without mapping a
 wallpaper, run inside a session:
@@ -383,7 +393,8 @@ and live scale changes have not been verified on Hyprland.
   through the desktop host above, with the auto-pause rules in
   [docs/linux/GNOME.md](linux/GNOME.md). Span mode and application wallpapers
   are unsupported, and clicks on the wallpaper are ignored.
-- On layer-shell compositors, global cursor tracking is unavailable. Hyprland uses its read-only
+- On layer-shell compositors, global cursor motion depends on the cursor metadata protocol or
+  Hyprland IPC. The fallback does not provide global mouse buttons. Hyprland also uses its read-only
   compositor IPC sockets to detect visible fullscreen and explicitly maximized windows per output.
   Without Hyprland IPC, auto-pause detects only a focused fullscreen window through foreign-toplevel.
   Hyprland support is experimental; see the verification coverage above.
