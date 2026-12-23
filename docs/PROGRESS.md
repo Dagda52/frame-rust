@@ -238,6 +238,9 @@
   - Private memory on the laptop above (headless GNOME, before to after): 4K HEVC 154 to 83 MB, 1080p H.264 79 to 46 MB, still image 89 to 69 MB, first opening of the manager 290 to 172 MB; frame rate unchanged. Not measured: AMD, NVDEC, real monitors, load time.
 - **Linux port: upstream v2.5.1**:
   - Per-display playlists, the color controls, the scaling quality and hiding wallpapers work on Linux. A display with its own playlist also rotates while another display is the default. The switches for the static Windows desktop and lock screen picture are hidden on Linux.
+- **Linux port: README, shortcut answer**:
+  - The README covers the Linux download, limits, build steps and measured memory, CPU and GPU use.
+  - The answer to GNOME's global shortcut question is kept either way.
 
 ## Next Up
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.
