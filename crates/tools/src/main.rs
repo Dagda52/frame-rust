@@ -985,6 +985,12 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
     let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    // Without a pin libmpv takes the default adapter, often the discrete GPU (#114).
+    #[cfg(windows)]
+    let d3d11_adapter = d3d11_adapter.or_else(|| {
+        let high_perf = has_flag(flag_args, "--high-perf") || saved_settings.high_perf_gpu;
+        frame_render::adapter::video_adapter_name(high_perf)
+    });
     // Only WebView2 takes a CSS filter / transform. libmpv gets the same settings as its own properties.
     #[cfg(windows)]
     let css_filter = display_ov.to_css_filter();

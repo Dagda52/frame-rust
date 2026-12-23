@@ -455,6 +455,9 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             if !muted && volume > 0 {
                 fwd.push("--unmute".into());
             }
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
             forward_common_flags(flag_args, &mut fwd);
             if frame_scene::is_stream_wallpaper_dir(&resolved_path) {
                 crate::stream::cmd_run_stream(&fwd)

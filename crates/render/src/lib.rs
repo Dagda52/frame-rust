@@ -1,6 +1,8 @@
 //! `wgpu` rendering pipeline, multi-pass effects, render targets, and
 //! Wallpaper Engine shader translation via `naga`.
 
+#[cfg(windows)]
+pub mod adapter;
 pub mod animated_color;
 pub mod assets;
 pub mod compare;

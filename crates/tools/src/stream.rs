@@ -271,6 +271,12 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         VideoScalingQuality::Fast
     };
     let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    // Without a pin libmpv takes the default adapter, often the discrete GPU (#114).
+    #[cfg(windows)]
+    let d3d11_adapter = d3d11_adapter.or_else(|| {
+        let high_perf = has_flag(flag_args, "--high-perf") || saved_settings.high_perf_gpu;
+        frame_render::adapter::video_adapter_name(high_perf)
+    });
     // Every player starts muted; the loop unmutes the one that carries the sound.
     let player_cfg = VideoPlayerConfig {
         backend,
