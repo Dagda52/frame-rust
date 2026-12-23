@@ -2,6 +2,36 @@
 
 use std::time::{Duration, Instant};
 
+/// Seconds after the start at which the player's state is written to the worker log, so that a
+/// freeze the watch does not see can still be read about afterwards (#91).
+const TRACE_AT: [u64; 6] = [1, 3, 5, 10, 20, 30];
+
+/// Says when the next state line is due. A handful per start, so the log stays small.
+#[derive(Debug, Default)]
+pub(crate) struct Trace {
+    written: usize,
+}
+
+impl Trace {
+    pub(crate) fn due(&mut self, since_start: Duration) -> bool {
+        let Some(&next) = TRACE_AT.get(self.written) else {
+            return false;
+        };
+        let due = since_start >= Duration::from_secs(next);
+        self.written += usize::from(due);
+        due
+    }
+}
+
+/// How long to wait before the first player is created, from `FRAME_RUST_START_DELAY_MS`: an
+/// experiment for a freeze that may come from starting while the old worker is torn down (#91).
+pub(crate) fn start_delay(value: Option<&str>) -> Duration {
+    let millis = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_millis(millis.min(5_000))
+}
+
 /// How long the position must stay the same before the video counts as stalled.
 const STALL_AFTER: Duration = Duration::from_secs(3);
 /// Rebuilding does not help for ever: a file that always stops is left as it is.
@@ -67,5 +97,25 @@ mod tests {
             rebuilds += u32::from(watch.needs_rebuild(at(second), true, Some(0.04)));
         }
         assert_eq!(rebuilds, MAX_REBUILDS);
+    }
+
+    #[test]
+    fn state_lines_are_few_and_on_time() {
+        let mut trace = Trace::default();
+        assert!(!trace.due(Duration::from_millis(900)));
+        assert!(trace.due(Duration::from_secs(1)));
+        assert!(!trace.due(Duration::from_secs(2)));
+        let written = (3..600)
+            .filter(|&s| trace.due(Duration::from_secs(s)))
+            .count();
+        assert_eq!(written, 5);
+    }
+
+    #[test]
+    fn the_start_delay_is_off_unless_asked_for_and_stays_short() {
+        assert_eq!(start_delay(None), Duration::ZERO);
+        assert_eq!(start_delay(Some("nonsense")), Duration::ZERO);
+        assert_eq!(start_delay(Some(" 1500 ")), Duration::from_millis(1500));
+        assert_eq!(start_delay(Some("600000")), Duration::from_secs(5));
     }
 }

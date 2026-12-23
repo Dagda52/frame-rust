@@ -1111,6 +1111,15 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         ..VideoPlayerConfig::default()
     };
 
+    #[cfg(windows)]
+    if ready_event.is_some() {
+        let delay = stall_watch::start_delay(env::var("FRAME_RUST_START_DELAY_MS").ok().as_deref());
+        if !delay.is_zero() {
+            eprintln!("waiting {delay:?} before the first player (FRAME_RUST_START_DELAY_MS)");
+            thread::sleep(delay);
+        }
+    }
+
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
     // Clone mode can decode once and show that picture on every display (#85).
     #[cfg(windows)]
@@ -1212,6 +1221,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut own_music = own_music::OwnMusic::start(flag_args, muted || synthetic);
     #[cfg(windows)]
     let mut stall_watches: HashMap<String, stall_watch::StallWatch> = HashMap::new();
+    #[cfg(windows)]
+    let mut trace = stall_watch::Trace::default();
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1307,6 +1318,25 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         }
         if let Some(music) = own_music.as_mut() {
             music.update(events.all_monitors_paused(), eff_muted);
+        }
+
+        #[cfg(windows)]
+        if trace.due(start.elapsed()) {
+            for (name, player) in &players {
+                let stats = player.query_stats();
+                eprintln!(
+                    "[{name}] t={}s position={:?} duration={:?} pause={:?} ready={} fps={:?} dropped={:?} vo={:?} hwdec={:?}",
+                    start.elapsed().as_secs(),
+                    player.position_secs(),
+                    player.duration_secs(),
+                    events.pause_states.get(name),
+                    player.is_video_ready(),
+                    stats.estimated_fps,
+                    stats.dropped_frames,
+                    stats.active_vo,
+                    stats.active_hwdec,
+                );
+            }
         }
 
         // A video that stops moving is built again, which pause and play did by hand (#91).

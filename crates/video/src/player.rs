@@ -449,6 +449,12 @@ impl VideoPlayer {
         for &(opt, val) in config.backend.mpv_backend_options() {
             handle.set_option_string(opt, val)?;
         }
+        // An experiment for a freeze of the presented picture (#91): the older blt model.
+        #[cfg(windows)]
+        if std::env::var("FRAME_RUST_D3D11_FLIP").is_ok_and(|v| v.eq_ignore_ascii_case("no")) {
+            handle.set_option_string("d3d11-flip", "no")?;
+            eprintln!("d3d11-flip=no (FRAME_RUST_D3D11_FLIP)");
+        }
 
         if let Some(vf) = mpv_flip_vf(config.flip_x, config.flip_y) {
             // `d3d11va` zero-copy cannot run lavfi flip filters directly; switch to `d3d11va-copy`
