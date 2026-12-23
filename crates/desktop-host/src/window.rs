@@ -23,7 +23,7 @@ use windows::core::PCWSTR;
 pub use crate::EmbeddedWindowInspection;
 use crate::embed::{
     DesktopEmbedTarget, EmbeddingMode, SurfaceCompositionHint, attach_window_to_desktop,
-    attach_window_to_desktop_with_visibility, show_embedded_window,
+    attach_window_to_desktop_with_visibility, realign_embedded_window, show_embedded_window,
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
 use crate::monitor::{MonitorInfo, PixelRect};
@@ -193,6 +193,21 @@ impl WallpaperWindow {
         self.monitor = monitor;
         self.local_rect = local_rect;
         Ok(())
+    }
+
+    /// Moves this window back over its monitor if the embedding parent moved underneath it.
+    /// Returns `true` if the window had to move.
+    pub fn realign(&mut self, target: &DesktopEmbedTarget) -> Result<bool> {
+        let moved = realign_embedded_window(
+            self.hwnd.raw(),
+            target,
+            self.monitor.bounds,
+            self.local_rect,
+        )?;
+        if let Some(local_rect) = moved {
+            self.local_rect = local_rect;
+        }
+        Ok(moved.is_some())
     }
 
     /// Paints a solid RGB color directly via GDI (`FillRect`) for Phase 1 Stage 1
@@ -457,6 +472,59 @@ unsafe extern "system" fn wallpaper_wnd_proc(
         _ => {
             // SAFETY: Forwarding unhandled messages to `DefWindowProcW` is standard Win32 contract.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+
+    use super::*;
+
+    #[test]
+    fn realign_keeps_window_on_its_monitor_when_the_desktop_origin_moves() {
+        let bounds = PixelRect::new(0, 0, 640, 360);
+        let host = Synthetic24h2Host::create(bounds).expect("synthetic host");
+        let target = host.as_embed_target();
+        let monitor = MonitorInfo {
+            device_name: "SYNTHETIC_DISPLAY1".to_string(),
+            handle: 1,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let mut win = WallpaperWindow::create_embedded(
+            monitor,
+            &target,
+            SurfaceCompositionHint::LayeredChild,
+        )
+        .expect("embedded window");
+        assert_eq!(win.inspect_live_state().screen_rect, Some(bounds));
+        assert!(!win.realign(&target).expect("realign in place"));
+
+        // A display connected on the left moves the desktop origin, and back when it is removed.
+        for origin_x in [-300, 0] {
+            // SAFETY: Moves the synthetic parent window owned by `host`.
+            unsafe {
+                SetWindowPos(
+                    target.parent_hwnd,
+                    None,
+                    origin_x,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .expect("move synthetic parent");
+            assert_ne!(win.inspect_live_state().screen_rect, Some(bounds));
+
+            assert!(win.realign(&target).expect("realign after move"));
+            assert_eq!(win.inspect_live_state().screen_rect, Some(bounds));
+            assert_eq!(win.local_rect(), bounds.relative_to_origin(origin_x, 0));
         }
     }
 }

@@ -338,6 +338,7 @@ impl DesktopHost {
 
         if !self.config.synthetic_host && self.flags.display_changed.swap(false, Ordering::AcqRel) {
             out.topology_diff = self.reconcile_monitors()?;
+            self.realign_windows();
         }
 
         if self.flags.cursor_dirty.swap(false, Ordering::AcqRel) {
@@ -349,6 +350,8 @@ impl DesktopHost {
         if check_pause_now || power_dirty {
             self.refresh_pause_states();
             if !self.config.synthetic_host {
+                // Explorer can move its desktop window after our `WM_DISPLAYCHANGE` was handled.
+                self.realign_windows();
                 for win in &self.windows {
                     crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target);
                 }
@@ -419,6 +422,21 @@ impl DesktopHost {
 
         self.sync_monitors_cache();
         Ok(diff)
+    }
+
+    /// Puts every window back over its monitor after the desktop origin moved. Monitors whose own
+    /// bounds did not change are not part of a [`MonitorTopologyDiff`], but their windows move too.
+    fn realign_windows(&mut self) {
+        for win in &mut self.windows {
+            match win.realign(&self.target) {
+                Ok(true) => tracing::info!(
+                    monitor = %win.monitor().device_name,
+                    "desktop origin moved; realigned wallpaper window"
+                ),
+                Ok(false) => {}
+                Err(err) => tracing::debug!(error = %err, "failed to realign wallpaper window"),
+            }
+        }
     }
 
     fn sync_monitors_cache(&mut self) {

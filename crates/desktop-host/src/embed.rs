@@ -475,6 +475,39 @@ pub fn attach_window_to_desktop_with_visibility(
     Ok(local_rect)
 }
 
+/// Moves an embedded wallpaper window back over `monitor_screen_rect` if its parent has moved.
+///
+/// The parent spans the whole virtual desktop, so connecting, removing or rearranging a display to
+/// the left of or above the others moves the parent's origin and carries every child with it, even
+/// on monitors whose own bounds did not change. Returns the new parent-client rect if the window
+/// had to move, or `None` if it was still in place at `current_local_rect`.
+pub fn realign_embedded_window(
+    child_hwnd: HWND,
+    target: &DesktopEmbedTarget,
+    monitor_screen_rect: PixelRect,
+    current_local_rect: PixelRect,
+) -> Result<Option<PixelRect>> {
+    let local_rect = map_screen_rect_to_parent(target.parent_hwnd, monitor_screen_rect);
+    if local_rect == current_local_rect {
+        return Ok(None);
+    }
+    // SAFETY: Moves caller-owned `child_hwnd` inside its parent without changing its size,
+    // Z-order, visibility, or activation. Win32 rejects stale handles with an error.
+    unsafe {
+        SetWindowPos(
+            child_hwnd,
+            None,
+            local_rect.left,
+            local_rect.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|e| crate::error::win32_err("SetWindowPos(realign)", e))?;
+    Ok(Some(local_rect))
+}
+
 /// Reveals a previously hidden embedded wallpaper window directly behind desktop icons without
 /// stealing keyboard focus.
 pub fn show_embedded_window(child_hwnd: HWND, target: &DesktopEmbedTarget) {
