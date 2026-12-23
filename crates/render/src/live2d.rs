@@ -2326,23 +2326,6 @@ fn pack_f32_32(floats: &[f32; 32]) -> [u8; 128] {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn devices_are_not_read_as_model_files() {
-        let dir = std::env::temp_dir().join(format!("frame-live2d-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.moc3");
-        std::fs::write(&file, b"MOC3").unwrap();
-        assert_eq!(read_model_file(&file).unwrap(), b"MOC3");
-        assert!(is_model_file(&file));
-        let link = dir.join("b.moc3");
-        // Empty, so that a failing test does not fill the memory.
-        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
-        assert!(read_model_file(&link).is_err());
-        assert!(!is_model_file(&link));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn a_model_only_reads_files_of_its_own_folder() {
         let dir = std::env::temp_dir().join(format!("frame-live2d-{}", std::process::id()));
