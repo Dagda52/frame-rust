@@ -392,3 +392,14 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] A scene with plain looping ambient sounds (`3846170330`) sounds as before.
 - [ ] Mute and unmute, and a fullscreen pause, leave the same track playing.
 - [ ] On a two-GPU PC, a video wallpaper uses the GPU chosen in Settings (Task Manager, per-process GPU column).
+
+## Frame pacing, new look and requests (#92, #113, #118, #120)
+
+- [ ] A scene with slow particles or fog (`1960765686`) and a Live2D model move evenly, without hitches.
+- [ ] Inspector buttons stay inside the panel in every language; the playing card shows an accent line and caption.
+- [ ] Download something from Discover: the bottom right shows speed and total, and the panel has values.
+- [ ] Now Playing tab: every option changes the preview; Apply shows the same layout on the desktop.
+- [ ] Your own music: choose a file for a video, an image, a scene and a web wallpaper. It loops, replaces the wallpaper's sound, stops on mute and on a fullscreen pause, and Remove brings the old sound back.
+- [ ] Tray, with a playlist that has wallpapers: Next Playlist goes through the lists and back to all wallpapers.
+- [ ] Hide desktop icons (1 minute): they disappear when idle and return at the first mouse move. End `frame-rust` from Task Manager while they are hidden: they return. With "Show desktop icons" off in Explorer they never appear.
+
