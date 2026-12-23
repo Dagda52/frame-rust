@@ -88,6 +88,8 @@ pub struct ScriptLayerInfo {
     pub text: String,
     /// Optional explicit spritesheet frame set via `thisLayer.getTextureAnimation().setFrame(idx)`.
     pub tex_frame: Option<usize>,
+    /// Point of the layer that sits on its origin (`thisLayer.alignment`, e.g. `"bottom"`).
+    pub alignment: Option<String>,
 }
 
 impl Default for ScriptLayerInfo {
@@ -102,6 +104,7 @@ impl Default for ScriptLayerInfo {
             color: [1.0; 3],
             text: String::new(),
             tex_frame: None,
+            alignment: None,
         }
     }
 }
@@ -267,6 +270,15 @@ impl SceneScriptEngine {
         });
     }
 
+    /// Tells scripts the scene's draw order, which `thisScene.getLayerIndex` and `sortLayer` use.
+    pub fn set_layer_order<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let names = JsonValue::from_iter(names).to_string();
+        let _ = self.with_timeout(|ctx| {
+            ctx.eval::<(), _>(format!("globalThis.__weLayerOrder = {names};"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
     /// Dispatches a desktop left-click event (`cursorDown` / `cursorClick`) to all scripts
     /// exporting cursor interaction callbacks (e.g. interactive jump / button scenes).
     pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3]) {
@@ -387,6 +399,10 @@ impl SceneScriptEngine {
                         .get("texFrame")
                         .and_then(JsonValue::as_u64)
                         .map(|n| n as usize),
+                    alignment: item
+                        .get("alignment")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
                 },
             );
         }
@@ -935,6 +951,7 @@ fn layer_info_to_json(info: &ScriptLayerInfo) -> String {
         "visible": info.visible,
         "color": info.color,
         "text": info.text,
+        "alignment": info.alignment,
     })
     .to_string()
 }
@@ -1419,6 +1436,42 @@ export function update() {
             after_tick["vita_jump"].origin
         );
         assert!(engine.has_cursor_handlers());
+    }
+
+    #[test]
+    fn scripts_place_the_layers_they_create_next_to_their_own() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        // Two layers share a name, and one has none.
+        engine.set_layer_order(["Spiral", "", "Spiral", "Bars"].into_iter());
+        let info = ScriptLayerInfo {
+            name: "Bars".to_string(),
+            ..Default::default()
+        };
+        let source = "
+            export function init() {
+                const bar = thisScene.createLayer('models/bar.json');
+                bar.alignment = 'bottom';
+                thisScene.sortLayer(bar, thisScene.getLayerIndex(thisLayer));
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Bars.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("script compiles");
+        let ops = engine.take_scene_ops().layer_ops;
+        assert!(
+            matches!(&ops[..], [ScriptLayerOp::Create { asset, .. }, ScriptLayerOp::Sort { index: 3, .. }] if asset == "models/bar.json"),
+            "{ops:?}"
+        );
+        let changes = engine.take_layer_mutations();
+        let bar = changes.values().next().expect("the new layer changed");
+        assert_eq!(bar.alignment.as_deref(), Some("bottom"));
     }
 
     #[test]

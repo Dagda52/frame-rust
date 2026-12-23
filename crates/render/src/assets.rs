@@ -354,7 +354,7 @@ impl SceneAssetSource {
 
     /// Returns whether `virtual_path` is servable from the `.pkg`, scene directory, or WE assets
     /// directory, mirroring [`Self::read_bytes`] without copying any payload.
-    fn has_bytes(&self, virtual_path: &str) -> bool {
+    pub(crate) fn has_bytes(&self, virtual_path: &str) -> bool {
         let Some(norm) = normalize_virtual_path(virtual_path) else {
             return false;
         };
