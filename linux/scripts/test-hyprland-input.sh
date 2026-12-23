@@ -68,4 +68,23 @@ if grep -Eq 'ext_image_copy_capture_session_v1[^ ]*\.create_frame\(' "$trace"; t
     echo 'Cursor tracking unexpectedly requested an image frame.' >&2
     exit 1
 fi
+grep -E 'Clean shutdown complete: rendered_frames=[1-9][0-9]*' "$scratch/scene.out"
 echo 'Interactive scene received cursor metadata without requesting image frames.'
+
+mkdir -p "$scratch/passive"
+cat > "$scratch/passive/scene.json" <<'JSON'
+{"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0.1 0.2 0.3"},"objects":[]}
+JSON
+trace="$scratch/passive.log"
+if ! WAYLAND_DEBUG=client timeout --kill-after=5s 30s "$tools" run-scene "$scratch/passive" \
+    --seconds 2 --fps 30 --no-pause --no-tray --mute >"$scratch/passive.out" 2>"$trace"; then
+    cat "$scratch/passive.out"
+    tail -80 "$trace" >&2
+    exit 1
+fi
+if grep -Eq 'ext_image_copy_capture_manager_v1[^ ]*\.create_pointer_cursor_session\(|wl_seat[^ ]*\.get_pointer\(' "$trace"; then
+    echo 'Passive scene unexpectedly subscribed to cursor or pointer input.' >&2
+    exit 1
+fi
+grep -E 'Clean shutdown complete: rendered_frames=[1-9][0-9]*' "$scratch/passive.out"
+echo 'Passive scene rendered without cursor or pointer subscriptions.'
