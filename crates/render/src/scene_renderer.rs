@@ -1850,16 +1850,13 @@ impl SceneRenderer {
             script_assigns(source, ".alpha") || script_assigns(source, ".color")
         });
 
-        let ortho_w = doc
-            .general
-            .orthogonalprojection
-            .as_ref()
-            .map_or(1920, |o| o.width.max(1));
-        let ortho_h = doc
-            .general
-            .orthogonalprojection
-            .as_ref()
-            .map_or(1080, |o| o.height.max(1));
+        let (ortho_w, ortho_h) = match doc.general.orthogonalprojection.as_ref() {
+            Some(o) if o.width > 0 && o.height > 0 => (o.width, o.height),
+            // `"auto": true` scenes (Wallpaper Engine's GIF template) can omit both dimensions.
+            Some(_) => largest_image_size(&doc.objects, |obj| image_layer_size(assets, obj))
+                .unwrap_or((1920, 1080)),
+            None => (1920, 1080),
+        };
         let active_cam_obj = doc
             .objects
             .iter()
@@ -11602,6 +11599,44 @@ fn load_object_model_and_pass(
     (model, pass)
 }
 
+/// Canvas size for scenes whose projection has no dimensions: that of the largest image layer.
+fn largest_image_size(
+    objects: &[SceneObject],
+    size_of: impl Fn(&SceneObject) -> Option<[f32; 2]>,
+) -> Option<(u32, u32)> {
+    objects
+        .iter()
+        .filter(|o| o.image.is_some())
+        .filter_map(size_of)
+        .filter(|s| s[0] >= 1.0 && s[1] >= 1.0)
+        .max_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])))
+        .map(|s| (s[0].round() as u32, s[1].round() as u32))
+}
+
+/// Unscaled size of an image layer read from its JSON or texture, without creating GPU resources.
+fn image_layer_size(assets: &SceneAssetSource, obj: &SceneObject) -> Option<[f32; 2]> {
+    if let Some(size) = obj.size.as_deref().and_then(parse_vec2_str) {
+        return Some(size);
+    }
+    let (model, pass) = load_object_model_and_pass(obj, assets);
+    if let Some((w, h)) = model.and_then(|m| m.width.zip(m.height)) {
+        return Some([w as f32, h as f32]);
+    }
+    let texture = pass.textures.first()?.as_deref()?;
+    let (_, bytes) = assets.read_texture_bytes(texture)?;
+    let tex = TexFile::from_bytes(&bytes).ok()?;
+    if let Some(frame) = tex.spritesheet.as_ref().and_then(|s| s.frames.first()) {
+        return Some([
+            frame.width.abs().max(frame.width_y.abs()),
+            frame.height.abs().max(frame.height_x.abs()),
+        ]);
+    }
+    Some([
+        tex.header.image_width as f32,
+        tex.header.image_height as f32,
+    ])
+}
+
 fn resolve_layer_size(
     obj: &SceneObject,
     model: Option<&ModelDefinition>,
@@ -11963,6 +11998,21 @@ mod tests {
     use crate::compare::compare_rgba_images;
     use crate::context::GpuContextConfig;
     use frame_pkg::{PkgArchive, build_synthetic_pkg, build_synthetic_tex_v3};
+
+    #[test]
+    fn missing_canvas_size_uses_largest_image_layer() {
+        let doc = SceneDocument::parse_str(
+            r#"{"general":{"orthogonalprojection":{"auto":true,"width":null,"height":null}},
+            "objects":[{"id":1,"image":"a.json","size":"64 64"},
+            {"id":2,"image":"b.json","size":"1920.000 1080.000"},
+            {"id":3,"particle":"p.json","size":"9999 9999"}]}"#,
+        )
+        .unwrap();
+        let size = |o: &SceneObject| o.size.as_deref().and_then(parse_vec2_str);
+        assert_eq!(largest_image_size(&doc.objects, size), Some((1920, 1080)));
+        assert_eq!(largest_image_size(&doc.objects, |_| None), None);
+        assert_eq!(largest_image_size(&[], size), None);
+    }
 
     #[test]
     fn headless_scene_renderer_composites_layered_pkg_scene_accurately() {
