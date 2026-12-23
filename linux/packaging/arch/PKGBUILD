@@ -1,6 +1,6 @@
 # VCS package tracking the upstream default branch.
 pkgname=frame-rust-git
-pkgver=3.0.0.r671.g7e2ad1c1ded7
+pkgver=3.1.0.r708.g8eedb7be63a9
 pkgrel=1
 pkgdesc='Animated desktop wallpapers for Wayland (experimental)'
 arch=('x86_64')
