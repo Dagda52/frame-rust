@@ -722,6 +722,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
     let mut rendered_frames = 0u64;
+    // Set to see what the scene's GPU memory is made of, a few seconds after it starts.
+    let mut memory_report_due = std::env::var_os("FRAME_RUST_MEMORY_REPORT").is_some();
     let mut paused_ticks = 0u64;
     let mut was_all_paused = false;
     let mut static_frame_painted = false;
@@ -1177,6 +1179,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
         if any_rendered {
             rendered_frames += 1;
+            if memory_report_due && start.elapsed() >= Duration::from_secs(6) {
+                memory_report_due = false;
+                if let Some(report) = bundle.gpu.memory_report() {
+                    println!("{report}");
+                }
+            }
             if all_rendered && bundle.renderer.is_strictly_static() {
                 static_frame_painted = true;
                 bundle.gpu.wait_idle();

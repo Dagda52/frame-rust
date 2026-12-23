@@ -282,6 +282,32 @@ impl GpuContext {
         &self.device
     }
 
+    /// Every GPU allocation wgpu holds, largest first, for memory investigations. `None` where
+    /// the backend cannot say. Video decoders and swapchains are not part of it.
+    #[must_use]
+    pub fn memory_report(&self) -> Option<String> {
+        use std::fmt::Write as _;
+        let report = self.device.generate_allocator_report()?;
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let mut allocations = report.allocations;
+        allocations.sort_by_key(|a| std::cmp::Reverse(a.size));
+        let mut text = format!(
+            "gpu memory: {:.1} MB allocated, {:.1} MB reserved, {} allocations\n",
+            mib(report.total_allocated_bytes),
+            mib(report.total_reserved_bytes),
+            allocations.len()
+        );
+        for allocation in allocations.iter().take(60) {
+            let _ = writeln!(
+                text,
+                "  {:8.2} MB  {}",
+                mib(allocation.size),
+                allocation.name
+            );
+        }
+        Some(text)
+    }
+
     /// Returns the active `wgpu::Queue`.
     #[must_use]
     pub const fn queue(&self) -> &wgpu::Queue {
