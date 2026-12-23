@@ -576,6 +576,7 @@ globalThis.__weAudioBuffers = [];
 globalThis.__weScripts = [];
 globalThis.__weLayers = {};
 globalThis.__weLayerList = [];
+globalThis.__weLayerOrder = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
 globalThis.__weSoundTriggers = [];
@@ -620,7 +621,10 @@ globalThis.__weScene = {
     getLayerCount() {
         return globalThis.__weLayerList.length;
     },
-    getLayerIndex(name) {
+    getLayerIndex(layer) {
+        const name = typeof layer === 'string' ? layer : (layer && layer.name);
+        const index = globalThis.__weLayerOrder.indexOf(name);
+        if (index >= 0) return index;
         for (let i = 0; i < globalThis.__weLayerList.length; i++) {
             if (globalThis.__weLayerList[i].name === name) return i;
         }
@@ -686,6 +690,7 @@ globalThis.__weRegisterLayer = function(d) {
         __visible: d.visible,
         __color: new Vec3(d.color[0], d.color[1], d.color[2]),
         __text: d.text,
+        __alignment: d.alignment || 'center',
         __texFrame: null,
         __texFrameCount: 1,
         __texDuration: 1.0,
@@ -706,6 +711,8 @@ globalThis.__weRegisterLayer = function(d) {
         set color(v) { this.__color = new Vec3(v); markDirty(); },
         get text() { return this.__text; },
         set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
+        get alignment() { return this.__alignment; },
+        set alignment(v) { this.__alignment = String(v || 'center'); markDirty(); },
         play() { globalThis.__weSoundTriggers.push(name); },
         stop() {},
         pause() {},
@@ -847,6 +854,7 @@ globalThis.__weTakeLayerMutations = function() {
             color: [l.__color.x, l.__color.y, l.__color.z],
             text: l.__text,
             texFrame: l.__texFrame,
+            alignment: l.__alignment,
         });
     }
     globalThis.__weMutatedLayers = Object.create(null);
