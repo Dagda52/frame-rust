@@ -1,6 +1,6 @@
-# Development package. Publish to the AUR only once Linux desktop support is merged upstream.
+# VCS package tracking the upstream default branch.
 pkgname=frame-rust-git
-pkgver=2.5.2.r588.g7cdd071f87dd
+pkgver=3.0.0.r671.g7e2ad1c1ded7
 pkgrel=1
 pkgdesc='Animated desktop wallpapers for Wayland (experimental)'
 arch=('x86_64')

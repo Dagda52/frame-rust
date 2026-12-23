@@ -1,9 +1,9 @@
 # Arch Linux package
 
 `frame-rust-git` builds the manager and worker from the latest upstream commit.
-The recipe is ready for local builds and future AUR submission once the Linux
-desktop application is merged upstream. It does not enable services, change
-user settings, or publish anything to the AUR.
+Linux desktop support is now part of upstream. Use the recipe to build a local
+package for Arch, with its runtime dependencies resolved by pacman.
+The package is intended for future AUR submission.
 
 ## Build and install
 
@@ -21,8 +21,8 @@ SRCDEST="$build_dir" makepkg --holdver -s
 ```
 
 The local mirror and `--holdver` keep the source at your checked-out commit.
-For regular builds from upstream once Linux support is merged, copy the recipe
-into an empty directory and run `makepkg -s` without creating a mirror.
+For regular builds from upstream, copy the recipe into an empty directory and
+run `makepkg -s` without creating a mirror.
 `makepkg` updates the Git-based package version automatically, and Cargo uses
 the committed lockfile. `-s` installs missing dependencies when authorized.
 
@@ -31,7 +31,11 @@ To install the resulting package, run `sudo pacman -U` with the path to the
 `frame-tools --help` for the worker commands. On GNOME, log out and back in and
 enable the included extension as described in [the GNOME guide](../../../docs/linux/GNOME.md).
 Hyprland uses layer-shell and needs no extension. The Vulkan driver is chosen
-through Arch's `vulkan-driver` dependency; install a driver that matches your GPU.
+through Arch's `vulkan-driver` dependency; select a driver that matches your GPU.
+
+To upgrade, get the latest recipe, rebuild in the package build directory using
+`makepkg -s`, and install the new `.pkg.tar.zst` with `sudo pacman -U`. If you
+are using a local Git mirror, update it to the intended revision before rebuilding.
 
 Remove the package with `sudo pacman -R frame-rust-git`. User settings and
 wallpaper files remain in the user's XDG directories.
@@ -48,8 +52,41 @@ linux/packaging/test-arch.sh /path/to/frame-rust-git-*.pkg.tar.zst
 The smoke test extracts the package to a temporary directory, checks its
 runtime dependency metadata, binary symlinks, desktop entries, AppStream
 metadata, icons, license and extension, then runs both staged CLI help commands.
-It does not modify the installed system. For an end-to-end check, install the
-package in an isolated Arch test system and verify a native wallpaper session.
+It does not modify the installed system. To install and remove the package in a
+disposable Arch container, run:
+
+```bash
+linux/packaging/test-arch-in-container.sh /path/to/current.pkg.tar.zst
+```
+
+Pass an older `frame-rust-git` package as the second argument to also check an
+upgrade and verify that the settings and wallpaper files remain intact:
+
+```bash
+linux/packaging/test-arch-in-container.sh /path/to/current.pkg.tar.zst /path/to/previous.pkg.tar.zst
+```
+
+The container uses software Vulkan and validates installed executables,
+runtime dependencies, a synthetic scene rendered by the installed worker,
+desktop entries, and package removal. It requires Docker or Podman (set
+`CONTAINER_ENGINE=podman`).
+
+On a test Arch system with the package installed, `ffmpeg` available and an
+active Wayland session, run the desktop smoke check as a regular user:
+
+```bash
+linux/packaging/test-arch-desktop.sh
+```
+
+It temporarily displays synthetic scene, video, picture, GIF and web wallpapers,
+then opens the installed manager and checks that it restores a saved scene. Its
+temporary XDG directories protect your settings and library. On GNOME, enable
+the shell extension before running it. Web wallpapers require the WebKit
+sandbox to be able to create unprivileged user namespaces.
+
+To verify packaged binaries without installing them on the host, extract the
+archive into a temporary directory and pass that directory as the argument to
+the desktop smoke check. The host must have the package's runtime dependencies.
 
 When changing the recipe's metadata, regenerate `.SRCINFO` from the recipe directory:
 

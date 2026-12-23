@@ -9,7 +9,7 @@ wallpapers, see [Making wallpapers](MAKE_WALLPAPERS.md).
 ## What you need
 
 - A 64-bit Intel or AMD computer (x86_64).
-- GNOME on Wayland. This is the normal Ubuntu desktop.
+- A Wayland desktop, such as GNOME or Hyprland.
 - A graphics driver with Vulkan support.
 
 | System | State |
@@ -18,17 +18,23 @@ wallpapers, see [Making wallpapers](MAKE_WALLPAPERS.md).
 | Ubuntu 26.10, GNOME 51 | Passed tests in a virtual machine without a real graphics card. |
 | GNOME 46 | The lowest supported version. It has [extra limits](GNOME.md#known-limits). The package built for Ubuntu 26.04 does not install on Ubuntu 24.04. |
 | GNOME 47, 48, 49 | Accepted by the extension, not tested. |
+| Arch Linux, Hyprland | Experimental native layer-shell support. |
 
 Setups with several displays were tested with virtual displays only, not with real monitors.
 
 ## Install
 
-On Arch Linux, use the [Arch package recipe](../../linux/packaging/arch/README.md).
-The steps below are for Debian and Ubuntu.
+### Arch Linux
 
-There is no ready-made Linux package on the project's releases page yet. You need a
-`frame-rust_<version>_amd64.deb` file from someone who built it, or you can
-[build it yourself](../linux.md#packaging).
+Build and install `frame-rust-git` using the [Arch package recipe](../../linux/packaging/arch/README.md).
+The recipe installs the manager and wallpaper worker with their runtime dependencies. Hyprland
+users can launch **frame-rust** from the app menu or run `frame-rust` in a terminal.
+GNOME users follow the extension setup below.
+
+### Debian and Ubuntu
+
+Download the `frame-rust_<version>_amd64.deb` file from the project's [releases page](https://github.com/aliumutidiz/frame-rust/releases),
+or [build it yourself](../linux.md#packaging).
 
 1. Put the `.deb` file in your **Downloads** folder.
 2. Open the Terminal: press the **Super** key (the Windows key), type `terminal`, press **Enter**.
@@ -45,11 +51,11 @@ There is no ready-made Linux package on the project's releases page yet. You nee
 
 ## First start and the GNOME extension
 
-GNOME needs a small extension, installed with the package, to keep the wallpaper behind your
-windows. It is switched off until you turn it on.
+Hyprland uses layer-shell and skips extension setup. GNOME needs a small extension, installed
+with the package, to keep the wallpaper behind your windows. It is switched off until you turn it on.
 
 1. Press **Super**, type `frame-rust` and open it.
-2. After the first install the extension is installed but still off. The app shows the notice
+2. On GNOME, after the first install the extension is installed but still off. The app shows the notice
    **The frame-rust GNOME extension is turned off.** Press **Enable** in that notice. Wallpapers
    do not show until you do.
 3. The **Initial Setup** window opens. It has three steps:

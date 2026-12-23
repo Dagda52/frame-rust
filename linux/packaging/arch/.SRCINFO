@@ -1,6 +1,6 @@
 pkgbase = frame-rust-git
 	pkgdesc = Animated desktop wallpapers for Wayland (experimental)
-	pkgver = 2.5.2.r588.g7cdd071f87dd
+	pkgver = 3.0.0.r671.g7e2ad1c1ded7
 	pkgrel = 1
 	url = https://github.com/aliumutidiz/frame-rust
 	arch = x86_64
