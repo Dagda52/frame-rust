@@ -14,7 +14,7 @@ use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
 };
 use fontdue::{Font, FontSettings};
-use frame_scene::{SceneObject, parse_vec2_str};
+use frame_scene::{DynamicValue, SceneObject, parse_vec2_str};
 use serde_json::Value;
 use wgpu::util::DeviceExt;
 
@@ -174,6 +174,20 @@ pub struct TextQuadRenderer {
     gpu_res: RefCell<TextGpuResources>,
     last_text: RefCell<Option<String>>,
     last_tint: RefCell<Option<[u8; 3]>>,
+}
+
+/// Lines a script can write in a text layer that does not limit them and has effects, whose
+/// texture cannot grow later.
+const LIVE_TEXT_ROWS: usize = 4;
+
+/// Whether every effect of a text layer looks the same whatever the size of its texture: those that
+/// only read the pixels around each one, or change its color.
+fn effects_ignore_text_size(obj: &SceneObject) -> bool {
+    const LOCAL_EFFECTS: [&str; 5] = ["blur", "outline", "chromatic", "color", "tint"];
+    obj.effects.iter().all(|effect| {
+        let name = effect.file.rsplit('/').nth(1).unwrap_or_default();
+        LOCAL_EFFECTS.iter().any(|local| name.contains(local))
+    })
 }
 
 impl TextQuadRenderer {
@@ -340,6 +354,17 @@ impl TextQuadRenderer {
                 let (meas_w, meas_h) = measure_unwrapped_text(&font, &config, &config.initial_text);
                 tw = tw.max(meas_w * 1.35 + config.padding * 2.0 + 32.0);
                 th = th.max(meas_h + config.padding * 2.0 + 16.0);
+            }
+            // The placeholder says little about live text. When the effects do not depend on the size,
+            // leave room for it: the full width of a limited one, and the lines a script may write.
+            if effects_ignore_text_size(obj) {
+                if let Some(max) = config.max_width {
+                    tw = tw.max(max + config.padding * 2.0);
+                }
+                if obj.text.as_ref().is_some_and(DynamicValue::has_script) {
+                    let rows = config.max_rows.unwrap_or(LIVE_TEXT_ROWS) as f32;
+                    th = th.max(line_h * rows + 8.0);
+                }
             }
             (tw, th)
         } else {

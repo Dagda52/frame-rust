@@ -11,7 +11,7 @@
 //!   DX12 DirectComposition swapchains (`SceneMonitorSurface`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,7 +24,10 @@ use frame_scene::{
     CameraPathsFile, DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass,
     ModelDefinition, SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
-use frame_script::{SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptLayerOp, ScriptValue};
+use frame_script::{
+    LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptLayerOp,
+    ScriptValue,
+};
 use serde_json::Value;
 
 use crate::assets::SceneAssetSource;
@@ -365,6 +368,17 @@ varying vec2 v_TexCoord;
 
 void main() {
     gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+}
+"#;
+
+/// Applies the opacity of a text layer before its effects. Its texture already has the color.
+const TEXT_OPACITY_FRAG_WE: &str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(1.0, 1.0, 1.0, g_Color4.a);
 }
 "#;
 
@@ -1955,6 +1969,7 @@ impl SceneRenderer {
         let mut doc = SceneDocument::parse_str(&scene_text)
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
         let user_props = assets.load_user_property_defaults();
+        make_layer_names_unique(&mut doc.objects);
         let composite_sources = insert_composite_sources(&mut doc, &user_props);
         let doc = doc;
         let scripts_tint_layers = any_script(&doc.objects, |source| {
@@ -3100,6 +3115,43 @@ impl SceneRenderer {
                                 tex_frame: None,
                                 alignment: obj.alignment.clone(),
                             };
+                            // The effects read the text itself unless its opacity is not always full.
+                            let is_always_opaque = (alpha - 1.0).abs() < 1e-3
+                                && !scripts_tint_layers
+                                && !obj.alpha.as_ref().is_some_and(|value| {
+                                    value.has_script() || value.has_animation()
+                                });
+                            let opacity_pass = if is_always_opaque {
+                                None
+                            } else {
+                                let (vs_meta, fs_meta) = translate_we_shader_pair(
+                                    FALLBACK_SPRITE_VERT_WE,
+                                    TEXT_OPACITY_FRAG_WE,
+                                    &BTreeMap::new(),
+                                    |_| None,
+                                )
+                                .map_err(|err| RenderError::ShaderCompile(err.to_string()))?;
+                                Some(build_compiled_pass(
+                                    gpu.device(),
+                                    &format!("text-opacity-{}", obj.name),
+                                    vs_meta,
+                                    fs_meta,
+                                    vec![Arc::clone(&text_tex)],
+                                    &[],
+                                    BTreeMap::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    OFFSCREEN_FORMAT,
+                                    wgpu::BlendState::REPLACE,
+                                    wgpu::ColorWrites::ALL,
+                                    None,
+                                    Some("nocull"),
+                                    PassGeometry::LayerQuad,
+                                    PassTarget::Offscreen(Arc::clone(&ping_a)),
+                                    Vec::new(),
+                                    &fallback_white,
+                                )?)
+                            };
                             let (eff_passes, _final_rt, _used_direct) = build_layer_effect_passes(
                                 gpu,
                                 assets,
@@ -3107,7 +3159,7 @@ impl SceneRenderer {
                                 &visible_text_effects,
                                 &ping_a,
                                 &ping_b,
-                                Some(&text_tex),
+                                opacity_pass.is_none().then_some(&text_tex),
                                 &mut rt_pool,
                                 rt_max_dim,
                                 scene_rt.as_ref(),
@@ -3189,7 +3241,7 @@ impl SceneRenderer {
                                     text_source: Some((renderer, RefCell::new(None))),
                                     timelines,
                                     scripts,
-                                    passes: eff_passes,
+                                    passes: opacity_pass.into_iter().chain(eff_passes).collect(),
                                 })));
                                 continue;
                             }
@@ -10808,6 +10860,17 @@ fn foreign_composite_id(texture: &str, own_id: Option<u64>) -> Option<u64> {
 /// a hidden one: X-ray reveals, outfit and version switches. This inserts a hidden copy of every
 /// such layer right before its first user and points the texture slots at it. The copies have no
 /// name, which keeps them out of the layer list scripts see. Returns them by object index.
+/// Numbers the layers that repeat a name, so that a script changes its own layer and not another.
+/// The first one keeps the plain name, which is the one `thisScene.getLayer` finds.
+fn make_layer_names_unique(objects: &mut [SceneObject]) {
+    let mut seen = HashSet::new();
+    for (index, obj) in objects.iter_mut().enumerate() {
+        if obj.name.is_empty() || !seen.insert(obj.name.clone()) {
+            obj.name = format!("{}{LAYER_KEY_SEPARATOR}{index}", obj.name);
+        }
+    }
+}
+
 fn insert_composite_sources(
     doc: &mut SceneDocument,
     user_props: &BTreeMap<String, Value>,
@@ -14026,6 +14089,19 @@ void main() {
         ] {
             assert!(!script_assigns(source, ".alpha"), "{source}");
         }
+    }
+
+    #[test]
+    fn layers_that_repeat_a_name_get_their_own() {
+        let mut doc = SceneDocument::parse_str(
+            r#"{ "general": {}, "objects": [
+                { "name": "Spiral" }, {}, { "name": "Spiral" }, { "name": "Bars" }
+            ] }"#,
+        )
+        .expect("scene");
+        make_layer_names_unique(&mut doc.objects);
+        let names: Vec<&str> = doc.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Spiral", "\u{1}1", "Spiral\u{1}2", "Bars"]);
     }
 
     #[test]
