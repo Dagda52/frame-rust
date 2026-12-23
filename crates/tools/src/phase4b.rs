@@ -827,6 +827,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                             if let Some(ref mut sp) = sound_player {
                                 apply_sound_ops(sp, rebuilt.renderer.take_sound_ops());
                             }
+                            sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                             bundle_opt = Some(rebuilt);
                             media_rev = 0;
                             static_frame_painted = false;
@@ -863,6 +864,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         preset_dir.as_deref(),
                     )?;
                     let _ = rebuilt.renderer.take_sound_specs();
+                    sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }
@@ -884,6 +886,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 if let Some(ref sp) = sound_player {
                     rebuilt.renderer.adopt_sound_states(&sp.layer_states());
                 }
+                sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                 bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
                 unpainted = crate::unpainted_monitors(&host);
@@ -983,6 +986,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     if let Some(ref sp) = sound_player {
                         rebuilt.renderer.adopt_sound_states(&sp.layer_states());
                     }
+                    sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }

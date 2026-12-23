@@ -5,6 +5,8 @@
 //! per-property ES module scripts (`import`/`export`) into isolated scope factories so
 //! `scriptProperties` and top-level `let`/`var` bindings never collide across properties.
 
+use crate::module::module_to_body;
+
 /// Global SceneScript runtime preamble evaluated once per [`rquickjs::Context`].
 pub(crate) const PREAMBLE_JS: &str = r#"
 'use strict';
@@ -610,6 +612,26 @@ globalThis.__weLayerOrder = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
 globalThis.__weSoundOps = [];
+
+// The static camera: the view of the scene while no camera layer is active.
+globalThis.__weCamera = { eye: [0, 0, 1], center: [0, 0, 0], up: [0, 1, 0], zoom: 1 };
+globalThis.__weInitialCamera = null;
+globalThis.__weCameraChanged = false;
+
+globalThis.__weSetCamera = function(json) {
+    globalThis.__weCamera = JSON.parse(json);
+    if (!globalThis.__weInitialCamera) globalThis.__weInitialCamera = JSON.parse(json);
+};
+
+globalThis.__weCameraTransforms = function(camera) {
+    const point = ([x, y, z]) => new Vec3(x, y, z);
+    return {
+        eye: point(camera.eye),
+        center: point(camera.center),
+        up: point(camera.up),
+        zoom: camera.zoom,
+    };
+};
 globalThis.__weNextDynId = 1;
 globalThis.__weTimelines = [];
 globalThis.__weEffects = [];
@@ -650,6 +672,21 @@ globalThis.__weScene = {
     getInitialLayer(name) {
         return this.getLayer(name);
     },
+    getAnimation(name) {
+        if (name == null || name === '') return null;
+        const list = globalThis.__weTimelines;
+        const found = list.find(t => t.animation.name === name) || list.find(t => t.property === name);
+        return found ? list[found.leader].animation : null;
+    },
+    getInitialLayerConfig(layer) {
+        const found = typeof layer === 'object' ? layer : this.getLayer(layer);
+        return found ? found.__config : null;
+    },
+    duplicateLayer() { return null; },
+    getActiveCamera() { return null; },
+    setActiveCamera() { return false; },
+    createModelData() { return { applyData() {}, replaceData() {} }; },
+    destroyModelData() {},
     getLayerCount() {
         return globalThis.__weLayerList.length;
     },
@@ -667,14 +704,24 @@ globalThis.__weScene = {
         return globalThis.__weLayerList.slice();
     },
     getCameraTransforms() {
-        return {
-            eye: new Vec3(0, 0, 1),
-            center: new Vec3(0, 0, 0),
-            up: new Vec3(0, 1, 0),
-        };
+        return globalThis.__weCameraTransforms(globalThis.__weCamera);
     },
     getInitialCameraTransforms() {
-        return this.getCameraTransforms();
+        return globalThis.__weCameraTransforms(
+            globalThis.__weInitialCamera || globalThis.__weCamera);
+    },
+    setCameraTransforms(transforms) {
+        if (transforms === null || typeof transforms !== 'object') return false;
+        const camera = globalThis.__weCamera;
+        for (const member of ['eye', 'center', 'up']) {
+            const point = transforms[member];
+            if (point && [point.x, point.y, point.z].every(Number.isFinite)) {
+                camera[member] = [point.x, point.y, point.z];
+            }
+        }
+        if (Number.isFinite(transforms.zoom)) camera.zoom = transforms.zoom;
+        globalThis.__weCameraChanged = true;
+        return true;
     },
     createLayer(asset) {
         const name = '__dyn_' + (globalThis.__weNextDynId++);
@@ -707,6 +754,52 @@ globalThis.__weScene = {
     },
 };
 
+// Documented parts of the API that Frame does not draw yet. They return neutral values, so that a
+// script that uses one of them still does everything else.
+globalThis.__weAnimationLayerDefaults = {
+    addEndedCallback() {},
+    requestTarget() { return false; },
+    getTarget() { return ''; },
+    getState() { return ''; },
+    getAvailableTargetRequests() { return []; },
+    setBlendParameter() { return false; },
+    getBlendParameter() { return 0; },
+    resetBlendParameter() { return false; },
+    resetBlendParameters() { return false; },
+};
+
+globalThis.__weLayerDefaults = {
+    rotateObjectSpace(angles) { this.angles = this.__angles.add(new Vec3(angles)); },
+    setParent(parent) {
+        const layer = globalThis.__weScene.getLayer(parent);
+        this.__parent = layer ? layer.__key : '';
+    },
+    getAttachmentIndex() { return -1; },
+    getAttachmentMatrix() { return this.getTransformMatrix(); },
+    getAttachmentOrigin() { return this.getTransformMatrix().translation(); },
+    getAttachmentAngles() { return this.angles; },
+    playSingleAnimation() { return this.getAnimation(''); },
+    createAnimationLayer() { return this.getAnimation(''); },
+    destroyAnimationLayer() { return false; },
+    getBoneCount() { return 0; },
+    getBoneIndex() { return -1; },
+    getBoneParentIndex() { return -1; },
+    getBoneTransform() { return new Mat4(); },
+    setBoneTransform() {},
+    getLocalBoneTransform() { return new Mat4(); },
+    setLocalBoneTransform() {},
+    getLocalBoneAngles() { return new Vec3(0, 0, 0); },
+    setLocalBoneAngles() {},
+    getLocalBoneOrigin() { return new Vec3(0, 0, 0); },
+    setLocalBoneOrigin() {},
+    applyBonePhysicsImpulse() {},
+    resetBonePhysicsSimulation() {},
+    getBlendShapeIndex() { return -1; },
+    getBlendShapeWeight() { return 0; },
+    setBlendShapeWeight() {},
+    emitParticles() {},
+};
+
 globalThis.__weRegisterLayer = function(d) {
     const existing = globalThis.__weLayers[d.name];
     if (existing) {
@@ -721,6 +814,7 @@ globalThis.__weRegisterLayer = function(d) {
         // Layers that share a name have a number after it, which scripts do not see.
         name: name.split('\u0001')[0],
         __key: name,
+        __config: d,
         __parent: d.parent || '',
         __markDirty: markDirty,
         __origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
@@ -786,6 +880,7 @@ globalThis.__weRegisterLayer = function(d) {
         getEffectCount() { return 0; },
         getAnimation(animName) {
             return globalThis.__weFindTimeline(name, animName) || {
+                ...globalThis.__weAnimationLayerDefaults,
                 name: String(animName == null ? '' : animName),
                 rate: 1.0,
                 blend: 1.0,
@@ -886,6 +981,7 @@ globalThis.__weRegisterLayer = function(d) {
         },
         getLayer(n) { return globalThis.__weScene.getLayer(n); },
     };
+    Object.setPrototypeOf(layer, globalThis.__weLayerDefaults);
     globalThis.__weLayers[name] = layer;
     globalThis.__weLayerList.push(layer);
     return layer;
@@ -1028,14 +1124,28 @@ globalThis.__weTakeLayerMutations = function() {
     return JSON.stringify(out);
 };
 
+// Values that timelines gave to a layer. They are not changes made by a script.
+globalThis.__weSetLayerValues = function(name, json) {
+    const layer = globalThis.__weLayers[name];
+    if (!layer) return;
+    const values = JSON.parse(json);
+    for (const property in values) {
+        const value = values[property];
+        layer['__' + property] = Array.isArray(value) ? new Vec3(...value) : value;
+    }
+};
+
 globalThis.__weTakeSceneOps = function() {
-    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundOps.length === 0) {
+    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundOps.length === 0
+        && !globalThis.__weCameraChanged) {
         return null;
     }
     const payload = {
         layerOps: globalThis.__weLayerOps,
         soundOps: globalThis.__weSoundOps,
+        camera: globalThis.__weCameraChanged ? globalThis.__weCamera : null,
     };
+    globalThis.__weCameraChanged = false;
     globalThis.__weLayerOps = [];
     globalThis.__weSoundOps = [];
     return JSON.stringify(payload);
@@ -1326,17 +1436,12 @@ globalThis.__weShareValue = function(rec, value) {
     else if (typeof old === typeof value) layer[key] = value;
 };
 
+// Returns the new value of the property, if `init()` changes it.
 globalThis.__weEvalInit = function(id, initialVal) {
     const rec = globalThis.__weScripts[id];
-    if (!rec) return initialVal;
-    let res = initialVal;
-    if (rec.init) {
-        const out = rec.init(initialVal);
-        if (out !== undefined) {
-            res = out;
-            globalThis.__weShareValue(rec, res);
-        }
-    }
+    if (!rec) return undefined;
+    const res = rec.init ? rec.init(initialVal) : undefined;
+    if (res !== undefined) globalThis.__weShareValue(rec, res);
     if (rec.applyUserProperties) {
         try { rec.applyUserProperties(globalThis.engine.userProperties || {}); } catch (_) {}
     }
@@ -1358,47 +1463,7 @@ globalThis.__weEvalUpdate = function(id, currentVal) {
 /// IIFE factory function `(function(thisLayer, thisScene, thisObject, __propOverrides) { ... })`.
 #[must_use]
 pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
-    let mut body = String::with_capacity(source.len() + 256);
-
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim_start();
-        let indent = &raw_line[..raw_line.len() - trimmed.len()];
-
-        // 1. Rewrite `import * as Name from 'Module';`
-        if let Some(rest) = trimmed.strip_prefix("import ")
-            && let Some(rewritten) = rewrite_import_statement(rest)
-        {
-            body.push_str(indent);
-            body.push_str(&rewritten);
-            body.push('\n');
-            continue;
-        }
-
-        // 2. Strip leading `export ` on declarations (`export var`, `export let`, `export const`, `export function`, `export async function`)
-        if let Some(rest) = trimmed.strip_prefix("export ") {
-            let rest_trimmed = rest.trim_start();
-            if rest_trimmed.starts_with("var ")
-                || rest_trimmed.starts_with("let ")
-                || rest_trimmed.starts_with("const ")
-                || rest_trimmed.starts_with("function ")
-                || rest_trimmed.starts_with("function(")
-                || rest_trimmed.starts_with("class ")
-                || rest_trimmed.starts_with("default ")
-            {
-                let cleaned = rest_trimmed
-                    .strip_prefix("default ")
-                    .unwrap_or(rest_trimmed);
-                body.push_str(indent);
-                body.push_str(cleaned);
-                body.push('\n');
-                continue;
-            }
-        }
-
-        body.push_str(raw_line);
-        body.push('\n');
-    }
-
+    let body = module_to_body(source);
     format!(
         "(function(thisLayer, thisScene, thisObject, __propOverrides) {{\n\
          'use strict';\n\
@@ -1431,29 +1496,4 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
          }};\n\
          }})"
     )
-}
-
-fn rewrite_import_statement(rest: &str) -> Option<String> {
-    let from_idx = rest.find(" from ")?;
-    let spec = rest[..from_idx].trim();
-    let module_part = rest[from_idx + 6..].trim().trim_end_matches(';').trim();
-    let module_name = module_part.trim_matches(|c| c == '\'' || c == '"');
-
-    if let Some(alias) = spec.strip_prefix("* as ") {
-        let alias = alias.trim();
-        return Some(format!(
-            "const {alias} = globalThis.__WE_MODULES[{module_name:?}] || {{}};"
-        ));
-    }
-    if spec.starts_with('{') && spec.ends_with('}') {
-        return Some(format!(
-            "const {spec} = globalThis.__WE_MODULES[{module_name:?}] || {{}};"
-        ));
-    }
-    if !spec.is_empty() {
-        return Some(format!(
-            "const {spec} = globalThis.__WE_MODULES[{module_name:?}] || {{}};"
-        ));
-    }
-    None
 }

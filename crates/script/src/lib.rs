@@ -5,6 +5,7 @@
 //! `Runtime` + `Context` per scene with strict memory (`32 MiB`), stack (`512 KiB`), and
 //! per-call execution deadline (`50 ms`) guards.
 
+mod module;
 mod preamble;
 
 use std::collections::{BTreeMap, HashMap};
@@ -232,6 +233,45 @@ pub struct SceneScriptOps {
     pub layer_ops: Vec<ScriptLayerOp>,
     /// Sound layer controls, in the order the scripts called them.
     pub sound_ops: Vec<ScriptSoundOp>,
+    /// The static camera, if a script changed it.
+    pub camera: Option<ScriptCamera>,
+}
+
+/// Whether a script hides the names it uses. Obfuscators replace the names of its variables with
+/// `_0x` and a number, and write the rest in a way that a search does not find.
+#[must_use]
+pub fn is_obfuscated(source: &str) -> bool {
+    source.matches("_0x").nth(9).is_some()
+}
+
+/// The static camera of a scene: its view while no camera layer is active.
+///
+/// In a 2D scene `eye` is how far the view is from the center of the scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptCamera {
+    /// Position of the camera.
+    pub eye: [f32; 3],
+    /// Point the camera looks at.
+    pub center: [f32; 3],
+    /// Direction that points upwards from the camera.
+    pub up: [f32; 3],
+    /// Relative zoom of a 2D scene.
+    pub zoom: f32,
+}
+
+impl ScriptCamera {
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let point = |member: &str| {
+            let mut axes = value.get(member)?.as_array()?.iter().map(JsonValue::as_f64);
+            Some([axes.next()??, axes.next()??, axes.next()??].map(|axis| axis as f32))
+        };
+        Some(Self {
+            eye: point("eye")?,
+            center: point("center")?,
+            up: point("up")?,
+            zoom: value.get("zoom")?.as_f64()? as f32,
+        })
+    }
 }
 
 /// Opaque handle to a compiled SceneScript property instance inside [`SceneScriptEngine`].
@@ -243,6 +283,10 @@ struct CompiledScriptMeta {
     faulted: bool,
     /// Whether the script exports `update`. Many only react to events.
     has_update: bool,
+    /// What `init()` receives, until it runs.
+    waiting: Option<ScriptValue>,
+    /// What `init()` returned, if it did, until the property takes it.
+    started: Option<ScriptValue>,
 }
 
 /// Shared QuickJS-NG SceneScript host for one loaded Wallpaper Engine scene.
@@ -260,6 +304,8 @@ pub struct SceneScriptEngine {
     last_media: Option<MediaMetadataSnapshot>,
     timeline_count: usize,
     effect_count: usize,
+    /// Whether scripts wait for [`Self::start_scripts`] to run `init()`.
+    holds_scripts: bool,
 }
 
 impl SceneScriptEngine {
@@ -305,6 +351,7 @@ impl SceneScriptEngine {
             last_media: None,
             timeline_count: 0,
             effect_count: 0,
+            holds_scripts: false,
         };
 
         // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
@@ -374,6 +421,57 @@ impl SceneScriptEngine {
         let names = JsonValue::from_iter(names).to_string();
         let _ = self.with_timeout(|ctx| {
             ctx.eval::<(), _>(format!("globalThis.__weLayerOrder = {names};"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Tells scripts the values that timelines gave to a layer. Only the ones that can be animated.
+    pub fn set_layer_values(&mut self, name: &str, values: &ScriptLayerChanges) {
+        let mut json = serde_json::Map::new();
+        let points = [
+            ("origin", values.origin),
+            ("scale", values.scale),
+            ("angles", values.angles),
+            ("color", values.color),
+        ];
+        for (property, value) in points {
+            if let Some(value) = value {
+                json.insert(property.to_string(), value.to_vec().into());
+            }
+        }
+        if let Some(alpha) = values.alpha {
+            json.insert("alpha".to_string(), alpha.into());
+        }
+        if let Some(visible) = values.visible {
+            json.insert("visible".to_string(), visible.into());
+        }
+        let json = JsonValue::Object(json).to_string();
+        let name = name.to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetLayerValues")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((name, json))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Sets the static camera that `thisScene.getCameraTransforms()` returns.
+    pub fn set_camera(&mut self, camera: &ScriptCamera) {
+        let json = serde_json::json!({
+            "eye": camera.eye,
+            "center": camera.center,
+            "up": camera.up,
+            "zoom": camera.zoom,
+        })
+        .to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetCamera")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((json,))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
         });
     }
@@ -568,6 +666,7 @@ impl SceneScriptEngine {
                 }
             }
         }
+        ops.camera = val.get("camera").and_then(ScriptCamera::from_json);
         ops
     }
 
@@ -682,7 +781,7 @@ impl SceneScriptEngine {
 
     /// Compiles one SceneScript property into an isolated scope, injects resolved
     /// `scriptproperties` overrides, executes `init(initial_value)` if exported, and returns
-    /// `(handle, value_after_init)`.
+    /// `(handle, value_after_init)`. If scripts are held, `init` does not run yet.
     pub fn compile_property(
         &mut self,
         label: &str,
@@ -724,9 +823,11 @@ impl SceneScriptEngine {
         // Most scripts only need their layer.
         let needs_object = target.effect.is_some()
             || (!target.owner.is_empty()
-                && (source.contains("thisObject") || source.contains("getAnimation")));
+                && (source.contains("thisObject")
+                    || source.contains("getAnimation")
+                    || is_obfuscated(source)));
 
-        let (after_init, has_update) = self.with_timeout(|ctx| {
+        let has_update = self.with_timeout(|ctx| {
             let factory: Function = ctx.eval(factory_js).map_err(|e| ScriptError::Compile {
                 label: label.to_string(),
                 message: format_js_error(&ctx, e),
@@ -817,33 +918,80 @@ impl SceneScriptEngine {
                     message: format_js_error(&ctx, e),
                 })?;
 
-            let eval_init: Function =
-                ctx.globals()
-                    .get("__weEvalInit")
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.to_string(),
-                        message: format_js_error(&ctx, e),
-                    })?;
-
-            let init_arg = script_value_to_js(&ctx, initial_value)?;
-            let init_res: JsValue =
-                eval_init
-                    .call((id as u32, init_arg))
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.to_string(),
-                        message: format!("init(): {}", format_js_error(&ctx, e)),
-                    })?;
-
-            Ok((js_to_script_value(&init_res, initial_value), has_update))
+            Ok(has_update)
         })?;
 
         self.scripts.push(CompiledScriptMeta {
             label: label.to_string(),
             faulted: false,
             has_update,
+            waiting: Some(initial_value.clone()),
+            started: None,
         });
+        let mut value = initial_value.clone();
+        if !self.holds_scripts {
+            if let Err(err) = self.start_script(id) {
+                self.scripts.pop();
+                return Err(ScriptError::Compile {
+                    label: label.to_string(),
+                    message: format!("init(): {err}"),
+                });
+            }
+            if let Some(started) = self.scripts[id].started.take() {
+                value = started;
+            }
+        }
+        self.refresh_listeners();
+        Ok((ScriptHandle(id), value))
+    }
 
-        // Refresh audio & media listener flags after instantiating this script.
+    /// Makes the scripts that are compiled from now on wait for [`Self::start_scripts`]: Wallpaper
+    /// Engine runs `init()` when all the layers are loaded.
+    pub fn hold_scripts(&mut self) {
+        self.holds_scripts = true;
+    }
+
+    /// Runs `init()` of the scripts that are waiting, in the order in which they were compiled. Their
+    /// properties take what it returns in their first update.
+    pub fn start_scripts(&mut self) {
+        self.holds_scripts = false;
+        for id in 0..self.scripts.len() {
+            if let Err(err) = self.start_script(id) {
+                let label = &self.scripts[id].label;
+                tracing::warn!("Disabling SceneScript `{label}`: init(): {err}");
+            }
+        }
+        self.refresh_listeners();
+    }
+
+    /// Value that `init()` gave to the property of a script, if nothing took it yet.
+    pub fn take_started(&mut self, handle: ScriptHandle) -> Option<ScriptValue> {
+        self.scripts.get_mut(handle.0)?.started.take()
+    }
+
+    fn start_script(&mut self, id: usize) -> Result<(), ScriptError> {
+        let waiting = self.scripts.get_mut(id).and_then(|s| s.waiting.take());
+        let Some(initial) = waiting else {
+            return Ok(());
+        };
+        let started = self.with_timeout(|ctx| {
+            let eval_init: Function = ctx
+                .globals()
+                .get("__weEvalInit")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            let value: JsValue = eval_init
+                .call((id as u32, script_value_to_js(&ctx, &initial)?))
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            Ok((!value.is_undefined()).then(|| js_to_script_value(&value, &initial)))
+        });
+        let script = &mut self.scripts[id];
+        script.faulted = started.is_err();
+        script.started = started?;
+        Ok(())
+    }
+
+    /// Finds out what the scripts listen to, which decides what the scene has to follow.
+    fn refresh_listeners(&mut self) {
         if !self.uses_audio
             && let Ok(has_audio) = self.with_timeout(|ctx| {
                 let f: Function = ctx
@@ -880,8 +1028,6 @@ impl SceneScriptEngine {
         {
             self.has_cursor_handlers = has_cursor;
         }
-
-        Ok((ScriptHandle(id), after_init))
     }
 
     /// Configures spritesheet frame count and loop duration for a registered layer so
@@ -1021,9 +1167,14 @@ impl SceneScriptEngine {
     }
 
     fn eval_update(&mut self, handle: ScriptHandle, fallback: &ScriptValue) -> ScriptValue {
-        let Some(meta) = self.scripts.get(handle.0) else {
+        if let Err(err) = self.start_script(handle.0) {
+            tracing::warn!("Disabling SceneScript: init(): {err}");
+        }
+        let Some(meta) = self.scripts.get_mut(handle.0) else {
             return fallback.clone();
         };
+        let started = meta.started.take();
+        let fallback = started.as_ref().unwrap_or(fallback);
         if meta.faulted || !meta.has_update {
             return fallback.clone();
         }
@@ -2244,6 +2395,148 @@ export function update() {
         let blink = compile(&mut engine, target, blink, &ScriptValue::Bool(false));
         assert!(engine.update_effect(blink, effect));
         assert!(!engine.update_effect(blink, effect));
+    }
+
+    #[test]
+    fn held_scripts_start_when_all_of_them_are_loaded() {
+        let mut engine = engine();
+        engine.hold_scripts();
+        let mut compile = |source: &str| {
+            let no_props = BTreeMap::new();
+            let (initial, layer) = (ScriptValue::Float(1.0), ScriptLayerInfo::default());
+            engine
+                .compile_property("Layer.alpha", source, None, &no_props, &initial, &layer)
+                .expect("script")
+                .0
+        };
+        let first = compile("export function init(value) { shared.first = 5; return value + 1; }");
+        // Workshop 2887099508: a script empties `shared` while it loads.
+        let second = compile("shared.first = 0; export function init() { return shared.first; }");
+        let needed = compile(
+            "let ready; export function init() { ready = true; }
+            export function update() { return ready ? 3 : -1; }",
+        );
+        let broken = compile("export function init() { nothing(); }");
+        let silent = compile("export function init() {} export function cursorClick() {}");
+        assert_eq!(
+            engine.update_f32(needed, 1.0),
+            3.0,
+            "it starts if it is needed"
+        );
+        engine.start_scripts();
+        assert_eq!(engine.update_f32(first, 1.0), 2.0);
+        assert_eq!(engine.update_f32(first, 7.0), 7.0, "only the first time");
+        assert_eq!(engine.update_f32(second, 1.0), 5.0);
+        assert_eq!(engine.update_f32(broken, 1.0), 1.0);
+        // The value that a timeline gave to the property meanwhile is kept.
+        assert_eq!(engine.update_f32(silent, 0.25), 0.25);
+    }
+
+    #[test]
+    fn a_scene_finds_the_animations_of_its_layers() {
+        let mut engine = engine();
+        engine.add_timelines(&[ScriptTimeline {
+            owner: "Title".to_string(),
+            property: "alpha".to_string(),
+            name: "fade".to_string(),
+            fps: 30.0,
+            length: 30.0,
+            mode: "single",
+            starts_paused: true,
+            leader: 0,
+        }]);
+        let (_, found) = engine
+            .compile_property(
+                "Other.alpha",
+                "export function init() {
+                    if (thisScene.getAnimation('nothing') !== null) return -1;
+                    thisScene.getAnimation('fade').play();
+                    return thisScene.getAnimation('alpha').isPlaying() ? 1 : 0; }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        assert_eq!(found, ScriptValue::Float(1.0));
+    }
+
+    #[test]
+    fn only_scripts_with_renamed_variables_are_obfuscated() {
+        assert!(!is_obfuscated(
+            "const color = 0x_ff; let a_0x1 = 1; // _0x1"
+        ));
+        let names: String = (0..12).map(|i| format!("var _0x4864a{i}=1;")).collect();
+        assert!(is_obfuscated(&names));
+    }
+
+    #[test]
+    fn scripts_read_the_values_of_timelines_without_changing_them() {
+        let mut engine = engine();
+        engine.register_layer_snapshot(
+            &ScriptLayerInfo {
+                name: "Guide".to_string(),
+                ..Default::default()
+            },
+            None,
+        );
+        let (handle, _) = engine
+            .compile_property(
+                "Text.alpha",
+                "export function update() {
+                    const guide = thisScene.getLayer('Guide');
+                    return guide.visible ? -1 : guide.origin.x + guide.alpha; }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        let values = ScriptLayerChanges {
+            origin: Some([30.0, 0.0, 0.0]),
+            alpha: Some(0.5),
+            visible: Some(false),
+            ..Default::default()
+        };
+        engine.set_layer_values("Guide", &values);
+        assert_eq!(engine.update_f32(handle, 0.0), 30.5);
+        assert!(engine.take_layer_mutations().is_empty());
+    }
+
+    #[test]
+    fn scripts_read_and_change_the_static_camera() {
+        let mut engine = engine();
+        let camera = ScriptCamera {
+            eye: [1.0, 2.0, 3.0],
+            center: [4.0, 5.0, 6.0],
+            up: [0.0, 1.0, 0.0],
+            zoom: 3.0,
+        };
+        engine.set_camera(&camera);
+        let source = "export function update(value) {
+            const camera = thisScene.getCameraTransforms();
+            if (thisScene.setCameraTransforms(null) || thisScene.setCameraTransforms(7)) return -1;
+            camera.eye.x += 10;
+            const kept = { center: 'nowhere', zoom: NaN };
+            const changed = thisScene.setCameraTransforms({ eye: camera.eye, ...kept });
+            return changed ? thisScene.getInitialCameraTransforms().eye.x : -2; }";
+        let (handle, _) = engine
+            .compile_property(
+                "Guide.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        assert_eq!(engine.update_f32(handle, 0.0), 1.0);
+        let moved = ScriptCamera {
+            eye: [11.0, 2.0, 3.0],
+            ..camera
+        };
+        assert_eq!(engine.take_scene_ops().camera, Some(moved));
+        assert_eq!(engine.take_scene_ops().camera, None);
     }
 
     #[test]

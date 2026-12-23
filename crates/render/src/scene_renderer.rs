@@ -26,8 +26,9 @@ use frame_scene::{
     parse_vec3_str,
 };
 use frame_script::{
-    LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptHandle, ScriptLayerChanges, ScriptLayerInfo,
-    ScriptLayerOp, ScriptSoundOp, ScriptTarget, ScriptTimeline, ScriptValue, ScriptedEffect,
+    LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle, ScriptLayerChanges,
+    ScriptLayerInfo, ScriptLayerOp, ScriptSoundOp, ScriptTarget, ScriptTimeline, ScriptValue,
+    ScriptedEffect, is_obfuscated,
 };
 use serde_json::Value;
 
@@ -1105,9 +1106,6 @@ enum PassTarget {
 enum SceneCameraMode {
     Ortho,
     Perspective {
-        eye: [f32; 3],
-        center: [f32; 3],
-        up: [f32; 3],
         fov_deg: f32,
         near_z: f32,
         far_z: f32,
@@ -1535,6 +1533,16 @@ impl BoundTimeline {
         })
     }
 
+    /// Seconds that it plays by itself when the scene opens, if it plays once.
+    fn opening_sec(&self) -> f32 {
+        let plays_once = matches!(self.track.mode(), TimelineMode::Single);
+        if plays_once && !self.starts_paused && self.track.fps() > 0.0 {
+            self.track.length() / self.track.fps()
+        } else {
+            0.0
+        }
+    }
+
     /// Frame to show: where the scripts left it, or the one that corresponds to `time_sec`.
     fn frame(&self, time_sec: f32, script_frames: &[f32]) -> f32 {
         match self.scripted {
@@ -1872,6 +1880,41 @@ struct LayerScripts {
     puppet_blends: Vec<(usize, ScriptedF32)>,
     /// Scripted `animationlayers[].rate`.
     puppet_rates: Vec<ScriptedRate>,
+    /// Constants of effects that are never drawn. Their scripts can still feed the other ones.
+    hidden_constants: Vec<ScriptedConstant>,
+}
+
+impl LayerScripts {
+    /// Values that `init()` of the scripts gave to the properties of the layer.
+    fn take_started(&self, se: &mut SceneScriptEngine) -> ScriptLayerChanges {
+        let mut take = |script: Option<ScriptHandle>| script.and_then(|s| se.take_started(s));
+        let mut vector = |script: &Option<ScriptedVec3>| match take(script.as_ref()?.handle.into())
+        {
+            Some(ScriptValue::Vec3(value)) => Some(value),
+            _ => None,
+        };
+        let [color, origin, scale, angles] =
+            [&self.color, &self.origin, &self.scale, &self.angles].map(&mut vector);
+        ScriptLayerChanges {
+            visible: match take(self.visible.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::Bool(value)) => Some(value),
+                _ => None,
+            },
+            alpha: match take(self.alpha.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::Float(value)) => Some(value),
+                _ => None,
+            },
+            text: match take(self.text.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::String(value)) => Some(value),
+                _ => None,
+            },
+            color,
+            origin,
+            scale,
+            angles,
+            ..Default::default()
+        }
+    }
 }
 
 /// Playback speed of a puppet animation layer, driven by a script (dances that follow the music).
@@ -1925,7 +1968,7 @@ fn effect_owner(layer: &str, effect: &SceneEffect, pass: usize) -> String {
 /// Every timeline of the scene, for scripts to play. Empty if no script asks for one.
 fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
     let mut out: Vec<ScriptTimeline> = Vec::new();
-    if !any_script(objects, |source| source.contains("getAnimation")) {
+    if !any_script(objects, |source| script_mentions(source, "getAnimation")) {
         return out;
     }
     let mut add = |owner: &str, animations: Vec<(&str, &Value)>| {
@@ -2010,6 +2053,19 @@ impl LayerTimelines {
             scale: bind("scale").map(|t| (t, scale)),
             angles: bind("angles").map(|t| (t, angles)),
         }
+    }
+
+    /// Seconds until the timelines that only play when the scene opens are over.
+    fn opening_sec(&self) -> f32 {
+        let vectors = [&self.color, &self.origin, &self.scale, &self.angles];
+        let vectors = vectors.into_iter().flatten().map(|(timeline, _)| timeline);
+        self.visible
+            .iter()
+            .map(|(timeline, _)| timeline)
+            .chain(self.alpha.iter().map(|(timeline, _)| timeline))
+            .chain(vectors)
+            .map(BoundTimeline::opening_sec)
+            .fold(0.0, f32::max)
     }
 
     const fn has_any(&self) -> bool {
@@ -2434,7 +2490,33 @@ struct CommonProperties<'a> {
     scale: &'a Cell<[f32; 3]>,
     /// In radians.
     angles: &'a Cell<[f32; 3]>,
+    timelines: &'a LayerTimelines,
     scripts: &'a LayerScripts,
+}
+
+impl CommonProperties<'_> {
+    /// Current value of the properties that timelines animate, as scripts read them.
+    fn animated_values(&self) -> ScriptLayerChanges {
+        let LayerTimelines {
+            visible,
+            alpha,
+            color,
+            origin,
+            scale,
+            angles,
+        } = self.timelines;
+        ScriptLayerChanges {
+            visible: visible.as_ref().map(|_| self.visible.get()),
+            alpha: alpha.as_ref().map(|_| self.alpha.get()),
+            color: color.as_ref().map(|_| self.color.get()),
+            origin: origin.as_ref().map(|_| self.origin.get()),
+            scale: scale.as_ref().map(|_| self.scale.get()),
+            angles: angles
+                .as_ref()
+                .map(|_| self.angles.get().map(f32::to_degrees)),
+            ..Default::default()
+        }
+    }
 }
 
 impl SceneNode {
@@ -2449,6 +2531,7 @@ impl SceneNode {
                     origin: &$layer.origin,
                     scale: &$layer.scale,
                     angles: &$layer.angles,
+                    timelines: &$layer.timelines,
                     scripts: &$layer.scripts,
                 }
             };
@@ -2490,7 +2573,12 @@ pub struct SceneRenderer {
     zoom: Cell<f32>,
     zoom_timeline: Option<(BoundTimeline, f32)>,
     zoom_script: Option<ScriptedF32>,
-    /// Center of the view in an orthographic scene, from the center of the scene.
+    /// Layers with timelines, and the values of them that scripts already know.
+    animated_values: RefCell<Vec<(usize, ScriptLayerChanges)>>,
+    /// The view while there is no camera layer, which scripts can change. If there is one, its view.
+    static_camera: Cell<ScriptCamera>,
+    has_camera_layer: bool,
+    /// How far a camera layer moves the view of an orthographic scene from the center of the scene.
     camera_offset: Cell<[f32; 2]>,
     camera_origin_timeline: Option<(BoundTimeline, [f32; 3])>,
     /// Size of the part of an orthographic scene that the last frame showed.
@@ -2702,8 +2790,9 @@ impl SceneRenderer {
         }
         let camera_path = CompiledCameraPath::load(assets, &camera_path_files);
 
-        let camera_mode = if doc.general.orthogonalprojection.is_some() {
-            SceneCameraMode::Ortho
+        let (camera_mode, [eye, center, up]) = if doc.general.orthogonalprojection.is_some() {
+            let look = [[0.0, 0.0, 1.0], [0.0; 3], [0.0, 1.0, 0.0]];
+            (SceneCameraMode::Ortho, look)
         } else if let Some(cam_obj) = active_cam_obj {
             let cam_origin = cam_obj
                 .origin
@@ -2717,10 +2806,7 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
             let (eye, center, up) = camera_object_look_at(cam_origin, cam_angles);
-            SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
+            let mode = SceneCameraMode::Perspective {
                 fov_deg: cam_obj
                     .fov
                     .or(doc.general.fov)
@@ -2728,7 +2814,8 @@ impl SceneRenderer {
                     .clamp(5.0, 160.0),
                 near_z: doc.general.nearz.unwrap_or(0.01).max(1e-4),
                 far_z: doc.general.farz.unwrap_or(10000.0),
-            }
+            };
+            (mode, [eye, center, up])
         } else {
             let eye = doc
                 .camera
@@ -2748,14 +2835,12 @@ impl SceneRenderer {
                 .as_deref()
                 .and_then(parse_vec3_str)
                 .unwrap_or([0.0, 1.0, 0.0]);
-            SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
+            let mode = SceneCameraMode::Perspective {
                 fov_deg: doc.general.fov.unwrap_or(50.0).clamp(5.0, 160.0),
                 near_z: doc.general.nearz.unwrap_or(0.01).max(1e-4),
                 far_z: doc.general.farz.unwrap_or(10000.0),
-            }
+            };
+            (mode, [eye, center, up])
         };
         let zoom_value = active_cam_obj
             .and_then(|o| o.zoom.as_ref())
@@ -3200,6 +3285,22 @@ impl SceneRenderer {
         let mut sound_specs: Vec<SoundLayerSpec> = Vec::new();
         let mut sound_volume_scripts: Vec<(String, ScriptedF32)> = Vec::new();
         let mut script_engine: Option<SceneScriptEngine> = None;
+        let mut static_camera = ScriptCamera {
+            eye,
+            center,
+            up,
+            zoom,
+        };
+        if any_script(&doc.objects, |_| true)
+            && let Some(engine) = ensure_script_engine(
+                &mut script_engine,
+                (ortho_w, ortho_h),
+                &user_props,
+                &doc.objects,
+            )
+        {
+            engine.set_camera(&static_camera);
+        }
         let mut used_direct_swapchain_final = false;
         let mut named_layer_cursor = 0usize;
 
@@ -3216,11 +3317,14 @@ impl SceneRenderer {
                     .all(|obj| obj_is_visible(obj, &user_props));
             // Groups and "code" layers draw nothing, but their scripts feed the other layers, and
             // scripts can move and hide a whole group.
-            let is_code_only = obj.kind() == SceneObjectKind::Other
-                && (obj_has_any_script(obj) || has_dynamic_layer_scripts);
+            let draws_nothing =
+                obj.kind() == SceneObjectKind::Other || is_empty_group(obj, &user_props);
+            let is_code_only =
+                draws_nothing && (obj_has_any_script(obj) || has_dynamic_layer_scripts);
             if !starts_shown || is_code_only {
-                let keep_drawable = (has_dynamic_layer_scripts
-                    || obj_can_be_shown(obj, &obj_by_id, &user_props))
+                let keep_drawable = !draws_nothing
+                    && (has_dynamic_layer_scripts
+                        || obj_can_be_shown(obj, &obj_by_id, &user_props))
                     && matches!(
                         obj.kind(),
                         SceneObjectKind::ImageOrModel
@@ -3230,73 +3334,18 @@ impl SceneRenderer {
                     );
                 if !keep_drawable {
                     if is_code_only || obj_has_any_script(obj) {
-                        let origin = obj
-                            .origin
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let scale = obj
-                            .scale
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let angles = obj
-                            .angles
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let color = obj
-                            .color
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let alpha = obj
-                            .alpha
-                            .as_ref()
-                            .and_then(|d| dynamic_to_f32(d, &user_props))
-                            .unwrap_or(1.0);
-                        let timelines = LayerTimelines::from_object(
-                            obj,
-                            &obj.name,
-                            &scripted_timelines,
-                            initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                        );
-                        let scripts = compile_layer_scripts(
+                        node_doc_indices.push(doc_layer_idx);
+                        node_obj_indices.push(idx);
+                        nodes.push(build_script_controller(
                             &mut script_engine,
                             (ortho_w, ortho_h),
                             &user_props,
                             &doc.objects,
                             obj,
                             initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                            "",
-                            None,
+                            &scripted_timelines,
                             &mut stats,
-                        );
-                        node_doc_indices.push(doc_layer_idx);
-                        node_obj_indices.push(idx);
-                        nodes.push(SceneNode::ScriptController(Box::new(
-                            PreparedScriptController {
-                                name: obj.name.clone(),
-                                visible: Visibility::new(initial_visible),
-                                origin: Cell::new(origin),
-                                scale: Cell::new(scale),
-                                angles: Cell::new(angles),
-                                color: Cell::new(color),
-                                alpha: Cell::new(alpha),
-                                timelines,
-                                scripts,
-                            },
-                        )));
+                        ));
                     } else {
                         skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
                     }
@@ -4097,6 +4146,23 @@ impl SceneRenderer {
                 }
                 continue;
             }
+            // Sounds and lights are not nodes, but their scripts also feed the other layers.
+            if matches!(obj.kind(), SceneObjectKind::Sound | SceneObjectKind::Light)
+                && obj_has_any_script(obj)
+            {
+                node_doc_indices.push(doc_layer_idx);
+                node_obj_indices.push(idx);
+                nodes.push(build_script_controller(
+                    &mut script_engine,
+                    (ortho_w, ortho_h),
+                    &user_props,
+                    &doc.objects,
+                    obj,
+                    initial_visible,
+                    &scripted_timelines,
+                    &mut stats,
+                ));
+            }
             if obj.kind() == SceneObjectKind::Sound {
                 let mut tracks = Vec::with_capacity(obj.sound.len());
                 for path in &obj.sound {
@@ -4216,22 +4282,11 @@ impl SceneRenderer {
                 .filter(|effect| effect_is_used(effect, &user_props))
                 .collect();
 
-            // Empty `"solid": true` group containers (no `image`, no `sprite`, no `size`, no
-            // active effects) are transform-only parent folders in WE, not visible white quads.
-            if obj.solid == Some(true)
-                && obj.image.is_none()
-                && obj.sprite.is_none()
-                && obj.size.is_none()
-                && visible_effects.is_empty()
-            {
-                continue;
-            }
-
             // True compose/fullscreen/project layers with zero visible effects must be skipped
             // (never draw a blank fallback quad over the scene). Non-compose custom background
             // models (e.g. `models/cloudsbg.json`) that merely list `_rt_FullFrameBuffer` in slot 0
             // still run their own custom base shader.
-            if (is_compose_object(obj)
+            if (is_empty_group(obj, &user_props)
                 || is_compose
                     && mat_pass.shader.as_deref().is_none_or(|s| {
                         s.is_empty()
@@ -5504,13 +5559,31 @@ impl SceneRenderer {
         let mut initial_sound_ops = Vec::new();
         let mut initial_layer_changes = HashMap::new();
         if let Some(ref mut se) = script_engine {
+            se.start_scripts();
+            // Before any event, which can change the same properties.
+            let mut changes: HashMap<String, ScriptLayerChanges> = nodes
+                .iter()
+                .map(SceneNode::common)
+                .map(|layer| (layer.name.to_string(), layer.scripts.take_started(se)))
+                .collect();
             let ops = se.take_scene_ops();
             initial_layer_ops = ops.layer_ops;
             initial_sound_ops = ops.sound_ops;
-            let changes = se.take_layer_mutations();
+            if let Some(camera) = ops.camera.filter(|_| active_cam_obj.is_none()) {
+                static_camera = camera;
+            }
+            for (layer, newer) in se.take_layer_mutations() {
+                changes.entry(layer).or_default().update(newer);
+            }
             apply_layer_mutations(&nodes, &mut [], &changes);
             keep_changes_of_new_layers(&initial_layer_ops, changes, &mut initial_layer_changes);
         }
+
+        let is_animated = |node: &SceneNode| node.common().timelines.has_any();
+        let animated_values = (0..nodes.len())
+            .filter(|&index| is_animated(&nodes[index]))
+            .map(|index| (index, ScriptLayerChanges::default()))
+            .collect();
 
         // Flush any remaining texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
         gpu.flush_uploads();
@@ -5637,7 +5710,10 @@ impl SceneRenderer {
             skip_text: quality.skip_text,
             camera_mode,
             camera_path,
-            zoom: Cell::new(zoom),
+            zoom: Cell::new(static_camera.zoom.max(MIN_ZOOM)),
+            animated_values: RefCell::new(animated_values),
+            static_camera: Cell::new(static_camera),
+            has_camera_layer: active_cam_obj.is_some(),
             zoom_timeline: zoom_timeline.map(|t| (t, zoom)),
             zoom_script,
             camera_offset: Cell::new([camera_origin[0], camera_origin[1]]),
@@ -5881,12 +5957,21 @@ impl SceneRenderer {
         }
     }
 
+    /// Shows the view that a script chose. It has no effect while a camera layer is active.
+    fn move_camera(&self, camera: Option<ScriptCamera>) {
+        if let Some(camera) = camera.filter(|_| !self.has_camera_layer) {
+            self.zoom.set(camera.zoom.max(MIN_ZOOM));
+            self.static_camera.set(camera);
+        }
+    }
+
     /// Takes what scripts did between frames. The layers they create, and what they set on them,
     /// wait for the next frame.
     fn collect_script_effects(&self, se: &mut SceneScriptEngine) {
         let ops = se.take_scene_ops();
         self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
+        self.move_camera(ops.camera);
         let changes = se.take_layer_mutations();
         apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &changes);
         keep_changes_of_new_layers(
@@ -5943,6 +6028,26 @@ impl SceneRenderer {
         }
     }
 
+    /// Where the clock of the scene goes on when it was loaded again at `time_sec`. Its scripts start
+    /// over, so a scene that was still in its opening has to play it from the beginning.
+    #[must_use]
+    pub fn resume_time(&self, time_sec: f32) -> f32 {
+        let camera = [
+            self.zoom_timeline.as_ref().map(|(timeline, _)| timeline),
+            self.camera_origin_timeline.as_ref().map(|(t, _)| t),
+        ];
+        let layers = self.nodes.iter().map(|node| node.common().timelines);
+        let opening_sec = layers
+            .map(LayerTimelines::opening_sec)
+            .chain(camera.into_iter().flatten().map(BoundTimeline::opening_sec))
+            .fold(0.0, f32::max);
+        if self.script_engine.is_some() && time_sec < opening_sec {
+            0.0
+        } else {
+            time_sec
+        }
+    }
+
     /// Draws the effects of each layer at the size that the layer has on screen now. Call it before
     /// each frame.
     pub fn fit_effect_targets(&mut self, gpu: &GpuContext, time_sec: f32) {
@@ -5981,7 +6086,11 @@ impl SceneRenderer {
     /// Point of an orthographic scene at the center of the screen.
     fn view_center(&self) -> [f32; 2] {
         let [x, y] = self.camera_offset.get();
-        [self.ortho_width * 0.5 + x, self.ortho_height * 0.5 + y]
+        let [eye_x, eye_y, _] = self.static_camera.get().eye;
+        [
+            self.ortho_width * 0.5 + x + eye_x,
+            self.ortho_height * 0.5 + y + eye_y,
+        ]
     }
 
     fn cursor_world_pos(&self, norm_x: f32, norm_y: f32) -> [f32; 3] {
@@ -5995,11 +6104,14 @@ impl SceneRenderer {
                     0.0,
                 ]
             }
-            SceneCameraMode::Perspective { center, .. } => [
-                center[0] + (norm_x - 0.5) * self.ortho_width,
-                center[1] + (0.5 - norm_y) * self.ortho_height,
-                center[2],
-            ],
+            SceneCameraMode::Perspective { .. } => {
+                let center = self.static_camera.get().center;
+                [
+                    center[0] + (norm_x - 0.5) * self.ortho_width,
+                    center[1] + (0.5 - norm_y) * self.ortho_height,
+                    center[2],
+                ]
+            }
         }
     }
 
@@ -6136,6 +6248,18 @@ impl SceneRenderer {
                         n.set_sort_index(index);
                     }
                 }
+            }
+        }
+    }
+
+    /// Tells the scripts the values that timelines gave to the layers in this frame.
+    fn share_animated_values(&self, se: &mut SceneScriptEngine) {
+        for (node, shared) in self.animated_values.borrow_mut().iter_mut() {
+            let layer = self.nodes[*node].common();
+            let values = layer.animated_values();
+            if values != *shared {
+                se.set_layer_values(layer.name, &values);
+                *shared = values;
             }
         }
     }
@@ -6651,10 +6775,16 @@ impl SceneRenderer {
                 }
             }
         }
+        for node in &self.nodes {
+            for constant in &node.common().scripts.hidden_constants {
+                constant.step(se, None);
+            }
+        }
         let ops = se.take_scene_ops();
         let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
         all_ops.extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
+        self.move_camera(ops.camera);
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let mut changes = std::mem::take(&mut *self.pending_layer_changes.borrow_mut());
         for (layer, newer) in se.take_layer_mutations() {
@@ -6785,13 +6915,13 @@ impl SceneRenderer {
                 [cx, cy, 1000.0],
             ),
             SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
                 fov_deg,
                 near_z,
                 far_z,
             } => {
+                let ScriptCamera {
+                    eye, center, up, ..
+                } = self.static_camera.get();
                 let (act_eye, act_center, act_up) = self
                     .camera_path
                     .as_ref()
@@ -7273,12 +7403,20 @@ impl SceneRenderer {
         let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
         if let Some(se_cell) = &self.script_engine {
             let mut se = se_cell.borrow_mut();
+            let camera = ScriptCamera {
+                zoom: self.zoom.get(),
+                ..self.static_camera.get()
+            };
+            if self.static_camera.replace(camera) != camera {
+                se.set_camera(&camera);
+            }
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
             let frames = se.timeline_frames();
             if !frames.is_empty() {
                 self.step_layer_timelines(time_sec, Some(&frames));
                 self.timeline_frames.replace(frames);
             }
+            self.share_animated_values(&mut se);
             self.step_layer_scripts(gpu, &mut se, time_sec);
         }
         self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
@@ -9044,7 +9182,9 @@ struct LoadStats {
 fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
     let check = |dv: Option<&DynamicValue>| -> bool {
         dv.and_then(DynamicValue::script_binding)
-            .is_some_and(|(src, _)| src.contains("getLayer") || src.contains("applyUserProperties"))
+            .is_some_and(|(source, _)| {
+                script_mentions(source, "getLayer") || source.contains("applyUserProperties")
+            })
     };
     doc.objects.iter().any(|o| {
         check(o.visible.as_ref())
@@ -9093,13 +9233,19 @@ fn any_script(objects: &[SceneObject], test: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// Whether a script assigns a value to `property`, written with its dot.
+/// Whether a script may use `name`. If it hides the names it uses, it may.
+fn script_mentions(source: &str, name: &str) -> bool {
+    source.contains(name) || is_obfuscated(source)
+}
+
+/// Whether a script may assign a value to `property`, written with its dot.
 fn script_assigns(source: &str, property: &str) -> bool {
-    source.split(property).skip(1).any(|rest| {
+    let assigns = source.split(property).skip(1).any(|rest| {
         let rest = rest.trim_start();
         let rest = rest.strip_prefix(['+', '-', '*', '/']).unwrap_or(rest);
         rest.starts_with('=') && !rest.starts_with("==")
-    })
+    });
+    assigns || is_obfuscated(source)
 }
 
 /// Returns `true` when `obj.visible` can change at runtime via a SceneScript or timeline animation.
@@ -9548,6 +9694,7 @@ fn ensure_script_engine<'a>(
     if e.is_none() {
         match SceneScriptEngine::new(canvas_size, user_props) {
             Ok(mut se) => {
+                se.hold_scripts();
                 // Pre-register every named scene object so `thisScene.getLayer(name)` works
                 // during both `init()` and `update()` regardless of layer z-order.
                 let names: HashMap<u64, &str> = all_objects
@@ -9648,6 +9795,71 @@ fn layer_target<'a>(obj: &'a SceneObject, property: &'a str) -> ScriptTarget<'a>
         property,
         effect: None,
     }
+}
+
+/// Node of an object that draws nothing but has scripts or timelines to run.
+#[allow(clippy::too_many_arguments)]
+fn build_script_controller(
+    engine: &mut Option<SceneScriptEngine>,
+    canvas_size: (u32, u32),
+    user_props: &BTreeMap<String, Value>,
+    all_objects: &[SceneObject],
+    obj: &SceneObject,
+    initial_visible: bool,
+    scripted_timelines: &ScriptedTimelines,
+    stats: &mut LoadStats,
+) -> SceneNode {
+    let vector = |value: &Option<DynamicValue>, default: f32| {
+        let value = value.as_ref().and_then(|d| dynamic_to_vec3(d, user_props));
+        value.unwrap_or([default; 3])
+    };
+    let origin = vector(&obj.origin, 0.0);
+    let scale = vector(&obj.scale, 1.0);
+    let angles = vector(&obj.angles, 0.0);
+    let color = vector(&obj.color, 1.0);
+    let alpha = obj
+        .alpha
+        .as_ref()
+        .and_then(|d| dynamic_to_f32(d, user_props))
+        .unwrap_or(1.0);
+    let timelines = LayerTimelines::from_object(
+        obj,
+        &obj.name,
+        scripted_timelines,
+        initial_visible,
+        origin,
+        scale,
+        angles,
+        color,
+        alpha,
+    );
+    let scripts = compile_layer_scripts(
+        engine,
+        canvas_size,
+        user_props,
+        all_objects,
+        obj,
+        initial_visible,
+        origin,
+        scale,
+        angles,
+        color,
+        alpha,
+        "",
+        None,
+        stats,
+    );
+    SceneNode::ScriptController(Box::new(PreparedScriptController {
+        name: obj.name.clone(),
+        visible: Visibility::new(initial_visible),
+        origin: Cell::new(origin),
+        scale: Cell::new(scale),
+        angles: Cell::new(angles),
+        color: Cell::new(color),
+        alpha: Cell::new(alpha),
+        timelines,
+        scripts,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9926,6 +10138,29 @@ fn compile_layer_scripts(
         }
     }
 
+    let hidden_effects = obj
+        .effects
+        .iter()
+        .filter(|e| !effect_is_used(e, user_props));
+    for pass in hidden_effects.flat_map(|effect| &effect.passes) {
+        for (key, raw) in &pass.constantshadervalues {
+            if raw.get("script").is_some()
+                && let Some(se) = ensure_script_engine(engine, canvas_size, user_props, all_objects)
+            {
+                out.hidden_constants.extend(ScriptedConstant::compile(
+                    se,
+                    &obj.name,
+                    &obj.name,
+                    key,
+                    raw,
+                    Some(&resolve_maybe_dynamic(raw, user_props)),
+                    user_props,
+                    &layer_info,
+                    stats,
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -12659,6 +12894,21 @@ fn vert_uses_mvp_in_main(vert_src: &str) -> bool {
     body.contains("g_ModelViewProjectionMatrix") || body.contains("M_MVP")
 }
 
+/// Whether a layer that could draw something is only there to hold others: a composition layer, or a
+/// `"solid": true` folder without an image or a size, that has no effects to show.
+fn is_empty_group(obj: &SceneObject, user_props: &BTreeMap<String, Value>) -> bool {
+    let is_folder = obj.solid == Some(true)
+        && obj.kind() == SceneObjectKind::ImageOrModel
+        && obj.image.is_none()
+        && obj.sprite.is_none()
+        && obj.size.is_none();
+    (is_folder || is_compose_object(obj))
+        && !obj
+            .effects
+            .iter()
+            .any(|effect| effect_is_used(effect, user_props))
+}
+
 fn is_compose_object(obj: &SceneObject) -> bool {
     obj.image.as_deref().is_some_and(|p| {
         let low = p.to_ascii_lowercase();
@@ -13688,7 +13938,8 @@ fn is_group_hidden_for_good(
             let name = group.name.split(LAYER_KEY_SEPARATOR).next().unwrap_or("");
             let named = !name.is_empty()
                 && any_script(objects, |source| {
-                    source.contains(&format!("'{name}'")) || source.contains(&format!("\"{name}\""))
+                    script_mentions(source, &format!("'{name}'"))
+                        || source.contains(&format!("\"{name}\""))
                 });
             if !named {
                 return true;
@@ -16450,6 +16701,132 @@ void main() {
                 assert!(
                     is_near(color, expected),
                     "{color:?} at {x} for zoom {zoom}{objects} at {time_sec} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_before_the_first_frame_wins_over_what_scripts_started_with() {
+        // The title is empty until something plays, which can be known while the scene loads.
+        let gpu = headless_gpu();
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 } },
+            "objects": [{ "name": "Title", "origin": "32 32 0", "size": "64 32", "text": {
+                "script": "export function init() { return ''; } export function mediaPropertiesChanged(event) { thisLayer.text = event.title; }",
+                "value": "Placeholder" } }]
+        }"#;
+        let mut renderer = load_test_scene(&gpu, &[("scene.json", scene)]);
+        let text = |renderer: &SceneRenderer| match &renderer.nodes[0] {
+            SceneNode::Text(layer) => layer.runtime_text.borrow().clone(),
+            _ => panic!("not a text"),
+        };
+        assert_eq!(text(&renderer).as_deref(), Some(""));
+        let playing = MediaMetadataSnapshot {
+            title: "Song".to_string(),
+            ..Default::default()
+        };
+        renderer.dispatch_media(&gpu, &playing);
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert_eq!(text(&renderer).as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn scripts_run_even_if_what_they_belong_to_is_not_drawn() {
+        // Workshop 2887099508 does nothing until a hidden effect, an empty composition layer and a
+        // sound have run their scripts.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0" },
+            "objects": [
+                { "name": "Dot", "image": "models/bg.json", "origin": "32 32 0", "size": "20 20",
+                  "alpha": { "script": "export function update() { return shared.effect && shared.group && shared.sound ? 1 : 0; }", "value": 1 },
+                  "effects": [{ "file": "effects/none/effect.json", "visible": false, "passes": [{
+                    "constantshadervalues": { "speed": { "value": 1,
+                        "script": "export function init() { shared.effect = true; }" } } }] }] },
+                { "name": "Group", "image": "models/util/composelayer.json", "size": "10 10", "visible": {
+                    "script": "export function init() { shared.group = true; }", "value": true } },
+                { "name": "Music", "sound": ["sounds/none.mp3"], "origin": {
+                    "script": "export function init() { shared.sound = true; }", "value": "0 0 0" } }
+            ]
+        }"#;
+        let files: [(&str, &[u8]); 4] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+        ];
+        let renderer = load_test_scene(&gpu, &files);
+        assert_eq!(renderer.report().scripts_loaded, 4);
+        let rgba = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert!(is_near(color_at(&rgba, 32, 32), [255; 3]));
+    }
+
+    #[test]
+    fn scripts_move_the_camera_unless_a_camera_layer_is_active() {
+        // Workshop 2887099508: a black layer crosses the scene and its script keeps the camera on it,
+        // so it only darkens the view. Without the camera it was a black box over the wallpaper.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let follow = "let start;
+            export function update(value) {
+            const camera = thisScene.getCameraTransforms();
+            start = start || camera.eye.subtract(thisLayer.origin);
+            camera.eye = thisLayer.origin.add(start);
+            thisScene.setCameraTransforms(camera); return value; }";
+        let zoom_in = "export function update(value) {
+            thisScene.setCameraTransforms({ zoom: 2 }); return value; }";
+        let moving = r#"{ "animation": { "relative": true,
+            "c0": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 16 }],
+            "c1": [{ "frame": 0, "value": 0 }], "c2": [{ "frame": 0, "value": 0 }],
+            "options": { "fps": 30, "length": 30, "mode": "single" } }, "value": "5 5 0" }"#;
+        let camera_layer = r#", { "camera": "default", "name": "", "origin": "0 0 0" }"#;
+        // Script, other objects, and the columns that the dot covers at the end.
+        let cases = [
+            (follow, "", 11..21),
+            (zoom_in, "", 22..42),
+            (follow, camera_layer, 27..37),
+            (zoom_in, camera_layer, 27..37),
+        ];
+        for (script, objects, dot) in cases {
+            let script = serde_json::to_string(script).unwrap();
+            let scene = format!(
+                r#"{{ "general": {{ "orthogonalprojection": {{ "width": 64, "height": 64 }},
+                    "clearcolor": "0 0 0" }},
+                    "objects": [{{ "name": "Dot", "image": "models/bg.json", "origin": "32 32 0",
+                        "size": "10 10" }},
+                        {{ "name": "Guide", "image": "models/bg.json", "origin": {moving},
+                        "size": "1 1", "visible": {{ "script": {script}, "value": true }} }}{objects}] }}"#
+            );
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let renderer = load_test_scene(&gpu, &files);
+            // The camera starts wherever the layer is, so a half played opening would leave it aside.
+            assert_eq!(renderer.resume_time(0.5), 0.0);
+            assert_eq!(renderer.resume_time(1.5), 1.5);
+            let mut rgba = Vec::new();
+            for time_sec in [0.0, 1.0, 1.1, 1.2] {
+                rgba = renderer
+                    .render_to_rgba(&gpu, 64, 64, time_sec, None)
+                    .expect("frame");
+            }
+            for x in [2, 13, 19, 24, 32, 40, 45, 60] {
+                let expected = if dot.contains(&x) { [255; 3] } else { [0; 3] };
+                let color = color_at(&rgba, x, 32);
+                assert!(
+                    is_near(color, expected),
+                    "{color:?} at {x} for {script}{objects}"
                 );
             }
         }
