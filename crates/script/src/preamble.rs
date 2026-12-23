@@ -579,7 +579,7 @@ globalThis.__weLayerList = [];
 globalThis.__weLayerOrder = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
-globalThis.__weSoundTriggers = [];
+globalThis.__weSoundOps = [];
 globalThis.__weNextDynId = 1;
 
 globalThis.localStorage = (function() {
@@ -716,10 +716,28 @@ globalThis.__weRegisterLayer = function(d) {
         set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
         get alignment() { return this.__alignment; },
         set alignment(v) { this.__alignment = String(v || 'center'); markDirty(); },
-        play() { globalThis.__weSoundTriggers.push(name); },
-        stop() {},
-        pause() {},
-        isPlaying() { return false; },
+        __soundPlaying: false,
+        __volume: 1.0,
+        play() {
+            globalThis.__weSoundOps.push({ op: 'play', name: name });
+            this.__soundPlaying = true;
+        },
+        stop() {
+            globalThis.__weSoundOps.push({ op: 'stop', name: name });
+            this.__soundPlaying = false;
+        },
+        pause() {
+            globalThis.__weSoundOps.push({ op: 'pause', name: name });
+            this.__soundPlaying = false;
+        },
+        isPlaying() { return this.__soundPlaying; },
+        get volume() { return this.__volume; },
+        set volume(v) {
+            const next = Math.min(1, Math.max(0, Number(v) || 0));
+            if (next === this.__volume) return;
+            this.__volume = next;
+            globalThis.__weSoundOps.push({ op: 'volume', name: name, value: next });
+        },
         getMaterial() { return {}; },
         getEffect(nameOrIdx) {
             return {
@@ -771,7 +789,6 @@ globalThis.__weRegisterLayer = function(d) {
         parallaxDepth: new Vec2(0, 0),
         solid: false,
         id: 0,
-        volume: 1.0,
         getTextureAnimation() {
             const self = this;
             return {
@@ -832,6 +849,25 @@ globalThis.__weRegisterLayer = function(d) {
     return layer;
 };
 
+// State a sound layer starts with, before any script runs.
+globalThis.__weSetSoundState = function(name, playing, volume) {
+    const l = globalThis.__weLayers[name];
+    if (!l) return;
+    l.__soundPlaying = playing;
+    l.__volume = volume;
+};
+
+globalThis.__weSetSoundVolume = function(name, volume) {
+    const l = globalThis.__weLayers[name];
+    if (l) l.volume = volume;
+};
+
+// The player reports a change it made on its own, such as a track that ended.
+globalThis.__weSetSoundPlaying = function(name, playing) {
+    const l = globalThis.__weLayers[name];
+    if (l) l.__soundPlaying = playing;
+};
+
 globalThis.__weSetLayerTexAnim = function(name, frameCount, duration) {
     const l = globalThis.__weLayers[name];
     if (!l) return;
@@ -865,15 +901,15 @@ globalThis.__weTakeLayerMutations = function() {
 };
 
 globalThis.__weTakeSceneOps = function() {
-    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundTriggers.length === 0) {
+    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundOps.length === 0) {
         return null;
     }
     const payload = {
         layerOps: globalThis.__weLayerOps,
-        soundTriggers: globalThis.__weSoundTriggers,
+        soundOps: globalThis.__weSoundOps,
     };
     globalThis.__weLayerOps = [];
-    globalThis.__weSoundTriggers = [];
+    globalThis.__weSoundOps = [];
     return JSON.stringify(payload);
 };
 

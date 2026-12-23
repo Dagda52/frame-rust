@@ -24,6 +24,8 @@ use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use frame_render::ScriptSoundOp;
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
     SceneAssetSource, SceneRenderer, compare_png_files,
@@ -36,6 +38,19 @@ use crate::present_stall::PresentStalls;
 use crate::{has_flag, parse_str_flag};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::{install_ctrlc_flag, parse_opt_u64_flag, parse_u64_flag};
+
+/// Passes what SceneScript asked of sound layers on to the player.
+#[cfg(any(windows, target_os = "linux"))]
+fn apply_sound_ops(player: &mut SceneSoundPlayer, ops: Vec<ScriptSoundOp>) {
+    for op in ops {
+        match op {
+            ScriptSoundOp::Play(name) => player.play(&name),
+            ScriptSoundOp::Stop(name) => player.stop_layer(&name),
+            ScriptSoundOp::Pause(name) => player.pause_layer(&name),
+            ScriptSoundOp::Volume(name, volume) => player.set_layer_volume(&name, volume),
+        }
+    }
+}
 
 /// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
 pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
@@ -637,6 +652,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         !synthetic && !sound_specs.is_empty() && !(no_tray && (muted || volume_pct == 0));
     let mut sound_player = spawn_sound
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
+    if let Some(ref mut sp) = sound_player {
+        apply_sound_ops(sp, bundle.renderer.take_sound_ops());
+    }
     let mut other_audio_mon =
         (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
             .then(crate::start_other_audio_monitor);
@@ -757,6 +775,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                     manual_paused,
                                 )
                             });
+                            if let Some(ref mut sp) = sound_player {
+                                apply_sound_ops(sp, rebuilt.renderer.take_sound_ops());
+                            }
                             bundle_opt = Some(rebuilt);
                             media_rev = 0;
                             static_frame_painted = false;
@@ -811,6 +832,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 )?;
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
                 let _ = rebuilt.renderer.take_sound_specs();
+                if let Some(ref sp) = sound_player {
+                    rebuilt.renderer.adopt_sound_states(&sp.layer_states());
+                }
                 bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
                 unpainted = crate::unpainted_monitors(&host);
@@ -894,6 +918,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         preset_dir.as_deref(),
                     )?;
                     let _ = rebuilt.renderer.take_sound_specs();
+                    if let Some(ref sp) = sound_player {
+                        rebuilt.renderer.adopt_sound_states(&sp.layer_states());
+                    }
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }
@@ -1076,9 +1103,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        // Drained without a player too, or the queue would only grow.
+        let sound_ops = bundle.renderer.take_sound_ops();
         if let Some(ref mut sp) = sound_player {
-            for sfx_name in bundle.renderer.take_sound_triggers() {
-                sp.trigger_layer(&sfx_name);
+            apply_sound_ops(sp, sound_ops);
+            for (name, playing) in sp.playing_changes() {
+                bundle.renderer.set_sound_playing(&name, playing);
             }
         }
     }

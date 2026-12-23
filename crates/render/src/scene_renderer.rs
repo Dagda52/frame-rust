@@ -26,7 +26,7 @@ use frame_scene::{
 };
 use frame_script::{
     LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptLayerOp,
-    ScriptValue,
+    ScriptSoundOp, ScriptValue,
 };
 use serde_json::Value;
 
@@ -1848,7 +1848,9 @@ pub struct SceneRenderer {
     dynamic_templates: HashMap<String, DynamicAssetTemplate>,
     dynamic_nodes: RefCell<Vec<DynamicSceneNode>>,
     pending_layer_ops: RefCell<Vec<ScriptLayerOp>>,
-    pending_sound_triggers: RefCell<Vec<String>>,
+    pending_sound_ops: RefCell<Vec<ScriptSoundOp>>,
+    /// Scripts on the `volume` of sound layers, by layer name.
+    sound_volume_scripts: Vec<(String, ScriptedF32)>,
     dyn_seed_counter: Cell<u64>,
     sound_specs: Vec<SoundLayerSpec>,
     uses_audio: bool,
@@ -2468,6 +2470,7 @@ impl SceneRenderer {
         let mut node_obj_indices: Vec<usize> = Vec::new();
         let mut lights: Vec<SceneLight> = Vec::new();
         let mut sound_specs: Vec<SoundLayerSpec> = Vec::new();
+        let mut sound_volume_scripts: Vec<(String, ScriptedF32)> = Vec::new();
         let mut script_engine: Option<SceneScriptEngine> = None;
         let mut used_direct_swapchain_final = false;
         let mut named_layer_cursor = 0usize;
@@ -3340,11 +3343,18 @@ impl SceneRenderer {
                         obj.name
                     ));
                 } else {
-                    let volume = obj
-                        .volume
-                        .as_ref()
-                        .and_then(|d| dynamic_to_f32(d, &user_props))
-                        .unwrap_or(1.0);
+                    let volume = sound_volume(obj, &user_props);
+                    if let Some(script) = compile_sound_volume_script(
+                        &mut script_engine,
+                        (ortho_w, ortho_h),
+                        &user_props,
+                        &doc.objects,
+                        obj,
+                        volume,
+                        &mut stats,
+                    ) {
+                        sound_volume_scripts.push((obj.name.clone(), script));
+                    }
                     let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
                     let start_silent = obj.startsilent.unwrap_or(false);
                     let min_delay = obj.mintime.unwrap_or(1.0).max(0.0);
@@ -4602,11 +4612,11 @@ impl SceneRenderer {
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
         let mut initial_layer_ops = Vec::new();
-        let mut initial_sound_triggers = Vec::new();
+        let mut initial_sound_ops = Vec::new();
         if let Some(ref mut se) = script_engine {
             let ops = se.take_scene_ops();
             initial_layer_ops = ops.layer_ops;
-            initial_sound_triggers = ops.sound_triggers;
+            initial_sound_ops = ops.sound_ops;
             let init_muts = se.take_layer_mutations();
             apply_layer_mutations(&nodes, &mut [], &init_muts);
         }
@@ -4770,7 +4780,8 @@ impl SceneRenderer {
             dynamic_templates,
             dynamic_nodes: RefCell::new(Vec::new()),
             pending_layer_ops: RefCell::new(initial_layer_ops),
-            pending_sound_triggers: RefCell::new(initial_sound_triggers),
+            pending_sound_ops: RefCell::new(initial_sound_ops),
+            sound_volume_scripts,
             dyn_seed_counter: Cell::new(1),
             sound_specs,
             uses_audio,
@@ -4937,9 +4948,28 @@ impl SceneRenderer {
         self.pointer_state.set(st);
     }
 
-    /// Drains any one-shot sound layer names triggered by SceneScript `layer.play()` calls.
-    pub fn take_sound_triggers(&self) -> Vec<String> {
-        std::mem::take(&mut *self.pending_sound_triggers.borrow_mut())
+    /// Drains what SceneScript asked sound layers to do since the last call.
+    pub fn take_sound_ops(&self) -> Vec<ScriptSoundOp> {
+        std::mem::take(&mut *self.pending_sound_ops.borrow_mut())
+    }
+
+    /// Tells a freshly built scene about sounds that kept playing while it was rebuilt. What its
+    /// scripts asked for at load is dropped, so the music is not started over.
+    pub fn adopt_sound_states(&self, states: &[(String, bool, f32)]) {
+        self.pending_sound_ops.borrow_mut().clear();
+        if let Some(se_cell) = &self.script_engine {
+            let mut se = se_cell.borrow_mut();
+            for (name, playing, volume) in states {
+                se.set_sound_state(name, *playing, *volume);
+            }
+        }
+    }
+
+    /// Tells scripts that a sound layer started or ended without one of their calls.
+    pub fn set_sound_playing(&self, name: &str, playing: bool) {
+        if let Some(se_cell) = &self.script_engine {
+            se_cell.borrow_mut().set_sound_playing(name, playing);
+        }
     }
 
     /// Dispatches live Windows SMTC media metadata and playback state to SceneScript listeners.
@@ -4949,9 +4979,7 @@ impl SceneRenderer {
             se.dispatch_media(snapshot);
             let ops = se.take_scene_ops();
             self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
@@ -4981,9 +5009,7 @@ impl SceneRenderer {
             se.dispatch_cursor_down(world);
             let ops = se.take_scene_ops();
             self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
@@ -4997,9 +5023,7 @@ impl SceneRenderer {
             se.dispatch_cursor_up(world);
             let ops = se.take_scene_ops();
             self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
@@ -5016,9 +5040,7 @@ impl SceneRenderer {
             se.dispatch_cursor_move(world);
             let ops = se.take_scene_ops();
             self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
@@ -5359,6 +5381,16 @@ impl SceneRenderer {
     }
 
     fn step_layer_scripts(&self, gpu: &GpuContext, se: &mut SceneScriptEngine, time_sec: f32) {
+        for (name, script) in &self.sound_volume_scripts {
+            let previous = script.current.get();
+            let volume = se.update_f32(script.handle, previous).clamp(0.0, 1.0);
+            if volume != previous {
+                script.current.set(volume);
+                self.pending_sound_ops
+                    .borrow_mut()
+                    .push(ScriptSoundOp::Volume(name.clone(), volume));
+            }
+        }
         for node in &self.nodes {
             match node {
                 SceneNode::Particle(pn) => {
@@ -5573,9 +5605,7 @@ impl SceneRenderer {
         let ops = se.take_scene_ops();
         let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
         all_ops.extend(ops.layer_ops);
-        self.pending_sound_triggers
-            .borrow_mut()
-            .extend(ops.sound_triggers);
+        self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let muts = se.take_layer_mutations();
         apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
@@ -8590,6 +8620,15 @@ fn ensure_script_engine<'a>(
                         tex_frame: None,
                         alignment: obj.alignment.clone(),
                     });
+                }
+                for obj in all_objects {
+                    if obj.kind() == SceneObjectKind::Sound && !obj.name.is_empty() {
+                        se.set_sound_state(
+                            &obj.name,
+                            !obj.startsilent.unwrap_or(false),
+                            sound_volume(obj, user_props),
+                        );
+                    }
                 }
                 se.set_layer_order(all_objects.iter().map(|obj| obj.name.as_str()));
                 *e = Some(se);
@@ -12400,6 +12439,69 @@ fn is_group_hidden_for_good(
         parent = group.parent;
     }
     false
+}
+
+/// Volume of a sound layer before its script, if any, has run.
+fn sound_volume(obj: &SceneObject, user_props: &BTreeMap<String, Value>) -> f32 {
+    obj.volume
+        .as_ref()
+        .and_then(|d| dynamic_to_f32(d, user_props))
+        .unwrap_or(1.0)
+}
+
+/// Compiles the script on a sound layer's `volume`. Such scripts also start and stop music layers,
+/// for example by the time of day.
+fn compile_sound_volume_script(
+    engine: &mut Option<SceneScriptEngine>,
+    canvas_size: (u32, u32),
+    user_props: &BTreeMap<String, Value>,
+    all_objects: &[SceneObject],
+    obj: &SceneObject,
+    volume: f32,
+    stats: &mut LoadStats,
+) -> Option<ScriptedF32> {
+    let (src, sp) = obj.volume.as_ref().and_then(DynamicValue::script_binding)?;
+    let se = ensure_script_engine(engine, canvas_size, user_props, all_objects)?;
+    let layer_info = ScriptLayerInfo {
+        name: obj.name.clone(),
+        origin: [0.0; 3],
+        scale: [1.0; 3],
+        angles: [0.0; 3],
+        alpha: 1.0,
+        visible: true,
+        color: [1.0; 3],
+        text: String::new(),
+        tex_frame: None,
+        alignment: None,
+    };
+    match se.compile_property(
+        &format!("{}.volume", obj.name),
+        src,
+        sp,
+        user_props,
+        &ScriptValue::Float(volume),
+        &layer_info,
+    ) {
+        Ok((handle, init)) => {
+            stats.scripts_loaded += 1;
+            // The layer already has `volume`; a different first value is sent by the first frame.
+            let current = match init {
+                ScriptValue::Float(v) if v.is_finite() => v.clamp(0.0, 1.0),
+                _ => volume,
+            };
+            if current != volume {
+                se.set_sound_volume(&obj.name, current);
+            }
+            Some(ScriptedF32 {
+                handle,
+                current: Cell::new(current),
+            })
+        }
+        Err(err) => {
+            tracing::warn!("{err}");
+            None
+        }
+    }
 }
 
 fn is_ancestor_visible(

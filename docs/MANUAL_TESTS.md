@@ -384,3 +384,11 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] A wallpaper with its own settings button: the button opens the panel, its buttons and checkboxes work, its sliders drag.
 - [ ] Clicking next to a button does not press it.
 - [ ] Dragging a selection box around desktop icons still works over an interactive wallpaper.
+
+## Scene sounds and video GPU (#115, #114)
+
+- [ ] `2725249413`: exactly one background track plays (which one depends on the time of day).
+- [ ] `3353695150`: one song plays; its buttons switch tracks without the old one going on.
+- [ ] A scene with plain looping ambient sounds (`3846170330`) sounds as before.
+- [ ] Mute and unmute, and a fullscreen pause, leave the same track playing.
+- [ ] On a two-GPU PC, a video wallpaper uses the GPU chosen in Settings (Task Manager, per-process GPU column).

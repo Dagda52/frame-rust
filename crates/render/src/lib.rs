@@ -42,6 +42,7 @@ pub use context::{
     GraphicsBackendPreference,
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
+pub use frame_script::ScriptSoundOp;
 pub use live2d::{Live2DLoadReport, Live2DRenderer, parse_live2d_bg_color};
 pub use music::{
     MusicBackdropStyle, MusicControlButton, MusicRenderConfig, MusicRenderer, MusicVisualizerStyle,

@@ -137,13 +137,26 @@ pub enum ScriptLayerOp {
     },
 }
 
-/// Queued runtime scene mutations (dynamic layer ops + one-shot sound `.play()` triggers).
+/// What a script asked a sound layer to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptSoundOp {
+    /// `layer.play()`.
+    Play(String),
+    /// `layer.stop()`.
+    Stop(String),
+    /// `layer.pause()`.
+    Pause(String),
+    /// `layer.volume = v` (`0.0..=1.0`).
+    Volume(String, f32),
+}
+
+/// Queued runtime scene mutations (dynamic layer ops and sound layer controls).
 #[derive(Debug, Clone, Default)]
 pub struct SceneScriptOps {
     /// Ordered dynamic layer create/destroy/sort commands.
     pub layer_ops: Vec<ScriptLayerOp>,
-    /// Sound layer names triggered via `layer.play()`.
-    pub sound_triggers: Vec<String>,
+    /// Sound layer controls, in the order the scripts called them.
+    pub sound_ops: Vec<ScriptSoundOp>,
 }
 
 /// Opaque handle to a compiled SceneScript property instance inside [`SceneScriptEngine`].
@@ -467,12 +480,27 @@ impl SceneScriptEngine {
                 }
             }
         }
-        if let Some(arr) = val.get("soundTriggers").and_then(JsonValue::as_array) {
-            for s in arr {
-                if let Some(name) = s.as_str()
-                    && !name.is_empty()
-                {
-                    ops.sound_triggers.push(name.to_string());
+        if let Some(arr) = val.get("soundOps").and_then(JsonValue::as_array) {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let name = name.to_string();
+                match item.get("op").and_then(JsonValue::as_str) {
+                    Some("play") => ops.sound_ops.push(ScriptSoundOp::Play(name)),
+                    Some("stop") => ops.sound_ops.push(ScriptSoundOp::Stop(name)),
+                    Some("pause") => ops.sound_ops.push(ScriptSoundOp::Pause(name)),
+                    Some("volume") => {
+                        let value = item.get("value").and_then(JsonValue::as_f64);
+                        if let Some(value) = value {
+                            ops.sound_ops
+                                .push(ScriptSoundOp::Volume(name, value as f32));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -656,6 +684,45 @@ impl SceneScriptEngine {
                 .get("__weSetLayerTexAnim")
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             f.call::<_, ()>((name, frame_count as i32, f64::from(duration)))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Sets what `isPlaying()` and `volume` answer for a sound layer before any script runs.
+    pub fn set_sound_state(&mut self, name: &str, playing: bool, volume: f32) {
+        let name = name.to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetSoundState")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((name, playing, f64::from(volume.clamp(0.0, 1.0))))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Tells scripts that a sound layer started or ended without one of their calls.
+    pub fn set_sound_playing(&mut self, name: &str, playing: bool) {
+        let name = name.to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetSoundPlaying")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((name, playing))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
+    /// Sets a sound layer's volume as if a script had, so that the player hears of it.
+    pub fn set_sound_volume(&mut self, name: &str, volume: f32) {
+        let name = name.to_string();
+        let _ = self.with_timeout(|ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__weSetSoundVolume")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            f.call::<_, ()>((name, f64::from(volume)))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
         });
     }
@@ -968,6 +1035,76 @@ pub const fn crate_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_script_can_swap_music_layers() {
+        let script = r#"
+'use strict';
+let day = 'day', night = 'night';
+export function init(value) {
+    day = thisScene.getLayer(day);
+    night = thisScene.getLayer(night);
+    day.stop();
+    night.stop();
+    return value;
+}
+export function update(value) {
+    if (night.isPlaying()) night.stop();
+    if (!day.isPlaying()) day.play();
+    day.volume = 0.25;
+    return value;
+}
+"#;
+        let user_props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &user_props).expect("engine init");
+        for name in ["day", "night"] {
+            engine.register_layer_snapshot(&ScriptLayerInfo {
+                name: name.into(),
+                ..ScriptLayerInfo::default()
+            });
+            engine.set_sound_state(name, false, 0.5);
+        }
+        let (handle, _) = engine
+            .compile_property(
+                "day.volume",
+                script,
+                None,
+                &user_props,
+                &ScriptValue::Float(0.5),
+                &ScriptLayerInfo {
+                    name: "day".into(),
+                    ..ScriptLayerInfo::default()
+                },
+            )
+            .expect("compile volume script");
+        let stop = |name: &str| ScriptSoundOp::Stop(name.into());
+        assert_eq!(
+            engine.take_scene_ops().sound_ops,
+            [stop("day"), stop("night")]
+        );
+
+        engine.begin_frame(1.0 / 60.0, 0.016, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+        assert_eq!(engine.update_f32(handle, 0.5), 0.5);
+        assert_eq!(
+            engine.take_scene_ops().sound_ops,
+            [
+                ScriptSoundOp::Play("day".into()),
+                ScriptSoundOp::Volume("day".into(), 0.25)
+            ]
+        );
+        // Playing already and at that volume: nothing more to ask for.
+        engine.begin_frame(1.0 / 60.0, 0.032, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+        engine.update_f32(handle, 0.5);
+        assert!(engine.take_scene_ops().sound_ops.is_empty());
+        // The player saying the track ended brings the next `play()`.
+        engine.set_sound_playing("day", false);
+        engine.begin_frame(1.0 / 60.0, 0.048, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+        engine.update_f32(handle, 0.5);
+        assert_eq!(
+            engine.take_scene_ops().sound_ops,
+            [ScriptSoundOp::Play("day".into())]
+        );
+    }
 
     #[test]
     fn clock_scenescript_formats_local_time_and_respects_user_property_override() {
