@@ -45,20 +45,19 @@
   function buildVisualizerBars() {
     const viz = el("music-prev-viz");
     if (!viz) return;
-    const heights = [26, 48, 34, 68, 86, 54, 72, 96, 62, 44, 78, 58, 82, 46, 38, 64, 52, 32, 42, 24];
     if (musicState.config.visualizerStyle === "wave") {
       viz.innerHTML =
-        '<svg viewBox="0 0 360 44" preserveAspectRatio="none" class="music-prev-wave-svg">' +
-        '<path d="M0 22 C45 6, 90 38, 135 20 C180 4, 225 38, 270 18 C315 6, 338 28, 360 22" fill="none" stroke="rgba(220,145,98,0.9)" stroke-width="2.2" stroke-linecap="round"/>' +
-        '<path d="M0 22 C45 36, 90 10, 135 26 C180 38, 225 10, 270 28 C315 36, 338 18, 360 22" fill="none" stroke="rgba(96,156,232,0.85)" stroke-width="2" stroke-linecap="round"/>' +
+        '<svg viewBox="0 0 360 44" preserveAspectRatio="none" class="music-prev-wave-svg" fill="none" stroke="#fff" stroke-linecap="round">' +
+        '<path d="M0 22 C30 22 50 14 80 19 S130 30 160 12 S200 4 225 17 S290 24 360 22" stroke-width="1.4" opacity="0.95"/>' +
+        '<path d="M0 22 C40 22 60 30 95 26 S140 16 175 30 S240 36 270 25 S320 22 360 22" stroke-width="1.1" opacity="0.65"/>' +
         "</svg>";
       return;
     }
     const frag = document.createDocumentFragment();
-    for (const h of heights) {
+    for (let i = 0; i < 48; i += 1) {
       const bar = document.createElement("span");
       bar.className = "music-prev-vbar";
-      bar.style.height = `${h}%`;
+      bar.style.height = `${34 + Math.round(52 * Math.abs(Math.sin(i * 0.47)) * (0.6 + 0.4 * Math.abs(Math.cos(i * 0.19))))}%`;
       frag.appendChild(bar);
     }
     viz.replaceChildren(frag);
@@ -120,12 +119,8 @@
 
     const badge = prevInfo ? prevInfo.querySelector(".music-prev-badge") : null;
     if (badge) {
-      const srcLabel =
-        c.sourceFilter === "spotify"
-          ? "SPOTIFY"
-          : c.sourceFilter === "apple_music"
-            ? "APPLE MUSIC"
-            : t("music.previewAnyApp", "ANY APP");
+      // The wallpaper names the player that is actually playing; any one stands in here.
+      const srcLabel = c.sourceFilter === "apple_music" ? "APPLE MUSIC" : "SPOTIFY";
       badge.textContent = t("music.previewNowPlaying", "NOW PLAYING · {source}").replace("{source}", srcLabel);
     }
 

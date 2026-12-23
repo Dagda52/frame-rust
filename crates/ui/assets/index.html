@@ -40,7 +40,7 @@
             <span class="tab-count" id="nav-fav-count">0</span>
           </button>
 
-          <button class="folder-tab" data-view="music" role="tab" aria-selected="false" title="Native low-power Now Playing wallpaper for Spotify and Apple Music" data-i18n-title="music.tabTitle">
+          <button class="folder-tab" data-view="music" role="tab" aria-selected="false" title="Show the song that is playing on your desktop" data-i18n-title="music.tabTitle">
             <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
               <path d="M6.2 12.2V4.1L13 2.7V10.6" stroke-linecap="round" stroke-linejoin="round"/>
               <circle cx="4.5" cy="12.2" r="1.75"/>
@@ -628,151 +628,120 @@
       </main>
 
       <!-- View: Native Low-Power Now Playing / Music Wallpaper -->
-      <main class="view view-scroll" id="view-music">
-        <div class="page-container music-page">
-          <div class="page-head-row">
-            <div>
-              <h1 class="page-title" data-i18n="music.title">Now Playing</h1>
-              <p class="page-sub" data-i18n="music.subtitle">Native low-power wallpaper reacting to Spotify, Apple Music, or any active Windows media session using local album art — zero network, zero WebView overhead.</p>
-            </div>
-            <div class="header-actions">
+      <main class="view view-split" id="view-music">
+        <section class="library-pane music-pane">
+          <div class="command-bar music-bar">
+            <h1 class="music-heading" data-i18n="music.title">Now Playing</h1>
+            <span class="music-state" id="music-active-pill" data-i18n="music.inactive">Not Active</span>
+            <div class="music-bar-actions">
               <button class="win-btn" id="music-btn-stop" hidden data-i18n="music.stop">Stop</button>
               <button class="win-btn-accent" id="music-btn-apply" data-i18n="music.apply">Apply to Desktop</button>
             </div>
           </div>
-
-          <div class="music-preview-card" id="music-preview-card" data-backdrop="blur">
-            <div class="music-preview-bg"></div>
-            <div class="music-preview-stage">
-              <div class="music-preview-top">
-                <div class="music-preview-art" id="music-prev-art">
-                  <div class="music-prev-vinyl"></div>
+          <div class="music-pane-body">
+            <p class="music-lead" data-i18n="music.subtitle">Shows the song that is playing, with its cover, on your desktop.</p>
+            <div class="music-screen" id="music-preview-card" data-backdrop="blur" aria-hidden="true">
+              <div class="music-screen-art" id="music-prev-art"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5.5l11-2V16"/><ellipse cx="6.5" cy="18" rx="2.5" ry="2"/><ellipse cx="17.5" cy="16" rx="2.5" ry="2"/></svg></div>
+              <div class="music-screen-info" id="music-prev-right">
+                <div class="music-screen-meta" id="music-prev-info">
+                  <span class="music-prev-badge">NOW PLAYING · SPOTIFY</span>
+                  <strong class="music-screen-title" data-i18n="music.previewTrackTitle">Track title</strong>
+                  <span class="music-screen-artist" data-i18n="music.previewArtistName">Artist</span>
                 </div>
-                <div class="music-preview-right" id="music-prev-right">
-                  <div class="music-prev-meta" id="music-prev-info">
-                    <span class="music-prev-badge-row"><span class="music-prev-dot"></span><span class="music-prev-badge">NOW PLAYING · SPOTIFY</span></span>
-                    <strong class="music-prev-title" data-i18n="music.previewTrackTitle">Ambient Track Title</strong>
-                    <span class="music-prev-artist" data-i18n="music.previewArtistName">Artist Name</span>
-                  </div>
-                  <div class="music-prev-prog" id="music-prev-prog">
-                    <div class="music-prev-bar"><span></span></div>
-                    <div class="music-prev-times"><span>1:24</span><span>3:48</span></div>
-                  </div>
-                  <div class="music-prev-controls" id="music-prev-controls" aria-hidden="true">
-                    <span class="music-prev-btn">⏮</span>
-                    <span class="music-prev-btn is-main">⏸</span>
-                    <span class="music-prev-btn">⏭</span>
-                  </div>
+                <div class="music-screen-progress" id="music-prev-prog">
+                  <div class="music-screen-line"><span></span></div>
+                  <div class="music-screen-times"><span>1:24</span><span>3:48</span></div>
                 </div>
+                <div class="music-screen-controls" id="music-prev-controls"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M4 3h1.6v10H4zM13 3.4v9.2L6.4 8z"/></svg><svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.6 3h2.4v10H4.6zM9 3h2.4v10H9z"/></svg><svg viewBox="0 0 16 16" fill="currentColor"><path d="M10.4 3H12v10h-1.6zM3 3.4L9.6 8 3 12.6z"/></svg></div>
               </div>
-              <div class="music-preview-viz" id="music-prev-viz" data-viz="bars" aria-hidden="true"></div>
+              <div class="music-screen-viz" id="music-prev-viz" data-viz="bars"></div>
             </div>
-            <div class="music-preview-pill" id="music-active-pill" data-i18n="music.inactive">Not Active</div>
+            <p class="music-footnote" data-i18n="music.disclaimer">Works entirely on this computer. No account or internet connection is needed.</p>
           </div>
+        </section>
 
-          <div class="settings-group-label" data-i18n="music.group.source">Media Source</div>
-          <div class="settings-stack">
-            <div class="win-setting-card">
-              <div class="setting-lead">
-                <strong data-i18n="music.sourceLabel">App Filter</strong>
-                <span data-i18n="music.sourceHint">Choose Spotify or Apple Music desktop apps, or Any App (includes browser players).</span>
-              </div>
+        <aside class="inspector music-panel">
+          <div class="inspector-body">
+            <div class="settings-group-label" data-i18n="music.group.source">Media Source</div>
+            <div class="win-setting-card is-column">
+              <div class="setting-lead"><strong data-i18n="music.sourceLabel">Player</strong></div>
               <div class="win-pivot" id="music-source-pivot" role="group" aria-label="Media source filter" data-i18n-aria-label="music.sourceLabel">
                 <button class="win-seg is-active" data-music-source="all" data-i18n="music.sourceAll">Any App</button>
                 <button class="win-seg" data-music-source="spotify">Spotify</button>
                 <button class="win-seg" data-music-source="apple_music">Apple Music</button>
               </div>
             </div>
-
             <div class="win-setting-card" id="music-exclude-browsers-row">
               <div class="setting-lead">
-                <strong data-i18n="music.excludeBrowsersLabel">Ignore Web Browsers</strong>
-                <span data-i18n="music.excludeBrowsersHint">Skips Brave, Chrome, Edge, and Firefox when set to Any App (prevents YouTube tabs from hijacking the wallpaper).</span>
+                <strong data-i18n="music.excludeBrowsersLabel">Ignore web browsers</strong>
+                <span data-i18n="music.excludeBrowsersHint">Videos in a browser do not take over the wallpaper.</span>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-exclude-browsers" />
                 <span class="win-toggle-track"></span>
               </label>
             </div>
-          </div>
 
-          <div class="settings-group-label" data-i18n="music.group.visualizer">Visualizer</div>
-          <div class="settings-stack">
+            <div class="settings-group-label" data-i18n="music.group.visualizer">Visualizer</div>
             <div class="win-setting-card">
               <div class="setting-lead">
-                <strong data-i18n="music.vizToggleLabel">Audio Visualizer</strong>
-                <span data-i18n="music.vizToggleHint">When disabled, WASAPI loopback capture and FFT analysis are completely stopped for lowest CPU usage.</span>
+                <strong data-i18n="music.vizToggleLabel">Move to the sound</strong>
+                <span data-i18n="music.vizToggleHint">Turning it off saves CPU.</span>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-viz-enabled" checked />
                 <span class="win-toggle-track"></span>
               </label>
             </div>
-
-            <div class="win-setting-card" id="music-viz-style-row">
-              <div class="setting-lead">
-                <strong data-i18n="music.vizStyleLabel">Visualizer Style</strong>
-                <span data-i18n="music.vizStyleHint">Single-pass GPU SDF shader synced to system audio.</span>
-              </div>
+            <div class="win-setting-card is-column" id="music-viz-style-row">
+              <div class="setting-lead"><strong data-i18n="music.vizStyleLabel">Style</strong></div>
               <div class="win-pivot" id="music-viz-style-pivot" role="group" aria-label="Visualizer style" data-i18n-aria-label="music.vizStyleLabel">
-                <button class="win-seg is-active" data-music-viz-style="bars" data-i18n="music.vizBars">Studio Capsules</button>
-                <button class="win-seg" data-music-viz-style="mirror" data-i18n="music.vizMirror">Mirror Pulse</button>
-                <button class="win-seg" data-music-viz-style="wave" data-i18n="music.vizWave">Silk Ribbon</button>
+                <button class="win-seg is-active" data-music-viz-style="bars" data-i18n="music.vizBars">Bars</button>
+                <button class="win-seg" data-music-viz-style="mirror" data-i18n="music.vizMirror">Mirrored</button>
+                <button class="win-seg" data-music-viz-style="wave" data-i18n="music.vizWave">Wave</button>
               </div>
             </div>
-          </div>
 
-          <div class="settings-group-label" data-i18n="music.group.appearance">Appearance</div>
-          <div class="settings-stack">
-            <div class="win-setting-card">
-              <div class="setting-lead">
-                <strong data-i18n="music.backdropLabel">Backdrop Style</strong>
-                <span data-i18n="music.backdropHint">Liquid Blur spreads your cover's actual colors from a tiny 64×64 texture (zero per-frame blur). Minimal is lowest GPU.</span>
-              </div>
+            <div class="settings-group-label" data-i18n="music.group.appearance">Appearance</div>
+            <div class="win-setting-card is-column">
+              <div class="setting-lead"><strong data-i18n="music.backdropLabel">Background</strong></div>
               <div class="win-pivot" id="music-backdrop-pivot" role="group" aria-label="Backdrop style" data-i18n-aria-label="music.backdropLabel">
-                <button class="win-seg is-active" data-music-backdrop="blur" data-i18n="music.backdropBlur">Liquid Blur</button>
-                <button class="win-seg" data-music-backdrop="gradient" data-i18n="music.backdropGradient">Ambient Mesh</button>
-                <button class="win-seg" data-music-backdrop="minimal" data-i18n="music.backdropMinimal">Minimal</button>
+                <button class="win-seg is-active" data-music-backdrop="blur" data-i18n="music.backdropBlur">Blurred cover</button>
+                <button class="win-seg" data-music-backdrop="gradient" data-i18n="music.backdropGradient">Color blend</button>
+                <button class="win-seg" data-music-backdrop="minimal" data-i18n="music.backdropMinimal">Plain</button>
               </div>
             </div>
-
             <div class="win-setting-card">
               <div class="setting-lead">
-                <strong data-i18n="music.showArtLabel">Show Album Art</strong>
-                <span data-i18n="music.showArtHint">Displays SMTC cover art directly from the player (no external cover lookup).</span>
+                <strong data-i18n="music.showArtLabel">Album cover</strong>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-show-art" checked />
                 <span class="win-toggle-track"></span>
               </label>
             </div>
-
             <div class="win-setting-card">
               <div class="setting-lead">
-                <strong data-i18n="music.showInfoLabel">Show Track Info</strong>
-                <span data-i18n="music.showInfoHint">Displays title, artist, album, and source badge. Re-rendered only when the track changes.</span>
+                <strong data-i18n="music.showInfoLabel">Song and artist</strong>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-show-info" checked />
                 <span class="win-toggle-track"></span>
               </label>
             </div>
-
             <div class="win-setting-card">
               <div class="setting-lead">
-                <strong data-i18n="music.showProgressLabel">Show Progress Bar</strong>
-                <span data-i18n="music.showProgressHint">Updates timeline bar and tabular timestamps smoothly while playing.</span>
+                <strong data-i18n="music.showProgressLabel">Progress bar</strong>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-show-progress" checked />
                 <span class="win-toggle-track"></span>
               </label>
             </div>
-
             <div class="win-setting-card" data-windows-only>
               <div class="setting-lead">
-                <strong data-i18n="music.showControlsLabel">Desktop Playback Controls</strong>
-                <span data-i18n="music.showControlsHint">Shows minimal Prev / Play-Pause / Next buttons directly on your desktop background (clickable when uncovered).</span>
+                <strong data-i18n="music.showControlsLabel">Playback buttons</strong>
+                <span data-i18n="music.showControlsHint">Previous, pause and next on the desktop.</span>
               </div>
               <label class="win-toggle">
                 <input type="checkbox" id="music-show-controls" checked />
@@ -780,11 +749,7 @@
               </label>
             </div>
           </div>
-
-          <p class="yt-disclaimer" data-i18n="music.disclaimer">
-            Runs 100% locally via Windows System Media Transport Controls (SMTC) and optional WASAPI loopback. No account sign-in, API keys, or external cover/lyrics lookups are used.
-          </p>
-        </div>
+        </aside>
       </main>
 
       <!-- View: YouTube URL Import (uses strictly external yt-dlp) -->
