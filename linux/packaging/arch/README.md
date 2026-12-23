@@ -1,11 +1,33 @@
 # Arch Linux package
 
-`frame-rust-git` builds the manager and worker from the latest upstream commit.
-Linux desktop support is now part of upstream. Use the recipe to build a local
-package for Arch, with its runtime dependencies resolved by pacman.
-The package is intended for future AUR submission.
+The `frame-rust-git` package installs the manager and wallpaper worker on x86_64
+Arch Linux. New releases built by the Arch workflow include a prebuilt package.
+The VCS recipe builds from the current upstream commit and is intended for
+future AUR submission.
 
-## Build and install
+## Install a release package
+
+Download `frame-rust-git-*-x86_64.pkg.tar.zst` and `SHA256SUMS-arch.txt` from the
+same [GitHub release](https://github.com/aliumutidiz/frame-rust/releases) into an
+empty folder. On an up-to-date Arch installation, open a terminal in that folder
+and run the following.
+
+```bash
+sha256sum -c SHA256SUMS-arch.txt && sudo pacman -U ./frame-rust-git-*-x86_64.pkg.tar.zst
+```
+
+The checksum must match before pacman installs the file. Pacman resolves the
+runtime dependencies. Select the Vulkan driver that matches your GPU when
+prompted. Launch `frame-rust` from your app menu or terminal. Hyprland needs no
+extension. On GNOME, log out and back in and enable the included extension as
+described in the [GNOME guide](../../../docs/linux/GNOME.md).
+
+To upgrade, quit frame-rust, download the newer package and its checksum, and
+repeat the install command. On GNOME, log out and back in to load the new
+extension. If a release has no Arch package, build it locally using the
+instructions below.
+
+## Build and install from source
 
 Install Arch's `base-devel` tools and Git with your package manager. Run the
 following from the repository root as an ordinary user, on a filesystem with
@@ -37,8 +59,27 @@ To upgrade, get the latest recipe, rebuild in the package build directory using
 `makepkg -s`, and install the new `.pkg.tar.zst` with `sudo pacman -U`. If you
 are using a local Git mirror, update it to the intended revision before rebuilding.
 
-Remove the package with `sudo pacman -R frame-rust-git`. User settings and
-wallpaper files remain in the user's XDG directories.
+## Uninstall
+
+Turn off start at login and quit frame-rust. Remove the package with
+`sudo pacman -R frame-rust-git`. User settings and wallpaper files remain in the
+user's XDG directories.
+
+## Build and test in a container
+
+From a full Git checkout, run the following on a machine with Docker or Podman.
+Use an empty output directory, or pass the exact archive path to the test.
+
+```bash
+linux/packaging/build-arch-in-container.sh --out dist
+linux/packaging/test-arch-in-container.sh dist/frame-rust-git-*.pkg.tar.zst
+```
+
+The build uses the same recipe as the local package. It packages the committed
+checkout and ignores uncommitted changes. CI and release packages use this
+builder, and CI packages are available in the `frame-rust-arch` workflow artifact.
+Set `CONTAINER_ENGINE=podman` on either command to use Podman. To reuse pacman's
+downloaded archives across builds and installation checks, set `ARCH_PACMAN_CACHE` to a local directory.
 
 ## Verify a local build
 

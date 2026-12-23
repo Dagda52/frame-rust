@@ -106,7 +106,7 @@ The builds are not code signed yet, so Windows SmartScreen may ask before the fi
 
 ### Linux
 
-Linux support is new and experimental. The main tested system is Ubuntu 26.04 with GNOME 50. The package is for x86_64, Ubuntu 24.04 or newer, and GNOME 46 or newer on Wayland.
+Linux support is new and experimental. The main tested system is Ubuntu 26.04 with GNOME 50. The `.deb` is for x86_64, Ubuntu 24.04 or newer, and GNOME 46 or newer on Wayland.
 
 1. Get **`frame-rust_*_amd64.deb`** from **[Releases](https://github.com/aliumutidiz/frame-rust/releases/latest)** and install it from the folder you saved it in:
 
@@ -117,7 +117,15 @@ Linux support is new and experimental. The main tested system is Ubuntu 26.04 wi
 2. Log out and back in, so GNOME finds the extension that comes with the package. It keeps the wallpaper behind your windows.
 3. Open **frame-rust** and press **Enable** in the notice about the extension.
 
-**Arch Linux** has a [`PKGBUILD`](linux/packaging/arch/README.md) to build the package yourself. **Hyprland** support is experimental and needs no extension. An AppImage build script is also available.
+### Arch Linux
+
+Download the `frame-rust-git-*-x86_64.pkg.tar.zst` package and `SHA256SUMS-arch.txt` from the same [release](https://github.com/aliumutidiz/frame-rust/releases) into an empty folder. On an up-to-date Arch system, run these commands in that folder.
+
+```sh
+sha256sum -c SHA256SUMS-arch.txt && sudo pacman -U ./frame-rust-git-*-x86_64.pkg.tar.zst
+```
+
+If a release does not include an Arch package, use the [PKGBUILD](linux/packaging/arch/README.md) to build it yourself. The package is not yet published on the AUR. Hyprland support is experimental and needs no extension. An AppImage build script is also available.
 
 Not on Linux yet: application wallpapers, one wallpaper stretched across displays, matching the lock screen and static wallpaper, hiding desktop icons, and automatic updates. Clicks inside wallpapers work on Hyprland but not on GNOME, and global hotkeys need GNOME 48 or newer. The [Linux user guide](docs/linux/USER_GUIDE.md) and [troubleshooting page](docs/linux/TROUBLESHOOTING.md) cover the rest.
 
@@ -207,7 +215,7 @@ cargo build --release -p frame-ui -p frame-tools
 .\target\release\frame-ui.exe
 ```
 
-**Linux**, with stable Rust (packages for Ubuntu; [Arch and more](docs/linux.md)):
+**Linux**, with stable Rust (packages for Ubuntu. See [Linux build instructions](docs/linux.md) for Arch and other systems).
 
 ```sh
 sudo apt install build-essential pkg-config libasound2-dev libwayland-dev libwebkit2gtk-4.1-dev libgtk-3-dev libmpv2

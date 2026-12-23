@@ -26,9 +26,17 @@ Setups with several displays were tested with virtual displays only, not with re
 
 ### Arch Linux
 
-Build and install `frame-rust-git` using the [Arch package recipe](../../linux/packaging/arch/README.md).
-The recipe installs the manager and wallpaper worker with their runtime dependencies. Hyprland
-users can launch **frame-rust** from the app menu or run `frame-rust` in a terminal.
+Download `frame-rust-git-*-x86_64.pkg.tar.zst` and `SHA256SUMS-arch.txt` from the same
+[GitHub release](https://github.com/aliumutidiz/frame-rust/releases) into an empty folder.
+On an up-to-date Arch system, open a terminal in that folder and run the following.
+
+```sh
+sha256sum -c SHA256SUMS-arch.txt && sudo pacman -U ./frame-rust-git-*-x86_64.pkg.tar.zst
+```
+
+If no Arch package is attached to the release, use the [Arch package recipe](../../linux/packaging/arch/README.md)
+to build it locally. The package installs the manager and wallpaper worker with their runtime
+dependencies. Launch **frame-rust** from the app menu or run `frame-rust` in a terminal.
 GNOME users follow the extension setup below.
 
 ### Debian and Ubuntu
@@ -325,24 +333,32 @@ the tray and shows your saved wallpaper.
 ## Update
 
 frame-rust does not update itself on Linux. When a newer release is found, the app can open the
-releases page. To install a newer `.deb`:
+releases page. To install a newer package:
 
 1. Quit frame-rust (tray icon, **Exit**).
-2. Run the same install commands as in [Install](#install).
-3. Log out and back in, so GNOME loads the new extension.
+2. Download the newer package and follow the commands for your distribution in [Install](#install).
+3. On GNOME, log out and back in so GNOME loads the new extension.
 
 You can turn the check off with **Check for updates automatically**.
 
 ## Uninstall
 
 1. Turn off **Start at login**, then quit frame-rust.
-2. In the Terminal:
+2. Remove the package with the command for your distribution.
+
+   Arch Linux
+
+   ```sh
+   sudo pacman -R frame-rust-git
+   ```
+
+   Debian and Ubuntu
 
    ```sh
    sudo apt remove frame-rust
    ```
 
-3. Log out and back in.
+3. On GNOME, log out and back in.
 
 Your own files are not removed. These folders stay behind (the leading `.` hides them; press
 **Ctrl + H** in the Files app to see them):
