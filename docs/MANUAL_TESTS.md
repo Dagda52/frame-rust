@@ -403,3 +403,14 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] Tray, with a playlist that has wallpapers: Next Playlist goes through the lists and back to all wallpapers.
 - [ ] Hide desktop icons (1 minute): they disappear when idle and return at the first mouse move. End `frame-rust` from Task Manager while they are hidden: they return. With "Show desktop icons" off in Explorer they never appear.
 - [ ] Apply a wallpaper (also the Music one), press Stop, quit from the tray and start again: nothing plays. Apply one: it is back after the next restart. With a playlist timer set, Stop stays stopped.
+
+## Single-decode Clone mode (#85)
+
+Needs two displays of the same aspect ratio.
+
+- [ ] Display mode Clone, Settings → "Clone: decode video once" on: both displays show the video.
+- [ ] Task Manager shows one video decode load, not two.
+- [ ] A fullscreen app on one display leaves the video running; on both displays it pauses.
+- [ ] Unplug and replug a display, then change a resolution: the picture returns on both.
+- [ ] Switch wallpapers ten times: no black screen, no freeze.
+- [ ] Turn the setting off: playback is as before.

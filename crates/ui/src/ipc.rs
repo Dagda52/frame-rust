@@ -247,6 +247,9 @@ pub enum UiRequest {
         global_hotkeys_enabled: Option<bool>,
         /// Prefer discrete/high-performance GPU.
         high_perf_gpu: bool,
+        /// Clone mode: decode a video once for all displays.
+        #[serde(default)]
+        single_decode_clone: Option<bool>,
         /// Close window to system tray instead of exiting (`default: true`).
         close_to_tray: Option<bool>,
         /// Hide the desktop icons after this many idle minutes (`0` = never).
@@ -836,6 +839,8 @@ pub struct UiSettingsDto {
     pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
+    /// Decode a cloned video once for all displays.
+    pub single_decode_clone: bool,
     /// Web wallpapers may redirect to `https://` websites (read by the Linux web host only).
     pub allow_web_redirects: bool,
     /// Minimize UI window to system tray on close (`X`).
@@ -897,6 +902,7 @@ impl From<&AppSettings> for UiSettingsDto {
             monitor_playlists: s.monitor_playlists.clone(),
             hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
+            single_decode_clone: s.single_decode_clone,
             allow_web_redirects: s.allow_web_redirects,
             close_to_tray: s.close_to_tray,
             hide_desktop_icons_minutes: s.hide_desktop_icons_minutes,

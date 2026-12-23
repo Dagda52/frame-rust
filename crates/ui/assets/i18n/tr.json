@@ -827,5 +827,7 @@
   "settings.hideIcons1": "1 dakika sonra",
   "settings.hideIcons5": "5 dakika sonra",
   "settings.hideIcons10": "10 dakika sonra",
-  "settings.hideIcons30": "30 dakika sonra"
+  "settings.hideIcons30": "30 dakika sonra",
+  "settings.singleDecode": "Klon: videoyu bir kez çöz (deneysel)",
+  "settings.singleDecodeDesc": "Klon modunda video bir kez oynatılıp her ekranda gösterilir. Bir ekran siyah kalırsa kapatın."
 }

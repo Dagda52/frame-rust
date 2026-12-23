@@ -296,6 +296,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         d3d11_adapter,
         stream_mode: true,
         stream_include_audio: effective_include_audio,
+        composition_size: None,
     };
 
     let load_opts = StreamLoadOptions {

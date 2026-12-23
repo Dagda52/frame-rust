@@ -146,6 +146,9 @@ pub struct VideoPlayerConfig {
     pub stream_mode: bool,
     /// When `stream_mode` is true and this is `false`, disables audio track decoding (`aid=no`).
     pub stream_include_audio: bool,
+    /// Draw into a composition swapchain of this size instead of into a window, for the host to
+    /// show (Windows only, #85). See [`VideoPlayer::compose`].
+    pub composition_size: Option<(u32, u32)>,
 }
 
 /// Returns the `libmpv` video filter (`vf`) string for requested horizontal/vertical flip (#93).
@@ -188,6 +191,7 @@ impl Default for VideoPlayerConfig {
             d3d11_adapter: None,
             stream_mode: false,
             stream_include_audio: false,
+            composition_size: None,
         }
     }
 }
@@ -365,8 +369,13 @@ impl VideoPlayer {
     ) -> Result<Self> {
         let handle = lib.create_handle()?;
 
-        // Attach directly to our embedded monitor HWND (`wid`).
-        handle.set_option_i64("wid", hwnd as i64)?;
+        if let Some((width, height)) = config.composition_size {
+            handle.set_option_string("d3d11-output-mode", "composition")?;
+            handle.set_option_string("d3d11-composition-size", &format!("{width}x{height}"))?;
+        } else {
+            // Attach directly to our embedded monitor HWND (`wid`).
+            handle.set_option_i64("wid", hwnd as i64)?;
+        }
 
         // Strip all interactive player bloat for minimal RAM, CPU, and startup latency.
         for (opt, val) in [
@@ -649,6 +658,25 @@ impl VideoPlayer {
     /// Drains pending `libmpv` events without blocking. Returns `true` on shutdown.
     pub fn drain_events(&self) -> bool {
         self.handle.drain_events()
+    }
+
+    /// Creates a player that belongs to no window: it draws into a swapchain of
+    /// `config.composition_size`, read with [`Self::display_swapchain`].
+    #[cfg(windows)]
+    pub fn compose(lib: &Arc<MpvLibrary>, config: VideoPlayerConfig) -> Result<Self> {
+        if config.composition_size.is_none() {
+            return Err(VideoError::Render("no composition size".to_string()));
+        }
+        Self::attach_to_hwnd(lib, 0, config)
+    }
+
+    /// The `IDXGISwapChain*` of a composing player, once its video output is up.
+    #[must_use]
+    pub fn display_swapchain(&self) -> Option<isize> {
+        self.handle
+            .get_property_i64("display-swapchain")
+            .filter(|&ptr| ptr != 0)
+            .map(|ptr| ptr as isize)
     }
 
     /// Position in the file in seconds (`time-pos`), `None` before the first frame.

@@ -2677,6 +2677,7 @@ impl UiApp {
                 default_monitor,
                 global_hotkeys_enabled,
                 high_perf_gpu,
+                single_decode_clone,
                 close_to_tray,
                 hide_desktop_icons_minutes,
                 start_with_windows,
@@ -2774,6 +2775,9 @@ impl UiApp {
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(v) = allow_web_redirects {
                     self.settings.allow_web_redirects = v;
+                }
+                if let Some(single) = single_decode_clone {
+                    self.settings.single_decode_clone = single;
                 }
                 if let Some(mins) = hide_desktop_icons_minutes {
                     self.settings.hide_desktop_icons_minutes = mins.min(1440);

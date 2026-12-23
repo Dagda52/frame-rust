@@ -827,5 +827,7 @@
   "settings.hideIcons1": "1 分钟后",
   "settings.hideIcons5": "5 分钟后",
   "settings.hideIcons10": "10 分钟后",
-  "settings.hideIcons30": "30 分钟后"
+  "settings.hideIcons30": "30 分钟后",
+  "settings.singleDecode": "复制模式：视频只解码一次（实验性）",
+  "settings.singleDecodeDesc": "在复制模式下，视频只播放一次并显示在所有屏幕上。如果某个屏幕一直是黑的，请关闭。"
 }

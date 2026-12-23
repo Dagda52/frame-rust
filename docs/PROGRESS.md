@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-23)** — `#85`: in Clone mode a video can be decoded once and shown on every display (`single_decode_clone`, a setting marked experimental, off by default, Windows). Checked with two test windows and with the real worker on one display; not yet on two displays.
 - **Unreleased (`main`, 2026-12-23)** — `#91` is still reproducible for its reporter on `v2.5.3` (frozen after switching videos); the cause is not known. The video worker now notices a position that stands still, builds the player again (at most three times) and writes the state to the log. `#93`: a left click on the tray icon opens the window, the menu is on the right button.
 - **Unreleased (`main`, 2026-12-23)** — Merged community PR `#121` (Seraph919): Hyprland workspace-aware pause policies, smoke tests and an Arch package. The shared pause evaluator is unchanged on Windows. Release notes for `v2.6.0` are drafted in `docs/releases/`; Linux has not been compiled since the merge and needs the CI run.
 - **Unreleased (`main`, 2026-12-23)** — Stop is remembered: a stopped wallpaper no longer comes back on the next start, a startup retry or a playlist timer (reported by the owner while testing).

@@ -20,6 +20,8 @@ mod music_text;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
+#[cfg(windows)]
+pub mod shared_present;
 mod spritesheet;
 pub mod text;
 pub mod texture;

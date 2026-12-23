@@ -3,6 +3,8 @@
 
 #[cfg(any(windows, target_os = "linux"))]
 mod audio_owner;
+#[cfg(windows)]
+mod clone_show;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live2d;
@@ -1110,7 +1112,33 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     };
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
-    for win in host.windows() {
+    // Clone mode can decode once and show that picture on every display (#85).
+    #[cfg(windows)]
+    let mut clone_show = (saved_settings.single_decode_clone
+        && saved_settings.display_mode.eq_ignore_ascii_case("clone")
+        && !span_all
+        && clone_show::can_share(
+            &clone_show::display_sizes(&host),
+            scale_mode == VideoScaleMode::Center,
+        ))
+    .then(|| clone_show::CloneShow::new(&host));
+    #[cfg(windows)]
+    let single_decode = clone_show.is_some();
+    #[cfg(not(windows))]
+    let single_decode = false;
+    #[cfg(windows)]
+    if let (Some(show), Some(win)) = (&clone_show, host.windows().first()) {
+        let player = show
+            .player(&mpv_lib, &player_cfg, &media_path)
+            .map_err(|e| e.to_string())?;
+        players.insert(win.monitor().device_name.clone(), player);
+        println!(
+            "Clone mode: one decoder for {} displays.",
+            host.windows().len()
+        );
+    }
+    // One player per display otherwise.
+    for win in host.windows().iter().filter(|_| !single_decode) {
         let player = VideoPlayer::attach_to_window(
             &mpv_lib,
             win,
@@ -1159,6 +1187,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                     all_ready = false;
                 }
             }
+            if let (Some(show), Some(player)) = (clone_show.as_mut(), players.values().next()) {
+                all_ready &= show.update(&host, player);
+            }
             if all_ready {
                 break;
             }
@@ -1199,7 +1230,20 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             break;
         }
 
-        if !events.topology_diff.is_empty() {
+        #[cfg(windows)]
+        if let Some(show) = clone_show.as_mut()
+            && !events.topology_diff.is_empty()
+        {
+            show.reset();
+            // The one player lives on even if the display it was filed under is gone.
+            if let Some(first) = host.windows().first()
+                && let Some(key) = players.keys().next().cloned()
+                && let Some(player) = players.remove(&key)
+            {
+                players.insert(first.monitor().device_name.clone(), player);
+            }
+        }
+        if !events.topology_diff.is_empty() && !single_decode {
             for removed in &events.topology_diff.removed {
                 players.remove(removed);
             }
@@ -1239,14 +1283,21 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         let eff_muted = muted || events.app_rule_mute || other_audio_active;
         #[cfg(target_os = "linux")]
         first_frame.poll(&players)?;
+        let is_paused = |name: &str| {
+            if single_decode {
+                events.all_monitors_paused()
+            } else {
+                events.pause_states.get(name).is_some_and(|r| r.is_paused())
+            }
+        };
         let audible = audio_owner.update(
             host.windows(),
             |name| players.contains_key(name),
-            |name| events.pause_states.get(name).is_some_and(|r| r.is_paused()),
+            |name| is_paused(name),
         );
         for (name, player) in &mut players {
             let _ = player.drain_events();
-            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            let should_pause = is_paused(name);
             if let Err(err) = player.set_paused(should_pause) {
                 eprintln!("Pause update warning on {name}: {err}");
             }
@@ -1265,8 +1316,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             let Some(player) = players.get(name) else {
                 continue;
             };
-            let playing = !events.pause_states.get(name).is_some_and(|r| r.is_paused())
-                && player.duration_secs().is_some_and(|secs| secs >= 1.0);
+            let playing =
+                !is_paused(name) && player.duration_secs().is_some_and(|secs| secs >= 1.0);
             let position = player.position_secs();
             let watch = stall_watches.entry(name.clone()).or_default();
             if !watch.needs_rebuild(Instant::now(), playing, position) {
@@ -1277,20 +1328,30 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                 player.query_stats()
             );
             players.remove(name);
-            match VideoPlayer::attach_to_window(
-                &mpv_lib,
-                win,
-                win.monitor().bounds.width(),
-                win.monitor().bounds.height(),
-                player_cfg.clone(),
-            )
-            .and_then(|player| player.load_file(&media_path).map(|()| player))
-            {
+            let rebuilt = if let Some(show) = clone_show.as_mut() {
+                show.reset();
+                show.player(&mpv_lib, &player_cfg, &media_path)
+            } else {
+                VideoPlayer::attach_to_window(
+                    &mpv_lib,
+                    win,
+                    win.monitor().bounds.width(),
+                    win.monitor().bounds.height(),
+                    player_cfg.clone(),
+                )
+                .and_then(|player| player.load_file(&media_path).map(|()| player))
+            };
+            match rebuilt {
                 Ok(player) => {
                     players.insert(name.clone(), player);
                 }
                 Err(err) => eprintln!("[{name}] could not build the player again: {err}"),
             }
+        }
+
+        #[cfg(windows)]
+        if let (Some(show), Some(player)) = (clone_show.as_mut(), players.values().next()) {
+            show.update(&host, player);
         }
 
         if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {
