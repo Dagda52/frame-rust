@@ -6771,8 +6771,14 @@ impl SceneRenderer {
                             | PassGeometry::LocalComposeCapture
                             | PassGeometry::PuppetMesh,
                         ) => (
+                            // A fullscreen composition layer samples the scene as the screen shows
+                            // it, so the scene camera must not crop, zoom or shift it a second time.
                             if layer.fullscreen
-                                && matches!(self.camera_mode, SceneCameraMode::Perspective { .. })
+                                && (layer.is_compose
+                                    || matches!(
+                                        self.camera_mode,
+                                        SceneCameraMode::Perspective { .. }
+                                    ))
                             {
                                 layer.local_ortho
                             } else {
@@ -12889,6 +12895,84 @@ void main() {
             "expected warm B~51, got {}",
             rgba[center + 2]
         );
+    }
+
+    #[test]
+    fn fullscreen_effect_layer_is_cropped_once_on_a_narrower_screen() {
+        // Workshop 2255303219 (issue #109): a 3:1 canvas on a square screen. The layer samples the
+        // scene already cropped to the screen, so drawing it with the scene camera cropped it again.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = br#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+"#;
+        // A layer after the effect makes it draw into the scene target instead of the screen.
+        let above = r#", { "name": "Corner", "image": "models/bg.json", "origin": "70 6 0",
+            "size": "4 4" }"#;
+        for above in ["", above] {
+            let scene = format!(
+                r#"{{
+                    "general": {{
+                        "orthogonalprojection": {{ "width": 192, "height": 64 }},
+                        "clearcolor": "0 0 0"
+                    }},
+                    "objects": [
+                        {{ "name": "Dot", "image": "models/bg.json", "origin": "96 32 0",
+                           "size": "20 20" }},
+                        {{ "name": "Post", "image": "models/util/fullscreenlayer.json",
+                           "effects": [{{ "file": "effects/copy/effect.json" }}] }}{above}
+                    ]
+                }}"#
+            );
+            let files: [(&str, &[u8]); 8] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+                (
+                    "effects/copy/effect.json",
+                    br#"{"passes":[{"material":"materials/copy.json"}]}"#,
+                ),
+                (
+                    "materials/copy.json",
+                    br#"{"passes":[{"shader":"effects/copy"}]}"#,
+                ),
+                ("shaders/effects/copy.vert", vert),
+                ("shaders/effects/copy.frag", frag),
+            ];
+            let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+            let renderer =
+                SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((64, 64)))
+                    .expect("load scene");
+            assert_eq!(renderer.report().effects_loaded, 1);
+            let rgba = renderer
+                .render_to_rgba(&gpu, 64, 64, 0.0, None)
+                .expect("frame");
+            // The 20 unit dot covers pixels 22..42 of the 64 the screen shows.
+            assert!(is_near(color_at(&rgba, 32, 32), [255; 3]));
+            for x in [12, 52] {
+                let color = color_at(&rgba, x, 32);
+                assert!(is_near(color, [0; 3]), "{color:?} at {x}");
+            }
+        }
     }
 
     #[test]
