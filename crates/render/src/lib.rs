@@ -1,7 +1,6 @@
 //! `wgpu` rendering pipeline, multi-pass effects, render targets, and
 //! Wallpaper Engine shader translation via `naga`.
 
-#[cfg(windows)]
 pub mod adapter;
 pub mod animated_color;
 pub mod assets;
@@ -11,6 +10,8 @@ pub mod context;
 mod d3d11_blt;
 pub mod error;
 mod hlsl_implicit;
+#[cfg(windows)]
+mod lazy_font;
 pub mod live2d;
 pub mod music;
 pub mod music_palette;

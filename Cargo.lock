@@ -1074,6 +1074,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "ttf-parser",
  "wgpu",
  "windows 0.101.0",
  "windows 0.62.2",

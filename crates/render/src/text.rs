@@ -7,8 +7,9 @@
 //! uniform buffer with zero texture re-uploads.
 
 use std::cell::RefCell;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
@@ -20,6 +21,7 @@ use wgpu::util::DeviceExt;
 
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
+use crate::lazy_font::{FontSource, LazyFont};
 use crate::texture::GpuTexture;
 
 const TEXT_QUAD_WGSL: &str = r#"
@@ -163,7 +165,7 @@ struct TextGpuResources {
 
 /// Pre-allocated GPU text rasterizer and quad draw pipeline for one `Text` scene object.
 pub struct TextQuadRenderer {
-    font: Font,
+    font: Arc<LazyFont>,
     config: TextLayerConfig,
     label: String,
     fixed_size: bool,
@@ -249,9 +251,7 @@ impl TextQuadRenderer {
         user_props: &std::collections::BTreeMap<String, Value>,
         fixed_size: bool,
     ) -> Result<Self, String> {
-        let font_bytes = load_font_bytes(assets, obj.font.as_deref())?;
-        let font = Font::from_bytes(font_bytes, FontSettings::default())
-            .map_err(|e| format!("fontdue parse failed: {e}"))?;
+        let font = shared_font(load_font_bytes(assets, obj.font.as_deref())?)?;
 
         let box_size = obj
             .size
@@ -342,6 +342,7 @@ impl TextQuadRenderer {
         // keeping 1:1 scene-pixel texel density.
         let px_size = (config.point_size * WE_TEXT_PX_PER_PT).clamp(6.0, 1024.0);
         let line_h = font
+            .for_text("")
             .horizontal_line_metrics(px_size)
             .map_or(px_size * 1.25, |m| m.new_line_size.max(px_size));
         let (target_w, target_h) = if fixed_size {
@@ -352,7 +353,11 @@ impl TextQuadRenderer {
             let mut tw = (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0);
             let mut th = (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0);
             if config.max_width.is_none() && !config.initial_text.is_empty() {
-                let (meas_w, meas_h) = measure_unwrapped_text(&font, &config, &config.initial_text);
+                let (meas_w, meas_h) = measure_unwrapped_text(
+                    &font.for_text(&config.initial_text),
+                    &config,
+                    &config.initial_text,
+                );
                 tw = tw.max(meas_w * 1.35 + config.padding * 2.0 + 32.0);
                 th = th.max(meas_h + config.padding * 2.0 + 16.0);
             }
@@ -601,7 +606,8 @@ impl TextQuadRenderer {
         {
             let mut res = self.gpu_res.borrow_mut();
             if !self.fixed_size && self.config.max_width.is_none() && !text.is_empty() {
-                let (req_w, req_h) = measure_unwrapped_text(&self.font, &self.config, text);
+                let font = self.font.for_text(text);
+                let (req_w, req_h) = measure_unwrapped_text(&font, &self.config, text);
                 let needed_w = (req_w.ceil() as u32 + 16).clamp(16, 4096);
                 let needed_h = (req_h.ceil() as u32 + 12).clamp(16, 2048);
                 if needed_w > res.tex_width || needed_h > res.tex_height {
@@ -623,7 +629,7 @@ impl TextQuadRenderer {
             // Allocate transiently only when the string changes (zero permanent RAM when idle).
             let mut buf = vec![0u8; (res.tex_width as usize) * (res.tex_height as usize) * 4];
             rasterize_text_rgba_tinted(
-                &self.font,
+                &self.font.for_text(text),
                 &self.config,
                 text,
                 res.tex_width,
@@ -830,12 +836,44 @@ fn build_text_gpu_resources(
     }
 }
 
-fn cjk_fallback_font() -> Option<&'static Font> {
-    static FALLBACK: OnceLock<Option<Font>> = OnceLock::new();
+/// Loads a font once however many text layers use it.
+fn shared_font(bytes: Vec<u8>) -> Result<Arc<LazyFont>, String> {
+    static FONTS: Mutex<Vec<(usize, u64, Weak<LazyFont>)>> = Mutex::new(Vec::new());
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = (bytes.len(), hasher.finish());
+    let mut fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner);
+    fonts.retain(|(_, _, font)| font.strong_count() > 0);
+    if let Some(font) = fonts
+        .iter()
+        .filter(|(len, hash, _)| (*len, *hash) == key)
+        .find_map(|(_, _, font)| font.upgrade())
+    {
+        return Ok(font);
+    }
+    let font = Arc::new(LazyFont::new(
+        FontSource::Bytes(bytes.into()),
+        FontSettings::default(),
+    )?);
+    fonts.push((key.0, key.1, Arc::downgrade(&font)));
+    Ok(font)
+}
+
+/// The system fallback font for `text`, only when it has a printable character `primary` lacks.
+fn fallback_for(primary: &Font, text: &str) -> Option<Arc<Font>> {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && primary.lookup_glyph_index(c) == 0)
+        .then(cjk_fallback_font)
+        .flatten()
+        .map(|fallback| fallback.for_text(text))
+}
+
+fn cjk_fallback_font() -> Option<&'static LazyFont> {
+    static FALLBACK: OnceLock<Option<LazyFont>> = OnceLock::new();
     FALLBACK
         .get_or_init(|| {
             #[cfg(not(target_os = "linux"))]
-            let bytes = load_system_font_candidates(&[
+            let path = system_font_path(&[
                 r"C:\Windows\Fonts\msyh.ttc",
                 r"C:\Windows\Fonts\msyh.ttf",
                 r"C:\Windows\Fonts\simhei.ttf",
@@ -845,20 +883,17 @@ fn cjk_fallback_font() -> Option<&'static Font> {
                 r"C:\Windows\Fonts\segoeui.ttf",
             ])?;
             #[cfg(target_os = "linux")]
-            let bytes = load_system_font_candidates(&[
+            let path = system_font_path(&[
                 "NotoSansCJK-Regular.ttc",
                 "NotoSansSC-Regular.otf",
                 "DejaVuSans.ttf",
             ])?;
-            Font::from_bytes(
-                bytes,
-                FontSettings {
-                    collection_index: 0,
-                    scale: 96.0,
-                    ..FontSettings::default()
-                },
-            )
-            .ok()
+            let settings = FontSettings {
+                collection_index: 0,
+                scale: 96.0,
+                ..FontSettings::default()
+            };
+            LazyFont::new(FontSource::File(path), settings).ok()
         })
         .as_ref()
 }
@@ -912,7 +947,8 @@ fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f3
         wrap_style: WrapStyle::Word,
         wrap_hard_breaks: true,
     };
-    let fonts_storage: Vec<&Font> = match cjk_fallback_font() {
+    let fallback = fallback_for(font, text);
+    let fonts_storage: Vec<&Font> = match &fallback {
         Some(fb) => vec![font, fb],
         None => vec![font],
     };
@@ -1003,7 +1039,8 @@ fn rasterize_text_rgba_tinted(
         wrap_hard_breaks: true,
     };
 
-    let fonts: Vec<&Font> = match cjk_fallback_font() {
+    let fallback = fallback_for(font, text);
+    let fonts: Vec<&Font> = match &fallback {
         Some(fb) => vec![font, fb],
         None => vec![font],
     };
@@ -1121,6 +1158,31 @@ fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result
         "could not locate requested font `{}` or Windows system fallback font",
         font_path.unwrap_or("<default>")
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_font_path(candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn system_font_path(candidates: &[&str]) -> Option<PathBuf> {
+    let font_dirs = [
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/liberation2",
+        "/usr/share/fonts/Adwaita",
+        "/usr/share/fonts/noto",
+    ];
+    candidates.iter().find_map(|name| {
+        font_dirs
+            .iter()
+            .map(|dir| Path::new(dir).join(name))
+            .find(|path| path.is_file())
+    })
 }
 
 #[cfg(target_os = "linux")]
