@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::protocol::{ES_JSON, TR_JSON, ZH_CN_JSON};
+use crate::protocol::{AR_JSON, ES_JSON, TR_JSON, ZH_CN_JSON};
 
 fn zh_cn_catalog() -> &'static HashMap<String, String> {
     static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -24,6 +24,11 @@ fn es_catalog() -> &'static HashMap<String, String> {
     CATALOG.get_or_init(|| serde_json::from_str(ES_JSON).unwrap_or_default())
 }
 
+fn ar_catalog() -> &'static HashMap<String, String> {
+    static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
+    CATALOG.get_or_init(|| serde_json::from_str(AR_JSON).unwrap_or_default())
+}
+
 /// Looks up `key` in the catalog for `language`; returns `None` for English or missing keys.
 #[must_use]
 pub fn tr(language: &str, key: &str) -> Option<&'static str> {
@@ -31,6 +36,7 @@ pub fn tr(language: &str, key: &str) -> Option<&'static str> {
         "zh-CN" => zh_cn_catalog().get(key).map(String::as_str),
         "tr" => tr_catalog().get(key).map(String::as_str),
         "es" => es_catalog().get(key).map(String::as_str),
+        "ar" => ar_catalog().get(key).map(String::as_str),
         _ => None,
     }
 }

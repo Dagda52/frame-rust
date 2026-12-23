@@ -492,6 +492,7 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
         0x0004 => "zh-CN",
         0x001f => "tr",
         0x000a => "es",
+        0x0001 => "ar",
         _ => "en",
     }
 }
@@ -1476,6 +1477,7 @@ impl UiApp {
                     "zh-CN" => "zh-CN",
                     "tr" => "tr",
                     "es" => "es",
+                    "ar" => "ar",
                     _ => "en",
                 }
                 .to_string();

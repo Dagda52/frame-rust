@@ -2,7 +2,7 @@
   "use strict";
 
   const DEFAULT_LANGUAGE = "en";
-  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr", "es"]);
+  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr", "es", "ar"]);
   const i18n = {
     language: DEFAULT_LANGUAGE,
     requested: DEFAULT_LANGUAGE,
@@ -102,6 +102,19 @@
   function genreLabel(value) {
     const key = GENRE_KEYS[value];
     return key ? t(key, value) : (value || "");
+  }
+
+  const EXTRA_TAG_KEYS = {
+    Customizable: "filter.customizable", Approved: "filter.approved",
+    "Audio responsive": "filter.audioResponsive", "Media Integration": "filter.mediaIntegration",
+    Everyone: "rating.everyone", Questionable: "rating.questionable", Mature: "rating.mature",
+    Scene: "type.scene", Video: "type.video", Web: "type.web", Application: "type.application",
+    "Video Texture": "tag.videoTexture",
+  };
+
+  function tagLabel(value) {
+    const key = EXTRA_TAG_KEYS[value];
+    return key ? t(key, value) : genreLabel(value);
   }
 
   function resolutionLabel(value) {
@@ -207,11 +220,13 @@
       i18n.language = DEFAULT_LANGUAGE;
       i18n.translations = null;
       document.documentElement.lang = DEFAULT_LANGUAGE;
+      document.documentElement.dir = DEFAULT_LANGUAGE === "ar" ? "rtl" : "ltr";
       applyTranslations();
       if (state.settings) renderAll();
       return;
     }
     document.documentElement.lang = target;
+    document.documentElement.dir = target === "ar" ? "rtl" : "ltr";
     const catalog = await loadCatalog(target);
     if (i18n.requested !== target) return;
     i18n.language = target;
@@ -1385,7 +1400,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -1599,7 +1614,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -2092,7 +2107,7 @@
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
-    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    document.getElementById("ws-insp-type").textContent = tagLabel(item.wallpaperType);
     const resEl = document.getElementById("ws-insp-res");
     if (item.resolution) {
       resEl.hidden = false;
@@ -2112,7 +2127,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 

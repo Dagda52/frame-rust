@@ -328,7 +328,7 @@ impl MusicWallpaperConfig {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, or `"es"`).
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -844,6 +844,7 @@ impl AppSettings {
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
             value if value.split(['-', '_']).next() == Some("es") => "es".to_string(),
+            "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);
