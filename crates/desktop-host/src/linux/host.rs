@@ -1155,8 +1155,8 @@ mod tests {
                 wl_shm::Format::Xrgb8888,
             )
             .expect("wallpaper buffer");
-        for pixel in canvas.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&0xff224488_u32.to_ne_bytes());
+        for pixel in canvas.as_chunks_mut::<4>().0 {
+            *pixel = 0xff224488_u32.to_ne_bytes();
         }
         let surface = window.test_surface();
         buffer.attach_to(surface).expect("attach");
