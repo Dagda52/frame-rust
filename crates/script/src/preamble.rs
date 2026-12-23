@@ -655,8 +655,8 @@ globalThis.__weScene = {
         return layer;
     },
     destroyLayer(layer) {
-        if (!layer || typeof layer.name !== 'string') return;
-        const name = layer.name;
+        if (!layer || typeof layer.__key !== 'string') return;
+        const name = layer.__key;
         globalThis.__weLayerOps.push({ op: 'destroy', name: name });
         delete globalThis.__weLayers[name];
         delete globalThis.__weMutatedLayers[name];
@@ -664,9 +664,9 @@ globalThis.__weScene = {
         if (idx >= 0) globalThis.__weLayerList.splice(idx, 1);
     },
     sortLayer(layer, index) {
-        if (!layer || typeof layer.name !== 'string') return;
+        if (!layer || typeof layer.__key !== 'string') return;
         const idx = Math.max(0, Math.floor(Number(index) || 0));
-        globalThis.__weLayerOps.push({ op: 'sort', name: layer.name, index: idx });
+        globalThis.__weLayerOps.push({ op: 'sort', name: layer.__key, index: idx });
     },
 };
 
@@ -678,7 +678,9 @@ globalThis.__weRegisterLayer = function(d) {
     const name = d.name;
     const markDirty = () => { globalThis.__weMutatedLayers[name] = true; };
     const layer = {
-        name: name,
+        // Layers that share a name have a number after it, which scripts do not see.
+        name: name.split('\u0001')[0],
+        __key: name,
         __origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
         __scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
         __angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
@@ -838,7 +840,7 @@ globalThis.__weTakeLayerMutations = function() {
         const l = globalThis.__weLayers[k];
         if (!l) continue;
         out.push({
-            name: l.name,
+            name: l.__key,
             origin: [l.__origin.x, l.__origin.y, l.__origin.z],
             scale: [l.__scale.x, l.__scale.y, l.__scale.z],
             angles: [l.__angles.x, l.__angles.y, l.__angles.z],
@@ -963,7 +965,7 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
                 const f = Math.min(fc - 1, Math.floor((l.__texElapsed / dur) * fc));
                 if (l.__texFrame !== f) {
                     l.__texFrame = f;
-                    globalThis.__weMutatedLayers[l.name] = true;
+                    globalThis.__weMutatedLayers[l.__key] = true;
                 }
             }
         }

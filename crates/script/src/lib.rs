@@ -67,10 +67,13 @@ pub enum ScriptValue {
     Vec3([f32; 3]),
 }
 
+/// Separates a layer's name from the number that tells it apart from others with the same name.
+pub const LAYER_KEY_SEPARATOR: char = '\u{1}';
+
 /// Layer metadata exposed to SceneScript via `thisLayer`.
 #[derive(Debug, Clone)]
 pub struct ScriptLayerInfo {
-    /// Layer display name (`thisLayer.name`).
+    /// Unique layer name. Scripts see the part before [`LAYER_KEY_SEPARATOR`] (`thisLayer.name`).
     pub name: String,
     /// Layer origin (`thisLayer.origin`).
     pub origin: [f32; 3],
@@ -1335,6 +1338,41 @@ export function update() {
             ..Default::default()
         });
         assert_eq!(engine.update_string(h, ""), "42/210");
+    }
+
+    #[test]
+    fn a_script_changes_its_own_layer_when_another_has_the_same_name() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        let hidden = ScriptLayerInfo {
+            name: "Spiral".to_string(),
+            visible: false,
+            ..Default::default()
+        };
+        let shown = ScriptLayerInfo {
+            name: format!("Spiral{LAYER_KEY_SEPARATOR}10"),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&hidden);
+        engine.register_layer_snapshot(&shown);
+        let source = "
+            export function init() {
+                thisLayer.text = thisLayer.name + thisScene.getLayerIndex('Spiral');
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Spiral.angles",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &shown,
+            )
+            .expect("script compiles");
+        let changes = engine.take_layer_mutations();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[&shown.name].text, "Spiral0");
+        assert!(changes[&shown.name].visible);
     }
 
     #[test]
