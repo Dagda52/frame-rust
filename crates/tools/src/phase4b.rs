@@ -97,6 +97,7 @@ fn play_pointer(
     let mut cursor = None;
     let mut places = renderer.layer_places();
     let mut shared = renderer.shared_values();
+    let mut playing: HashMap<String, String> = HashMap::new();
     for sound in renderer.take_sound_ops() {
         println!("  load {sound:?}");
     }
@@ -135,6 +136,13 @@ fn play_pointer(
             if changed {
                 println!("{time:6.2} shared.{name} = {value}");
                 shared.insert(name.clone(), value.clone());
+            }
+        }
+        for (layer, clips) in renderer.active_clips(time) {
+            let before = playing.entry(layer.to_string()).or_default();
+            if frame.is_multiple_of(6) && *before != clips {
+                println!("{time:6.2} {layer} plays [{clips}]");
+                *before = clips;
             }
         }
         let now = renderer.layer_places();

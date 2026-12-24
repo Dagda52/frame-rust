@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use frame_pkg::{
     MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlFile, MdlMorphs,
 };
+use frame_script::{ScriptAnimation, ScriptAnimationLayer, ScriptClip, ScriptPuppet};
 use serde_json::Value;
 
 /// Decomposed local bone transform (`T * Rz * Ry * Rx * S`).
@@ -89,10 +90,22 @@ impl BlendCurve {
 #[derive(Debug, Clone)]
 struct PuppetAnimLayer {
     source_index: usize,
+    name: String,
     animation_id: u32,
     additive: bool,
+    /// Scripts can show it later if it is not.
+    visible: bool,
     rate: f32,
     blend: BlendCurve,
+}
+
+/// A clip that moves the puppet at some moment.
+struct ActiveLayer<'a> {
+    clip: &'a MdlAnimation,
+    additive: bool,
+    /// How much it counts, up to 1.
+    weight: f32,
+    frame: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +133,8 @@ pub struct PuppetRig {
     /// Playback position in seconds of the layers whose speed a script controls. Kept apart from
     /// `scratch`, which stays borrowed while a mesh is drawn with its bones.
     layer_times: RefCell<Vec<Option<f32>>>,
+    /// The animation layers once a script has changed any of them. Kept apart for the same reason.
+    scripted: RefCell<Option<Vec<ScriptAnimation>>>,
     /// Shapes the clips can blend the mesh into.
     morphs: Option<MdlMorphs>,
     /// Whether any clip fades a bone. Checked once: it reads every frame of every clip.
@@ -170,9 +185,6 @@ impl PuppetRig {
                 .get("visible")
                 .map(|v| resolve_bool_val(v, user_props, true))
                 .unwrap_or(true);
-            if !visible {
-                continue;
-            }
             let Some(anim_id) = obj
                 .get("animation")
                 .and_then(Value::as_u64)
@@ -192,10 +204,13 @@ impl PuppetRig {
                 .get("blend")
                 .map(|v| parse_blend_curve(v, user_props))
                 .unwrap_or(BlendCurve::Constant(1.0));
+            let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
             layers.push(PuppetAnimLayer {
                 source_index,
+                name: name.to_string(),
                 animation_id: anim_id,
                 additive,
+                visible,
                 rate,
                 blend,
             });
@@ -217,6 +232,7 @@ impl PuppetRig {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            scripted: RefCell::default(),
             morphs: mdl.morphs.clone(),
             fades_bones: OnceCell::new(),
         })
@@ -236,6 +252,141 @@ impl PuppetRig {
 
     fn layer_time(&self, layer_idx: usize) -> Option<f32> {
         self.layer_times.borrow().get(layer_idx).copied().flatten()
+    }
+
+    /// What scripts can do with the puppet of `layer`.
+    #[must_use]
+    pub fn describe(&self, layer: &str) -> ScriptPuppet {
+        let clips = self.animations.values().map(|clip| ScriptClip {
+            id: clip.id,
+            name: clip.name.clone(),
+            fps: clip.fps,
+            length: clip.frame_count as f32,
+            mode: match clip.mode {
+                MdlAnimationMode::Loop => "loop",
+                MdlAnimationMode::Mirror => "mirror",
+                MdlAnimationMode::Single => "single",
+            },
+        });
+        let playable = |layer: &&PuppetAnimLayer| self.animations.contains_key(&layer.animation_id);
+        let animations = self.layers.iter().filter(playable);
+        ScriptPuppet {
+            layer: layer.to_string(),
+            clips: clips.collect(),
+            animations: animations
+                .map(|layer| ScriptAnimationLayer {
+                    source: layer.source_index,
+                    clip: layer.animation_id,
+                    name: layer.name.clone(),
+                    rate: layer.rate,
+                    blend: layer.blend.eval(0.0),
+                    visible: layer.visible,
+                    additive: layer.additive,
+                })
+                .collect(),
+        }
+    }
+
+    /// The clips that move the puppet at `time_sec`, with the frame and the weight of each.
+    #[must_use]
+    pub fn active_clips(&self, time_sec: f32) -> Vec<(&str, f32, f32)> {
+        self.active_layers(time_sec, &[])
+            .map(|layer| (layer.clip.name.as_str(), layer.frame, layer.weight))
+            .collect()
+    }
+
+    /// Plays the animation layers as scripts say from now on.
+    pub fn set_animations(&self, animations: Vec<ScriptAnimation>) {
+        self.scripted.replace(Some(animations));
+        self.scratch.borrow_mut().cached_pose_time_bits = None;
+    }
+
+    /// The clips that move the puppet at `time_sec`, in the order they are applied.
+    fn active_layers<'a>(
+        &'a self,
+        time_sec: f32,
+        blend_overrides: &'a [Option<f32>],
+    ) -> impl Iterator<Item = ActiveLayer<'a>> {
+        let scripted = self.scripted.borrow().as_ref().map(Vec::len);
+        (0..scripted.unwrap_or(self.layers.len()))
+            .filter_map(move |index| {
+                if scripted.is_none() {
+                    return self.scene_layer(index, time_sec, blend_overrides);
+                }
+                let animations = self.scripted.borrow();
+                self.scripted_layer(&animations.as_ref()?[index], time_sec, blend_overrides)
+            })
+            .filter(|layer| layer.weight > 1e-5)
+    }
+
+    /// An animation layer that plays as the scene says.
+    fn scene_layer(
+        &self,
+        index: usize,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Option<ActiveLayer<'_>> {
+        let layer = &self.layers[index];
+        let clip = self.animations.get(&layer.animation_id)?;
+        layer.visible.then(|| ActiveLayer {
+            clip,
+            additive: layer.additive,
+            weight: self.layer_weight(index, time_sec, blend_overrides),
+            frame: Self::clip_frame(layer, clip, self.layer_time(index), time_sec),
+        })
+    }
+
+    fn layer_weight(&self, index: usize, time_sec: f32, blend_overrides: &[Option<f32>]) -> f32 {
+        let scripted = blend_overrides.get(index).copied().flatten();
+        scripted
+            .unwrap_or_else(|| self.layers[index].blend.eval(time_sec))
+            .clamp(0.0, 1.0)
+    }
+
+    /// An animation layer that a script controls or has added.
+    fn scripted_layer(
+        &self,
+        animation: &ScriptAnimation,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Option<ActiveLayer<'_>> {
+        let index = animation
+            .source
+            .and_then(|source| self.layers.iter().position(|l| l.source_index == source));
+        if !animation.controlled {
+            return self.scene_layer(index?, time_sec, blend_overrides);
+        }
+        let clip = self.animations.get(&animation.clip)?;
+        let length = clip.frame_count as f32;
+        let played = animation.frame + (time_sec - animation.since).max(0.0) * animation.speed;
+        let mode = if animation.once {
+            MdlAnimationMode::Single
+        } else {
+            clip.mode
+        };
+        let fade = |frames: f32, seconds: f32| {
+            if seconds > 0.0 {
+                (frames / (seconds * clip.fps.max(1e-3))).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        let [fade_in, fade_out] = animation.fades;
+        let mut shown = fade(played, fade_in);
+        if mode == MdlAnimationMode::Single {
+            shown = shown.min(fade(length - played, fade_out));
+        }
+        let weight = match (animation.blend, index) {
+            (Some(blend), _) => blend.clamp(0.0, 1.0),
+            (None, Some(index)) => self.layer_weight(index, time_sec, blend_overrides),
+            (None, None) => 1.0,
+        };
+        animation.visible.then(|| ActiveLayer {
+            clip,
+            additive: animation.additive,
+            weight: weight * shown,
+            frame: wrap_frame(played, length, mode),
+        })
     }
 
     /// Frame of `layer`'s clip at `time_sec`.
@@ -311,26 +462,13 @@ impl PuppetRig {
         let bone_count = self.parents.len();
         sc.cur_trs.copy_from_slice(&self.default_local_trs);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let Some(clip) = self.animations.get(&layer.animation_id) else {
-                continue;
-            };
-            if clip.bone_tracks.is_empty() {
-                continue;
-            }
-            let raw_weight = blend_overrides
-                .get(layer_idx)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| layer.blend.eval(time_sec));
-            let weight = raw_weight.clamp(0.0, 1.0);
-            if weight <= 1e-5 {
-                continue;
-            }
-
-            let own_time = self.layer_time(layer_idx);
-            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
-
+        for layer in self.active_layers(time_sec, blend_overrides) {
+            let ActiveLayer {
+                clip,
+                weight,
+                frame,
+                ..
+            } = layer;
             let track_limit = bone_count.min(clip.bone_tracks.len());
             for bi in 0..track_limit {
                 let track = &clip.bone_tracks[bi];
@@ -393,23 +531,13 @@ impl PuppetRig {
             return;
         };
         out.resize(morphs.targets.len(), 0.0);
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let Some(clip) = self.animations.get(&layer.animation_id) else {
-                continue;
-            };
-            if clip.morph_tracks.is_empty() {
-                continue;
-            }
-            let blend = blend_overrides
-                .get(layer_idx)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| layer.blend.eval(time_sec))
-                .clamp(0.0, 1.0);
-            if blend <= 1e-5 {
-                continue;
-            }
-            let frame = Self::clip_frame(layer, clip, self.layer_time(layer_idx), time_sec);
+        for layer in self.active_layers(time_sec, blend_overrides) {
+            let ActiveLayer {
+                clip,
+                weight: blend,
+                frame,
+                ..
+            } = layer;
             for track in clip.morph_tracks.iter().filter(|t| t.hash == morphs.hash) {
                 let (Some(weight), Some(last)) = (
                     out.get_mut(usize::from(track.target)),
@@ -458,24 +586,13 @@ impl PuppetRig {
         if !self.has_bone_alpha() {
             return;
         }
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let Some(clip) = self.animations.get(&layer.animation_id) else {
-                continue;
-            };
-            if clip.bone_alpha_tracks.is_empty() {
-                continue;
-            }
-            let weight = blend_overrides
-                .get(layer_idx)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| layer.blend.eval(time_sec))
-                .clamp(0.0, 1.0);
-            if weight <= 1e-5 {
-                continue;
-            }
-            let own_time = self.layer_time(layer_idx);
-            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
+        for layer in self.active_layers(time_sec, blend_overrides) {
+            let ActiveLayer {
+                clip,
+                weight,
+                frame,
+                ..
+            } = layer;
             let limit = bone_count.min(clip.bone_alpha_tracks.len());
             #[allow(clippy::needless_range_loop)]
             for bi in 0..limit {
@@ -497,7 +614,7 @@ impl PuppetRig {
         }
     }
 
-    /// Original `animationlayers` JSON index for each active animation layer in this rig.
+    /// Original `animationlayers` JSON index for each animation layer in this rig.
     #[must_use]
     pub fn layer_source_indices(&self) -> Vec<usize> {
         self.layers.iter().map(|l| l.source_index).collect()
@@ -522,24 +639,13 @@ impl PuppetRig {
         out.clear();
         out.resize(padded, 0.0);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let Some(clip) = self.animations.get(&layer.animation_id) else {
-                continue;
-            };
-            if clip.extra_tracks.is_empty() {
-                continue;
-            }
-            let weight = blend_overrides
-                .get(layer_idx)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| layer.blend.eval(time_sec))
-                .clamp(0.0, 1.0);
-            if weight <= 1e-5 {
-                continue;
-            }
-            let own_time = self.layer_time(layer_idx);
-            let frame = Self::clip_frame(layer, clip, own_time, time_sec);
+        for layer in self.active_layers(time_sec, blend_overrides) {
+            let ActiveLayer {
+                clip,
+                weight,
+                frame,
+                ..
+            } = layer;
             for (ch_idx, track) in clip.extra_tracks.iter().enumerate() {
                 if track.is_empty() || ch_idx >= out.len() {
                     continue;
@@ -1028,8 +1134,10 @@ mod tests {
             animations: anims,
             layers: vec![PuppetAnimLayer {
                 source_index: 0,
+                name: String::new(),
                 animation_id: 100,
                 additive: false,
+                visible: true,
                 rate: 1.0,
                 blend: BlendCurve::Constant(1.0),
             }],
@@ -1042,6 +1150,7 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            scripted: RefCell::default(),
             morphs: None,
             fades_bones: OnceCell::new(),
         };
@@ -1083,8 +1192,10 @@ mod tests {
             animations: anims,
             layers: vec![PuppetAnimLayer {
                 source_index: 0,
+                name: String::new(),
                 animation_id: 200,
                 additive: false,
+                visible: true,
                 rate: 1.0,
                 blend: BlendCurve::Constant(1.0),
             }],
@@ -1097,6 +1208,7 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            scripted: RefCell::default(),
             morphs: None,
             fades_bones: OnceCell::new(),
         };
@@ -1110,6 +1222,113 @@ mod tests {
         rig.set_layer_time(0, 0.1);
         rig.evaluate_bone_alphas(7.3, &[], &mut alphas);
         assert!((alphas[0] - 0.6).abs() < 1e-5);
+    }
+
+    /// A puppet with a single bone.
+    fn one_bone<const N: usize>(
+        clips: [MdlAnimation; N],
+        layers: Vec<PuppetAnimLayer>,
+    ) -> PuppetRig {
+        PuppetRig {
+            parents: vec![-1],
+            inv_bind_world: vec![identity_mat4()],
+            default_local_trs: vec![BoneTrs::default()],
+            attachments: Vec::new(),
+            animations: clips.map(|clip| (clip.id, clip)).into(),
+            layers,
+            scratch: RefCell::new(PuppetScratch {
+                cur_trs: vec![BoneTrs::default()],
+                local_mats: vec![identity_mat4()],
+                world_pose: vec![identity_mat4()],
+                visit_state: vec![0],
+                out_bytes: vec![0; 64],
+                cached_pose_time_bits: None,
+            }),
+            layer_times: RefCell::default(),
+            scripted: RefCell::default(),
+            morphs: None,
+            fades_bones: OnceCell::new(),
+        }
+    }
+
+    #[test]
+    fn scripts_decide_which_clips_move_a_puppet() {
+        // The bone goes 10 units to the right in a second.
+        let clip = |id, name: &str, mode| MdlAnimation {
+            id,
+            name: name.to_string(),
+            mode,
+            fps: 10.0,
+            frame_count: 10,
+            bone_tracks: vec![
+                (0..=10u8)
+                    .map(|frame| MdlBoneKeyframe {
+                        position: [f32::from(frame), 0.0, 0.0],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                    })
+                    .collect(),
+            ],
+            extra_tracks: Vec::new(),
+            bone_alpha_tracks: Vec::new(),
+            morph_tracks: Vec::new(),
+        };
+        let clips = [
+            clip(1, "Sway", MdlAnimationMode::Loop),
+            clip(2, "Turn", MdlAnimationMode::Loop),
+        ];
+        let hidden = PuppetAnimLayer {
+            source_index: 3,
+            name: "Idle".to_string(),
+            animation_id: 1,
+            additive: false,
+            visible: false,
+            rate: 1.0,
+            blend: BlendCurve::Constant(1.0),
+        };
+        let rig = one_bone(clips, vec![hidden]);
+        let bone_x = |time| {
+            let bones = rig.evaluate_bones_std140(time);
+            f32::from_le_bytes(bones[48..52].try_into().unwrap())
+        };
+        assert_eq!(bone_x(0.5), 0.0);
+        let described = rig.describe("Fox");
+        assert_eq!(described.clips.len(), 2);
+        assert!(!described.animations[0].visible && described.animations[0].source == 3);
+
+        let shown = ScriptAnimation {
+            source: Some(3),
+            clip: 1,
+            additive: false,
+            controlled: true,
+            visible: true,
+            blend: None,
+            frame: 2.0,
+            speed: 10.0,
+            since: 1.0,
+            once: false,
+            fades: [0.0; 2],
+        };
+        // Added by a script: it stops at the end, although its clip repeats.
+        let added = ScriptAnimation {
+            source: None,
+            clip: 2,
+            blend: Some(1.0),
+            frame: 0.0,
+            once: true,
+            fades: [0.5; 2],
+            ..shown.clone()
+        };
+        rig.set_animations(vec![shown.clone()]);
+        assert_eq!([1.5, 2.0].map(bone_x), [7.0, 2.0]);
+        rig.set_animations(vec![shown, added]);
+        assert_eq!(
+            rig.active_clips(1.25),
+            [("Sway", 4.5, 1.0), ("Turn", 2.5, 0.5)]
+        );
+        assert_eq!(bone_x(1.25), 3.5);
+        assert_eq!(rig.active_clips(1.5)[1], ("Turn", 5.0, 1.0));
+        assert_eq!(rig.active_clips(2.5).len(), 1);
     }
 
     #[test]
@@ -1132,8 +1351,10 @@ mod tests {
         };
         let layer = |source_index, animation_id, additive| PuppetAnimLayer {
             source_index,
+            name: String::new(),
             animation_id,
             additive,
+            visible: true,
             rate: 1.0,
             blend: BlendCurve::Constant(1.0),
         };
@@ -1141,30 +1362,16 @@ mod tests {
             name: String::new(),
             offsets: vec![[0.0; 3], offset],
         };
+        let clips = [
+            clip(1, vec![track(0, &[0.0, 1.0, 0.0])]),
+            clip(2, vec![track(0, &[0.2; 3]), track(1, &[1.0; 3])]),
+        ];
         let rig = PuppetRig {
-            parents: vec![-1],
-            inv_bind_world: vec![identity_mat4()],
-            default_local_trs: vec![BoneTrs::default()],
-            attachments: Vec::new(),
-            animations: HashMap::from([
-                (1, clip(1, vec![track(0, &[0.0, 1.0, 0.0])])),
-                (2, clip(2, vec![track(0, &[0.2; 3]), track(1, &[1.0; 3])])),
-            ]),
-            layers: vec![layer(0, 1, false), layer(1, 2, true)],
-            scratch: RefCell::new(PuppetScratch {
-                cur_trs: vec![BoneTrs::default()],
-                local_mats: vec![identity_mat4()],
-                world_pose: vec![identity_mat4()],
-                visit_state: vec![0],
-                out_bytes: vec![0; 64],
-                cached_pose_time_bits: None,
-            }),
-            layer_times: RefCell::default(),
             morphs: Some(MdlMorphs {
                 hash: 9,
                 targets: vec![target([10.0, 0.0, 0.0]), target([0.0, 4.0, 0.0])],
             }),
-            fades_bones: OnceCell::new(),
+            ..one_bone(clips, vec![layer(0, 1, false), layer(1, 2, true)])
         };
         let mut weights = Vec::new();
         rig.evaluate_morph_weights(0.05, &[None, Some(0.5)], &mut weights);
@@ -1240,8 +1447,10 @@ mod tests {
             animations: anims,
             layers: vec![PuppetAnimLayer {
                 source_index: 0,
+                name: String::new(),
                 animation_id: 300,
                 additive: false,
+                visible: true,
                 rate: 1.0,
                 blend: BlendCurve::Constant(1.0),
             }],
@@ -1254,6 +1463,7 @@ mod tests {
                 cached_pose_time_bits: None,
             }),
             layer_times: RefCell::default(),
+            scripted: RefCell::default(),
             morphs: None,
             fades_bones: OnceCell::new(),
         };

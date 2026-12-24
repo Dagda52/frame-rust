@@ -135,6 +135,98 @@ pub struct ScriptLayerInfo {
     pub solid: bool,
 }
 
+/// A layer with a puppet, for `thisLayer.getAnimationLayer()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPuppet {
+    /// Unique name of the layer.
+    pub layer: String,
+    /// Animations that the puppet has.
+    pub clips: Vec<ScriptClip>,
+    /// Animation layers of the scene that play them.
+    pub animations: Vec<ScriptAnimationLayer>,
+}
+
+/// An animation of a puppet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptClip {
+    /// Number that the scene knows it by.
+    pub id: u32,
+    /// Name given in the editor.
+    pub name: String,
+    /// Frames per second.
+    pub fps: f32,
+    /// Frames until it ends or repeats.
+    pub length: f32,
+    /// `"loop"`, `"mirror"` or `"single"`.
+    pub mode: &'static str,
+}
+
+/// An animation layer as the scene describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAnimationLayer {
+    /// Number of the entry of `animationlayers`.
+    pub source: usize,
+    /// [`ScriptClip::id`] of what it plays.
+    pub clip: u32,
+    /// Name given in the editor.
+    pub name: String,
+    /// Speed, relative to the one of the clip.
+    pub rate: f32,
+    /// How much it counts, up to 1.
+    pub blend: f32,
+    /// Whether it is applied and advances.
+    pub visible: bool,
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool,
+}
+
+/// How an animation layer plays, once a script has changed any of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAnimation {
+    /// [`ScriptAnimationLayer::source`], unless a script added it.
+    pub source: Option<usize>,
+    /// [`ScriptClip::id`] of what it plays.
+    pub clip: u32,
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool,
+    /// Whether a script controls it. If not, it goes on as the scene says.
+    pub controlled: bool,
+    /// Whether it is applied.
+    pub visible: bool,
+    /// How much it counts, if a script decides it.
+    pub blend: Option<f32>,
+    /// Frame where it was at `since`, before wrapping it to the length.
+    pub frame: f32,
+    /// Frames that it advances in a second.
+    pub speed: f32,
+    /// Time of the scene in seconds.
+    pub since: f32,
+    /// Whether it ends at the last frame, whatever its clip says.
+    pub once: bool,
+    /// Seconds that it takes to appear and to vanish.
+    pub fades: [f32; 2],
+}
+
+impl ScriptAnimation {
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let number = |member: &str| Some(value.get(member)?.as_f64()? as f32);
+        let flag = |member: &str| value.get(member).and_then(JsonValue::as_bool);
+        Some(Self {
+            source: value.get("source")?.as_u64().map(|source| source as usize),
+            clip: value.get("clip")?.as_u64()? as u32,
+            additive: flag("additive")?,
+            controlled: flag("controlled")?,
+            visible: flag("visible")?,
+            blend: number("blend"),
+            frame: number("frame")?,
+            speed: number("speed")?,
+            since: number("since")?,
+            once: flag("once")?,
+            fades: [number("fadeIn")?, number("fadeOut")?],
+        })
+    }
+}
+
 /// Properties of a layer that scripts have changed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptLayerChanges {
@@ -158,6 +250,8 @@ pub struct ScriptLayerChanges {
     pub alignment: Option<String>,
     /// Whether it gets the events of the cursor from now on.
     pub solid: Option<bool>,
+    /// The animation layers of its puppet, in the order they are applied.
+    pub animations: Option<Vec<ScriptAnimation>>,
 }
 
 impl ScriptLayerChanges {
@@ -173,6 +267,7 @@ impl ScriptLayerChanges {
         self.tex_frame = newer.tex_frame.or(self.tex_frame);
         self.alignment = newer.alignment.or(self.alignment.take());
         self.solid = newer.solid.or(self.solid);
+        self.animations = newer.animations.or(self.animations.take());
     }
 }
 
@@ -521,6 +616,42 @@ impl SceneScriptEngine {
         });
     }
 
+    /// Tells scripts the animations of the puppets and what plays them.
+    pub fn set_puppets(&mut self, puppets: &[ScriptPuppet]) {
+        let clip = |clip: &ScriptClip| {
+            serde_json::json!({
+                "id": clip.id,
+                "name": clip.name,
+                "fps": clip.fps,
+                "length": clip.length,
+                "mode": clip.mode,
+            })
+        };
+        let animation = |animation: &ScriptAnimationLayer| {
+            serde_json::json!({
+                "source": animation.source,
+                "clip": animation.clip,
+                "name": animation.name,
+                "rate": animation.rate,
+                "blend": animation.blend,
+                "visible": animation.visible,
+                "additive": animation.additive,
+            })
+        };
+        let puppets: Vec<_> = puppets
+            .iter()
+            .map(|puppet| {
+                serde_json::json!({
+                    "name": puppet.layer,
+                    "clips": puppet.clips.iter().map(clip).collect::<Vec<_>>(),
+                    "layers": puppet.animations.iter().map(animation).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let json = JsonValue::Array(puppets).to_string();
+        self.call_global("__weSetPuppets", (json,));
+    }
+
     /// Sends a cursor event to the scripts of the layers that it is for.
     pub fn send_cursor_event(&mut self, event: CursorEvent, world: [f32; 3], hits: &[CursorHit]) {
         if hits.is_empty() {
@@ -638,6 +769,10 @@ impl SceneScriptEngine {
                     tex_frame: number("texFrame").map(|n| n as usize),
                     alignment: string("alignment"),
                     solid: item.get("solid").and_then(JsonValue::as_bool),
+                    animations: item
+                        .get("animations")
+                        .and_then(JsonValue::as_array)
+                        .map(|a| a.iter().filter_map(ScriptAnimation::from_json).collect()),
                 },
             );
         }
@@ -2601,6 +2736,103 @@ export function update() {
         engine.send_cursor_event(CursorEvent::Click, [10.0, 20.0, 0.0], &[hit]);
         let expected = serde_json::json!({ "Close": [3, 1, 10, 6] });
         assert_eq!(JsonValue::Object(engine.shared_values()), expected);
+    }
+
+    #[test]
+    fn scripts_play_the_animation_layers_of_a_puppet() {
+        let mut engine = engine();
+        let source = "export function update(step) {
+            const idle = thisLayer.getAnimationLayer('Idle');
+            if (step === 1) idle.visible = true;
+            if (step === 2) idle.pause();
+            if (step === 3) {
+                const turn = thisLayer.playSingleAnimation('Turn');
+                turn.addEndedCallback(() => { shared.ended = thisLayer.getAnimationLayerCount(); });
+            }
+            const missing = [thisLayer.getAnimationLayer(5), thisLayer.playSingleAnimation('Fly')];
+            return missing.every((found) => found === null) ? idle.getFrame() : -1; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        let clip = |id, name: &str, length, mode| ScriptClip {
+            id,
+            name: name.to_string(),
+            fps: 10.0,
+            length,
+            mode,
+        };
+        engine.set_puppets(&[ScriptPuppet {
+            layer: "Cover".to_string(),
+            clips: vec![
+                clip(1, "Breath", 16.0, "loop"),
+                clip(2, "Turn", 10.0, "single"),
+            ],
+            animations: vec![ScriptAnimationLayer {
+                source: 4,
+                clip: 1,
+                name: "Idle".to_string(),
+                rate: 2.0,
+                blend: 1.0,
+                visible: false,
+                additive: false,
+            }],
+        }]);
+        let mut step = |time: f32, step: f32| {
+            engine.begin_frame(0.1, time, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+            let frame = engine.update_f32(script, step);
+            let mut changes = engine.take_layer_mutations();
+            let animations = changes.remove("Cover").and_then(|c| c.animations);
+            (frame, animations, engine.shared_values())
+        };
+        // A hidden layer does not advance.
+        assert_eq!(step(1.0, 0.0), (0.0, None, Default::default()));
+        let idle = ScriptAnimation {
+            source: Some(4),
+            clip: 1,
+            additive: false,
+            controlled: true,
+            visible: true,
+            blend: None,
+            frame: 0.0,
+            speed: 20.0,
+            since: 2.0,
+            once: false,
+            fades: [0.0; 2],
+        };
+        assert_eq!(step(2.0, 1.0).1, Some(vec![idle.clone()]));
+        assert_eq!(step(2.5, 0.0).0, 10.0);
+        let (frame, animations, _) = step(3.0, 2.0);
+        let paused = ScriptAnimation {
+            frame: 20.0,
+            speed: 0.0,
+            since: 3.0,
+            ..idle
+        };
+        assert_eq!((frame, animations), (4.0, Some(vec![paused.clone()])));
+        let turn = ScriptAnimation {
+            source: None,
+            clip: 2,
+            blend: Some(1.0),
+            speed: 10.0,
+            since: 4.0,
+            frame: 0.0,
+            once: true,
+            fades: [0.5; 2],
+            ..paused.clone()
+        };
+        let paused_at = |since| ScriptAnimation {
+            since,
+            ..paused.clone()
+        };
+        assert_eq!(step(4.0, 3.0).1, Some(vec![paused_at(4.0), turn]));
+        // It is removed when it ends.
+        assert_eq!(step(4.9, 0.0).1, None);
+        let (_, animations, shared) = step(5.0, 0.0);
+        assert_eq!(animations, Some(vec![paused_at(5.0)]));
+        assert_eq!(shared["ended"], 1);
     }
 
     #[test]

@@ -2558,6 +2558,14 @@ impl SceneNode {
         }
     }
 
+    fn puppet_rig(&self) -> Option<&PuppetRig> {
+        match self {
+            Self::Image(layer) => layer.puppet_rig.as_ref(),
+            Self::Model3D(model) => model.puppet_rig.as_ref(),
+            _ => None,
+        }
+    }
+
     fn common(&self) -> CommonProperties<'_> {
         macro_rules! common {
             ($layer:ident) => {
@@ -5618,6 +5626,11 @@ impl SceneRenderer {
                 })
                 .collect();
             se.set_layer_sizes(&sizes);
+            let puppets: Vec<_> = nodes
+                .iter()
+                .filter_map(|node| Some(node.puppet_rig()?.describe(node.common().name)))
+                .collect();
+            se.set_puppets(&puppets);
             let listening = se.cursor_layers();
             for (index, bounds) in bounds.into_iter().enumerate() {
                 let obj = &doc.objects[node_obj_indices[index]];
@@ -6315,6 +6328,22 @@ impl SceneRenderer {
         engine.map_or_else(Default::default, |engine| {
             engine.borrow_mut().shared_values()
         })
+    }
+
+    /// Name of each layer with a puppet and the clips that move it at `time_sec`, each one with its
+    /// frame and how much it counts.
+    #[must_use]
+    pub fn active_clips(&self, time_sec: f32) -> Vec<(&str, String)> {
+        let puppets = self.nodes.iter();
+        puppets
+            .filter_map(|node| {
+                let clips = node.puppet_rig()?.active_clips(time_sec).into_iter();
+                let clips: Vec<_> = clips
+                    .map(|(name, frame, weight)| format!("{name} {frame:.0} x{weight:.1}"))
+                    .collect();
+                Some((node.common().name, clips.join(", ")))
+            })
+            .collect()
     }
 
     /// Name of each layer, whether it is shown and where it is, from bottom to top.
@@ -10003,6 +10032,9 @@ fn apply_layer_mutations(
             if let (Some(frame), Some(ss)) = (c.tex_frame, &layer.spritesheet) {
                 ss.frame_override.set(Some(frame));
             }
+        }
+        if let (Some(animations), Some(rig)) = (&c.animations, node.puppet_rig()) {
+            rig.set_animations(animations.clone());
         }
     }
 

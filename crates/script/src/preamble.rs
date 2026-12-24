@@ -778,9 +778,6 @@ globalThis.__weLayerDefaults = {
     getAttachmentMatrix() { return this.getTransformMatrix(); },
     getAttachmentOrigin() { return this.getTransformMatrix().translation(); },
     getAttachmentAngles() { return this.angles; },
-    playSingleAnimation() { return this.getAnimation(''); },
-    createAnimationLayer() { return this.getAnimation(''); },
-    destroyAnimationLayer() { return false; },
     getBoneCount() { return 0; },
     getBoneIndex() { return -1; },
     getBoneParentIndex() { return -1; },
@@ -798,6 +795,14 @@ globalThis.__weLayerDefaults = {
     getBlendShapeWeight() { return 0; },
     setBlendShapeWeight() {},
     emitParticles() {},
+};
+
+// The member of a list with a name or an index, or `null`.
+globalThis.__wePick = function(list, nameOrIdx) {
+    const found = typeof nameOrIdx === 'number'
+        ? list[nameOrIdx]
+        : list.find((item) => item.name === nameOrIdx);
+    return found || null;
 };
 
 globalThis.__weRegisterLayer = function(d) {
@@ -826,6 +831,9 @@ globalThis.__weRegisterLayer = function(d) {
         __text: d.text,
         __alignment: d.alignment || 'center',
         __solid: d.solid !== false,
+        __clips: [],
+        __animationList: null,
+        get __animations() { return this.__animationList.map((animation) => animation.__state()); },
         __texFrame: null,
         __texFrameCount: 1,
         __texDuration: 1.0,
@@ -893,8 +901,39 @@ globalThis.__weRegisterLayer = function(d) {
                 setFrame() {},
             };
         },
-        getAnimationLayer(nameOrIdx) { return this.getAnimation(nameOrIdx); },
-        getAnimationLayerCount() { return 0; },
+        getAnimationLayer(nameOrIdx) {
+            if (this.__animationList) return globalThis.__wePick(this.__animationList, nameOrIdx);
+            return this.getAnimation(nameOrIdx);
+        },
+        getAnimationLayerCount() { return (this.__animationList || []).length; },
+        createAnimationLayer(animation, config) {
+            const list = this.__animationList;
+            if (!list) return this.getAnimation('');
+            const described = animation !== null && typeof animation === 'object';
+            const options = { ...(described ? animation : { animation }), ...config };
+            const clip = this.__clips.find((c) => c.name === options.animation || c.id === options.animation);
+            if (!clip) return null;
+            const added = globalThis.__weAnimationLayer(this, clip, options);
+            const firstAdditive = list.findIndex((other) => other.additive);
+            const index = options.autosort && !added.additive ? firstAdditive : -1;
+            list.splice(index < 0 ? list.length : index, 0, added);
+            markDirty('animations');
+            return added;
+        },
+        playSingleAnimation(animation, config) {
+            return this.createAnimationLayer(animation, { ...config, once: true });
+        },
+        destroyAnimationLayer(layerNameOrIdx) {
+            const list = this.__animationList || [];
+            const found = list.includes(layerNameOrIdx)
+                ? layerNameOrIdx
+                : globalThis.__wePick(list, layerNameOrIdx);
+            if (!found) return false;
+            list.splice(list.indexOf(found), 1);
+            globalThis.__weWatchedAnimations.delete(found);
+            markDirty('animations');
+            return true;
+        },
         getParticle(pName) {
             return {
                 name: String(pName == null ? '' : pName),
@@ -1008,47 +1047,151 @@ globalThis.__weSetSoundPlaying = function(name, playing) {
     if (l) l.__soundPlaying = playing;
 };
 
-// Adds a timeline animation that scripts can reach with `getAnimation()`.
-globalThis.__weAddTimeline = function(d) {
+// Position of an animation. It advances with the time of the scene while it plays and is not held.
+globalThis.__weClock = function(d) {
     const single = d.mode === 'single';
     const period = d.mode === 'mirror' ? d.length * 2 : d.length;
     let position = 0;
-    let since = 0;
+    let since = globalThis.engine.runtime;
     let rate = 1;
     let playing = !d.startPaused;
+    let held = false;
+    const advances = () => playing && !held;
     // Frames played so far, before wrapping them to the length.
-    const played = () => playing
+    const played = () => advances()
         ? position + (globalThis.engine.runtime - since) * d.fps * rate
         : position;
     const moveTo = (frame) => { position = frame; since = globalThis.engine.runtime; };
     const isOver = () => single && (rate < 0 ? played() <= 0 : played() >= d.length);
+    return {
+        fps: d.fps,
+        frameCount: d.length,
+        duration: d.length / d.fps,
+        get rate() { return rate; },
+        set rate(v) { moveTo(played()); rate = Number(v) || 0; },
+        play() {
+            moveTo(isOver() ? (rate < 0 ? d.length : 0) : played());
+            playing = true;
+        },
+        pause() { moveTo(played()); playing = false; },
+        stop() { moveTo(0); playing = false; },
+        isPlaying() { return playing && !isOver(); },
+        getFrame() {
+            if (!(period > 0)) return 0;
+            if (single) return Math.min(Math.max(played(), 0), d.length);
+            const frame = ((played() % period) + period) % period;
+            return frame > d.length ? period - frame : frame;
+        },
+        setFrame(frame) { moveTo(Number(frame) || 0); },
+        __hold(v) { moveTo(played()); held = v; },
+        // How many times it has reached the end.
+        __ends() { return single ? Number(isOver()) : Math.floor(Math.abs(played()) / period); },
+        // Where it is and how many frames it advances in a second.
+        __motion() { return [played(), advances() ? d.fps * rate : 0]; },
+    };
+};
+
+// Adds a timeline animation that scripts can reach with `getAnimation()`.
+globalThis.__weAddTimeline = function(d) {
+    const animation = globalThis.__weClock(d);
+    animation.name = d.name;
     globalThis.__weTimelines.push({
         owner: d.owner,
         property: d.property,
         leader: d.leader,
-        animation: {
-            name: d.name,
-            fps: d.fps,
-            frameCount: d.length,
-            duration: d.length / d.fps,
-            get rate() { return rate; },
-            set rate(v) { moveTo(played()); rate = Number(v) || 0; },
-            play() {
-                moveTo(isOver() ? (rate < 0 ? d.length : 0) : played());
-                playing = true;
+        animation,
+    });
+};
+
+// Animation layers to look at in every frame: something happens when they end.
+globalThis.__weWatchedAnimations = new Set();
+
+// An animation layer, which plays a clip of a puppet. `config` has the members of an entry of
+// `animationlayers` in a scene, and `source` is the number of that entry, unless a script adds it.
+globalThis.__weAnimationLayer = function(layer, clip, config, source) {
+    const added = source === undefined;
+    const once = Boolean(config.once);
+    const animation = globalThis.__weClock(once ? { ...clip, mode: 'single' } : clip);
+    const callbacks = [];
+    let visible = config.visible !== false;
+    let blend = null;
+    let ends = 0;
+    // Until a script changes it, the scene decides how it plays.
+    let controlled = added;
+    const change = () => { controlled = true; layer.__markDirty('animations'); };
+    const controls = Object.getOwnPropertyDescriptor(animation, 'rate');
+    if (Number.isFinite(config.rate)) controls.set(config.rate);
+    if (!visible) animation.__hold(true);
+    for (const method of ['play', 'pause', 'stop', 'setFrame']) {
+        const act = animation[method];
+        animation[method] = (...args) => { act(...args); change(); };
+    }
+    Object.defineProperties(animation, {
+        name: { value: String(config.name || ''), writable: true },
+        rate: { get: controls.get, set(v) { controls.set(v); change(); } },
+        visible: {
+            get() { return visible; },
+            set(v) {
+                if (Boolean(v) === visible) return;
+                visible = Boolean(v);
+                animation.__hold(!visible);
+                change();
             },
-            pause() { moveTo(played()); playing = false; },
-            stop() { moveTo(0); playing = false; },
-            isPlaying() { return playing && !isOver(); },
-            getFrame() {
-                if (!(period > 0)) return 0;
-                if (single) return Math.min(Math.max(played(), 0), d.length);
-                const frame = ((played() % period) + period) % period;
-                return frame > d.length ? period - frame : frame;
-            },
-            setFrame(frame) { moveTo(Number(frame) || 0); },
+        },
+        blend: {
+            get() { return blend === null ? (Number.isFinite(config.blend) ? config.blend : 1) : blend; },
+            set(v) { blend = Number(v) || 0; change(); },
         },
     });
+    animation.additive = Boolean(config.additive);
+    animation.addEndedCallback = (callback) => {
+        if (typeof callback !== 'function') return;
+        callbacks.push(callback);
+        ends = animation.__ends();
+        globalThis.__weWatchedAnimations.add(animation);
+    };
+    animation.__watch = () => {
+        const before = ends;
+        ends = animation.__ends();
+        if (ends <= before) return;
+        if (once) layer.destroyAnimationLayer(animation);
+        for (const callback of callbacks) {
+            try { callback(); } catch (_) {}
+        }
+    };
+    animation.__state = () => {
+        const [frame, speed] = animation.__motion();
+        const { blendin = true, blendout = true, blendtime = 0.5 } = config;
+        return {
+            source: added ? null : source,
+            clip: clip.id,
+            additive: animation.additive,
+            controlled,
+            visible,
+            blend: added ? animation.blend : blend,
+            frame,
+            speed,
+            since: globalThis.engine.runtime,
+            once,
+            fadeIn: added && blendin ? blendtime : 0,
+            fadeOut: added && blendout ? blendtime : 0,
+        };
+    };
+    if (once) globalThis.__weWatchedAnimations.add(animation);
+    return Object.setPrototypeOf(animation, globalThis.__weAnimationLayerDefaults);
+};
+
+// The clips that the puppets have, and the animation layers of the scene that play them.
+globalThis.__weSetPuppets = function(json) {
+    for (const { name, clips, layers } of JSON.parse(json)) {
+        const layer = globalThis.__weLayers[name];
+        if (!layer) continue;
+        layer.__clips = clips;
+        layer.__animationList = layers.map((config) => {
+            const clip = clips.find((c) => c.id === config.clip);
+            return globalThis.__weAnimationLayer(layer, clip, config, config.source);
+        });
+    }
 };
 
 // Finds a timeline by its name or by the property it animates. One that is linked to another is
@@ -1255,6 +1398,8 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
             }
         }
     }
+
+    for (const animation of globalThis.__weWatchedAnimations) animation.__watch();
 
     const timers = globalThis.__weTimers;
     if (timers.length > 0) {
