@@ -49,7 +49,7 @@ pub enum HotkeyAction {
     ToggleMute,
     /// `Ctrl+Alt+N`: Advance to next wallpaper in active playlist or library.
     NextWallpaper,
-    /// `Ctrl+Alt+R`: Start the running wallpaper from the beginning.
+    /// `Ctrl+Alt+R`: Play a video that has a limit from the beginning.
     Replay,
 }
 

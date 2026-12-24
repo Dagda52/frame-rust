@@ -1287,6 +1287,12 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut trace = stall_watch::Trace::default();
     let mut limits: HashMap<String, play_limit::PlayLimit> = HashMap::new();
     let mut finished: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The manager's replay shortcut rewinds these players; a new process would blink.
+    #[cfg(windows)]
+    let replay = display_ov.stop_after.and_then(|_| {
+        let name = frame_desktop_host::replay_event_name(std::process::id());
+        frame_desktop_host::NamedSignal::create(&name)
+    });
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1375,6 +1381,23 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             |name| players.contains_key(name),
             |name| is_paused(name),
         );
+        #[cfg(windows)]
+        if replay
+            .as_ref()
+            .is_some_and(frame_desktop_host::NamedSignal::take)
+        {
+            for (name, player) in &mut players {
+                let again = player
+                    .set_looping(display_ov.stop_after != Some(0))
+                    .and_then(|()| player.rewind());
+                if let Err(err) = again {
+                    eprintln!("Replay warning on {name}: {err}");
+                }
+            }
+            limits.clear();
+            finished.clear();
+            stall_watches.clear();
+        }
         for (name, player) in &mut players {
             let _ = player.drain_events();
             let mut should_pause = is_paused(name);

@@ -442,6 +442,50 @@ pub fn lower_process_tree_priority_below_normal() {
     }
 }
 
+/// The event through which the manager asks the worker `pid` to play its video again (#94).
+#[cfg(windows)]
+#[must_use]
+pub fn replay_event_name(pid: u32) -> String {
+    format!(r"Local\frame-rust-replay-{pid}")
+}
+
+/// A named event this process waits on; each signal is seen once.
+#[cfg(windows)]
+pub struct NamedSignal(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl NamedSignal {
+    /// Creates the event, or opens it if it is already there.
+    #[must_use]
+    pub fn create(name: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 valid across the call; the handle is owned.
+        let handle = unsafe { CreateEventW(None, false, false, PCWSTR::from_raw(wide.as_ptr())) };
+        handle.ok().map(Self)
+    }
+
+    /// Whether it was signalled since the last call.
+    #[must_use]
+    pub fn take(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: the handle is open until `Drop`.
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NamedSignal {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `CreateEventW` and is closed only here.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
 /// Signals an existing named Win32 event (used by background wallpaper workers to notify
 /// `WallpaperSupervisor` that frame 1 has presented so any retiring worker can exit with
 /// zero blank-desktop gap).

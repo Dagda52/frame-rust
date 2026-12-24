@@ -46,8 +46,13 @@ impl PlayLimit {
         position: Position,
     ) -> Step {
         let since = self.seen.replace(now).map(|seen| now - seen);
-        if !self.finished && !paused {
-            self.played += since.unwrap_or_default();
+        // The first call only starts the clock: after a rewind the player may still say for a
+        // moment that it is at the end.
+        if let Some(since) = since
+            && !self.finished
+            && !paused
+        {
+            self.played += since;
             if seconds == 0 || self.to_end {
                 self.finished = position.at_end;
             } else if self.played >= Duration::from_secs(u64::from(seconds)) {
