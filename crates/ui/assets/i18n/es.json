@@ -235,6 +235,8 @@
   "inspector.noPreview": "SIN VISTA PREVIA",
   "inspector.noProperties": "Este fondo no tiene propiedades configurables.",
   "inspector.openFolderTitle": "Abrir en el Explorador de archivos",
+  "inspector.positionX": "Posición horizontal",
+  "inspector.positionY": "Posición vertical",
   "inspector.playbackSpeed": "Velocidad de reproducción",
   "inspector.playlist": "Lista de reproducción",
   "inspector.properties": "Propiedades",

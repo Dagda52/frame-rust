@@ -294,6 +294,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
         flip_x: display_ov.flip_x,
         flip_y: display_ov.flip_y,
+        position: (display_ov.position_x, display_ov.position_y),
         loop_file: !resolved.is_live,
         d3d11_adapter,
         stream_mode: true,

@@ -242,6 +242,8 @@
   "inspector.noProperties": "此壁纸没有用户可配置的属性。",
   "inspector.openFolderTitle": "在文件资源管理器中打开",
   "inspector.deleteTitle": "删除或移除壁纸",
+  "inspector.positionX": "水平位置",
+  "inspector.positionY": "垂直位置",
   "inspector.playbackSpeed": "播放速度",
   "inspector.flip": "翻转 / 镜像",
   "inspector.flipHorizontal": "水平",

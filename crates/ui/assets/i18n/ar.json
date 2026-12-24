@@ -219,6 +219,8 @@
   "inspector.noProperties": "لا توجد خصائص قابلة للضبط لهذه الخلفية.",
   "inspector.openFolderTitle": "فتح في مستكشف الملفات",
   "inspector.deleteTitle": "حذف الخلفية أو إزالتها",
+  "inspector.positionX": "الموضع الأفقي",
+  "inspector.positionY": "الموضع الرأسي",
   "inspector.playbackSpeed": "سرعة التشغيل",
   "inspector.flip": "قلب / عكس",
   "inspector.flipHorizontal": "أفقي",

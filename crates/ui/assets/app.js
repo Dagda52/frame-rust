@@ -3031,6 +3031,19 @@
         speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
         updateSliderFill(speedInp);
         if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
+        // Only a picture that Cover cuts has a part to choose; web pages lay themselves out.
+        const canPosition = align === "cover" && wp.wallpaperType !== "Web" && wp.wallpaperType !== "Live2D";
+        for (const axis of ["x", "y"]) {
+          const row = document.getElementById(`wp-position-${axis}-row`);
+          const inp = document.getElementById(`wp-position-${axis}`);
+          const out = document.getElementById(`wp-position-${axis}-val`);
+          if (!row || !inp || !out) continue;
+          row.hidden = !canPosition;
+          const at = Number(axis === "x" ? wp.positionX : wp.positionY);
+          inp.value = String(Math.round((Number.isFinite(at) ? at : 0.5) * 100));
+          out.textContent = `${inp.value}%`;
+          updateSliderFill(inp);
+        }
         if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
         if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }
@@ -4580,6 +4593,8 @@
         gamma: Number.isFinite(gam) ? gam : 1.0,
         flip_x: Boolean(wpFlipXInp && wpFlipXInp.checked),
         flip_y: Boolean(wpFlipYInp && wpFlipYInp.checked),
+        position_x: Number(document.getElementById("wp-position-x").value) / 100,
+        position_y: Number(document.getElementById("wp-position-y").value) / 100,
         apply_now: true,
       });
     }
@@ -4591,6 +4606,14 @@
       updateSliderFill(wpSpeedInp);
     });
     wpSpeedInp.addEventListener("change", pushWallpaperDisplay);
+    for (const axis of ["x", "y"]) {
+      const inp = document.getElementById(`wp-position-${axis}`);
+      inp.addEventListener("input", () => {
+        document.getElementById(`wp-position-${axis}-val`).textContent = `${inp.value}%`;
+        updateSliderFill(inp);
+      });
+      inp.addEventListener("change", pushWallpaperDisplay);
+    }
 
     [
       [wpSatInp, "wp-saturation-val", (v) => `${Math.round(v * 100)}%`],

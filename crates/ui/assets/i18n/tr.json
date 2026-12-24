@@ -242,6 +242,8 @@
   "inspector.noProperties": "Bu duvar kağıdının kullanıcı tarafından yapılandırılabilir özelliği yok.",
   "inspector.openFolderTitle": "Dosya Gezgini'nde Aç",
   "inspector.deleteTitle": "Duvar kağıdını sil veya kaldır",
+  "inspector.positionX": "Yatay konum",
+  "inspector.positionY": "Dikey konum",
   "inspector.playbackSpeed": "Oynatma Hızı",
   "inspector.flip": "Çevir / Aynala",
   "inspector.flipHorizontal": "Yatay",

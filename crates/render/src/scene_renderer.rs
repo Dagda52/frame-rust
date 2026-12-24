@@ -176,6 +176,8 @@ pub struct SceneQualityConfig {
     pub ssao_enabled: bool,
     /// Aspect-ratio alignment mode (`Cover`, `Contain`, `Stretch`, `Center`).
     pub alignment: SceneAlignment,
+    /// Which part stays in view when `Cover` cuts the scene, from `0.0` (left or top edge) to `1.0`.
+    pub position: [f32; 2],
     /// Omit `SceneNode::Text` layers during rendering (used for static desktop/lock-screen stills
     /// so clocks, dates, and live readouts do not freeze at capture time).
     pub skip_text: bool,
@@ -193,6 +195,7 @@ impl Default for SceneQualityConfig {
             reflections_enabled: true,
             ssao_enabled: true,
             alignment: SceneAlignment::Cover,
+            position: [0.5; 2],
             skip_text: false,
             color: ColorAdjustments::default(),
         }
@@ -216,6 +219,7 @@ impl SceneQualityConfig {
             reflections_enabled: s.reflections_enabled,
             ssao_enabled: s.ssao_enabled,
             alignment: SceneAlignment::Cover,
+            position: [0.5; 2],
             skip_text: false,
             color: ColorAdjustments::default(),
         }
@@ -2683,6 +2687,9 @@ pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
     alignment: SceneAlignment,
+    position: [f32; 2],
+    /// How far `position` moves the view from the middle, in scene units.
+    position_shift: Cell<[f32; 2]>,
     skip_text: bool,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
@@ -5852,6 +5859,8 @@ impl SceneRenderer {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
             alignment: quality.alignment,
+            position: quality.position,
+            position_shift: Cell::new([0.0; 2]),
             skip_text: quality.skip_text,
             camera_mode,
             camera_path,
@@ -6240,9 +6249,10 @@ impl SceneRenderer {
     fn view_center(&self) -> [f32; 2] {
         let [x, y] = self.camera_offset.get();
         let [eye_x, eye_y, _] = self.static_camera.get().eye;
+        let [shift_x, shift_y] = self.position_shift.get();
         [
-            self.ortho_width * 0.5 + x + eye_x,
-            self.ortho_height * 0.5 + y + eye_y,
+            self.ortho_width * 0.5 + x + eye_x + shift_x,
+            self.ortho_height * 0.5 + y + eye_y + shift_y,
         ]
     }
 
@@ -7223,6 +7233,17 @@ impl SceneRenderer {
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
             SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
+        // Only what `Cover` cuts off can be brought into view. The scene's Y points up.
+        let [at_x, at_y] = self.position;
+        self.position_shift
+            .set(if self.alignment == SceneAlignment::Cover {
+                [
+                    (at_x - 0.5) * (self.ortho_width - vis_w).max(0.0),
+                    (0.5 - at_y) * (self.ortho_height - vis_h).max(0.0),
+                ]
+            } else {
+                [0.0; 2]
+            });
         vis_w /= self.zoom.get();
         vis_h /= self.zoom.get();
         self.visible_size.set([vis_w, vis_h]);

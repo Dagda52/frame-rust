@@ -2196,6 +2196,8 @@ impl UiApp {
                 gamma,
                 flip_x,
                 flip_y,
+                position_x,
+                position_y,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
@@ -2222,6 +2224,12 @@ impl UiApp {
                 }
                 if let Some(v) = flip_y {
                     disp.flip_y = v;
+                }
+                if let Some(v) = position_x {
+                    disp.position_x = v;
+                }
+                if let Some(v) = position_y {
+                    disp.position_y = v;
                 }
                 self.settings
                     .set_full_display_override_for_path(&wp_path, disp);
@@ -3747,6 +3755,8 @@ impl UiApp {
             item.gamma = disp.gamma;
             item.flip_x = disp.flip_x;
             item.flip_y = disp.flip_y;
+            item.position_x = disp.position_x;
+            item.position_y = disp.position_y;
         }
     }
 

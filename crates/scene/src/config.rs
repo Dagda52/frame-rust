@@ -93,6 +93,17 @@ pub struct WallpaperDisplayOverride {
     /// Mirror wallpaper vertically (#93).
     #[serde(default)]
     pub flip_y: bool,
+    /// Which part stays in view when `cover` cuts the picture: `0.0` its left edge, `1.0` its
+    /// right edge, `0.5` the middle.
+    #[serde(default = "default_middle")]
+    pub position_x: f32,
+    /// The same from the top (`0.0`) to the bottom (`1.0`).
+    #[serde(default = "default_middle")]
+    pub position_y: f32,
+}
+
+fn default_middle() -> f32 {
+    0.5
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -107,6 +118,8 @@ impl Default for WallpaperDisplayOverride {
             gamma: 1.0,
             flip_x: false,
             flip_y: false,
+            position_x: 0.5,
+            position_y: 0.5,
         }
     }
 }
@@ -121,6 +134,8 @@ impl WallpaperDisplayOverride {
         self.brightness = clamp_finite(self.brightness, 0.0, 2.0, 1.0);
         self.contrast = clamp_finite(self.contrast, 0.0, 2.0, 1.0);
         self.gamma = clamp_finite(self.gamma, 0.25, 2.5, 1.0);
+        self.position_x = clamp_finite(self.position_x, 0.0, 1.0, 0.5);
+        self.position_y = clamp_finite(self.position_y, 0.0, 1.0, 0.5);
     }
 
     /// Returns `true` when any color or tone adjustment differs from neutral identity.

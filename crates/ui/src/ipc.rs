@@ -129,6 +129,11 @@ pub enum UiRequest {
         /// Mirror wallpaper vertically (#93).
         #[serde(default)]
         flip_y: Option<bool>,
+        /// Which part `cover` keeps in view, `0.0..=1.0` across and down.
+        #[serde(default)]
+        position_x: Option<f32>,
+        #[serde(default)]
+        position_y: Option<f32>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -681,6 +686,10 @@ pub struct UiWallpaperItem {
     pub flip_x: bool,
     /// Per-wallpaper vertical mirror toggle (#93).
     pub flip_y: bool,
+    /// Which part `cover` keeps in view, `0.0..=1.0` across.
+    pub position_x: f32,
+    /// The same from top to bottom.
+    pub position_y: f32,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -1179,6 +1188,8 @@ fn imported_path_to_ui(
             gamma: disp.gamma,
             flip_x: disp.flip_x,
             flip_y: disp.flip_y,
+            position_x: disp.position_x,
+            position_y: disp.position_y,
         });
     }
 
@@ -1267,6 +1278,8 @@ fn imported_path_to_ui(
         gamma: disp.gamma,
         flip_x: disp.flip_x,
         flip_y: disp.flip_y,
+        position_x: disp.position_x,
+        position_y: disp.position_y,
     })
 }
 
@@ -1339,6 +1352,8 @@ fn wallpaper_entry_to_ui(
         gamma: disp.gamma,
         flip_x: disp.flip_x,
         flip_y: disp.flip_y,
+        position_x: disp.position_x,
+        position_y: disp.position_y,
     }
 }
 
