@@ -228,7 +228,7 @@
   "inspector.play10": "التوقف بعد 10 ثوانٍ",
   "inspector.play30": "التوقف بعد 30 ثانية",
   "inspector.play60": "التوقف بعد دقيقة",
-  "inspector.playHint": "يعيد Ctrl+Alt+R التشغيل من البداية.",
+  "inspector.playHint": "يعيد Ctrl+Alt+R التشغيل من البداية (أو Ctrl+Alt+Shift+R إذا كان برنامج آخر يستخدمه).",
   "inspector.playbackSpeed": "سرعة التشغيل",
   "inspector.flip": "قلب / عكس",
   "inspector.flipHorizontal": "أفقي",

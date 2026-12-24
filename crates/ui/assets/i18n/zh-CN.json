@@ -251,7 +251,7 @@
   "inspector.play10": "10 秒后停止",
   "inspector.play30": "30 秒后停止",
   "inspector.play60": "1 分钟后停止",
-  "inspector.playHint": "按 Ctrl+Alt+R 重新播放。",
+  "inspector.playHint": "按 Ctrl+Alt+R 重新播放（如果被其他程序占用，请按 Ctrl+Alt+Shift+R）。",
   "inspector.playbackSpeed": "播放速度",
   "inspector.flip": "翻转 / 镜像",
   "inspector.flipHorizontal": "水平",

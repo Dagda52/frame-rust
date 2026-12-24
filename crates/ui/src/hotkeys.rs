@@ -6,7 +6,8 @@
 //! - `Ctrl+Alt+P` — Pause / Resume wallpaper
 //! - `Ctrl+Alt+M` — Mute / Unmute wallpaper audio
 //! - `Ctrl+Alt+N` — Next wallpaper (active playlist / favorites / library)
-//! - `Ctrl+Alt+R` — Play again; only taken while a wallpaper is set to stop (#94)
+//! - `Ctrl+Alt+R` — Play again; only taken while a wallpaper is set to stop (#94).
+//!   `Ctrl+Alt+Shift+R` does the same, for when another program holds the first.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,7 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -29,6 +31,7 @@ const HOTKEY_ID_TOGGLE_PAUSE: i32 = 1;
 const HOTKEY_ID_TOGGLE_MUTE: i32 = 2;
 const HOTKEY_ID_NEXT_WALLPAPER: i32 = 3;
 const HOTKEY_ID_REPLAY: i32 = 4;
+const HOTKEY_ID_REPLAY_SHIFT: i32 = 5;
 
 const VK_M: u32 = 0x4D;
 const VK_N: u32 = 0x4E;
@@ -147,24 +150,31 @@ impl GlobalHotkeys {
         })
     }
 
-    /// Takes or gives back `Ctrl+Alt+R`. It is only held while some wallpaper needs it, so
-    /// other programs keep it otherwise.
+    /// Takes or gives back the replay shortcuts. They are only held while some wallpaper needs
+    /// them, so other programs keep them otherwise.
     pub fn set_replay(&mut self, wanted: bool) {
-        let held = self.registered_ids.contains(&HOTKEY_ID_REPLAY);
-        if wanted && !held {
-            let mods: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-            // SAFETY: `hwnd` is this thread's window; released here or in `Drop`.
-            if unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID_REPLAY, mods, VK_R) }.is_ok() {
-                self.registered_ids.push(HOTKEY_ID_REPLAY);
-            } else {
-                tracing::debug!("global hotkey Ctrl+Alt+R already in use by another app; skipping");
+        let base: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        for (hk_id, mods, label) in [
+            (HOTKEY_ID_REPLAY, base, "Ctrl+Alt+R"),
+            (HOTKEY_ID_REPLAY_SHIFT, base | MOD_SHIFT, "Ctrl+Alt+Shift+R"),
+        ] {
+            let held = self.registered_ids.contains(&hk_id);
+            if wanted && !held {
+                // SAFETY: `hwnd` is this thread's window; released here or in `Drop`.
+                if unsafe { RegisterHotKey(Some(self.hwnd), hk_id, mods, VK_R) }.is_ok() {
+                    self.registered_ids.push(hk_id);
+                } else {
+                    tracing::debug!(
+                        "global hotkey {label} already in use by another app; skipping"
+                    );
+                }
+            } else if !wanted && held {
+                // SAFETY: registered on this window above.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), hk_id);
+                }
+                self.registered_ids.retain(|&id| id != hk_id);
             }
-        } else if !wanted && held {
-            // SAFETY: registered on this window above.
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID_REPLAY);
-            }
-            self.registered_ids.retain(|&id| id != HOTKEY_ID_REPLAY);
         }
     }
 
@@ -224,7 +234,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 HOTKEY_ID_TOGGLE_PAUSE => Some(HotkeyAction::TogglePause),
                 HOTKEY_ID_TOGGLE_MUTE => Some(HotkeyAction::ToggleMute),
                 HOTKEY_ID_NEXT_WALLPAPER => Some(HotkeyAction::NextWallpaper),
-                HOTKEY_ID_REPLAY => Some(HotkeyAction::Replay),
+                HOTKEY_ID_REPLAY | HOTKEY_ID_REPLAY_SHIFT => Some(HotkeyAction::Replay),
                 _ => None,
             };
             if let Some(act) = action {

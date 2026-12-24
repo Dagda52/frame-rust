@@ -794,6 +794,12 @@ impl VideoPlayer {
         Ok(())
     }
 
+    /// Turns looping on or off while the file plays; without it the last picture stays.
+    pub fn set_looping(&self, looping: bool) -> Result<()> {
+        self.handle
+            .set_property_string("loop-file", if looping { "inf" } else { "no" })
+    }
+
     /// Returns whether playback is currently paused.
     #[must_use]
     pub const fn is_paused(&self) -> bool {
