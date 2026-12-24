@@ -85,8 +85,16 @@ jobs:
 
   fedora-check-and-test:
     name: Fedora fmt + clippy + test (Vulkan)
-    runs-on: fedora-latest
+    # GitHub has no Fedora runner, so the job runs in a container, as root.
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install what checkout and rustup need
+        run: dnf install -y git tar gzip zstd findutils which curl
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -97,9 +105,9 @@ jobs:
 
       - name: Install Linux dependencies
         run: |
-          sudo dnf install -y gcc make pkgconf-pkg-config \
+          dnf install -y gcc gcc-c++ make pkgconf-pkg-config \
             alsa-lib-devel wayland-devel vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts \
-            webkit2gtk4.1-devel gtk3-devel dbus shellcheck python3-gobject
+            webkit2gtk4.1-devel gtk3-devel dbus-daemon ShellCheck python3 python3-gobject
           install -d -m 700 "$RUNNER_TEMP/frame-rust-runtime"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/frame-rust-runtime" >> "$GITHUB_ENV"
           # Mesa's ICD filename varies between distribution releases.
