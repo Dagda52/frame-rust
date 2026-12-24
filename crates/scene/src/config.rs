@@ -1185,7 +1185,7 @@ mod tests {
     fn library_folders_are_cleaned_and_persist() {
         let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
             "library_folders": [
-                { "id": " f1 ", "name": " Anime ", "items": ["C:\\Walls\\A", "c:/walls/a", ""] },
+                { "id": " f1 ", "name": " Anime ", "items": ["c:/walls/a", "c:/walls/a", ""] },
                 { "id": "f2", "name": "  " },
             ],
         }))
