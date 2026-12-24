@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-24)** — `#140`: a composition layer that holds its children now passes its perspective on to them (an approximation: there is no buffer of its own), and trail particles are scaled with their object, so rain on glass is fine drops again.
 - **Unreleased (`main`, 2026-12-24)** — merged `#129`, `#131` and the script stack `#133`–`#142`. YouTube streams that cannot play now say so (an old yt-dlp was the cause here: its links are cut off after a few MB) and the tab warns when yt-dlp is older than 90 days. New: picture position for Cover (discussion `#139`) and library folders (`#132`).
 - **Released v3.1.0 (2026-12-23)** — the entries below marked unreleased ship in it. Notes: `docs/releases/v3.1.0.md`.
 - **Unreleased (`main`, 2026-12-23)** — merged `#108` (album covers in scenes, script timelines). Covers from Spotify lose the frame and logo it adds around them (discussion `#123`); the layout follows what ModernFlyouts documents and was tested with a synthetic picture only, as Spotify is not installed here.

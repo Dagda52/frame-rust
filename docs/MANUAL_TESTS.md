@@ -436,3 +436,4 @@ Needs two displays of the same aspect ratio.
 - [ ] With a current yt-dlp a stream starts, and keeps playing past ten minutes.
 - [ ] Cover on a display of another shape: the position sliders move video, picture and scene wallpapers; the middle looks as before.
 - [ ] Folders: create from a card's menu and from the bar, rename, delete; they are still there after a restart.
+- [ ] `2370927443`: the track card sits on the chalkboard, the window panes are clear with fine drops.
