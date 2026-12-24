@@ -73,6 +73,100 @@ fn start_media_monitor() -> SmtcMediaMonitor {
     SmtcMediaMonitor::start_with_options(MediaSourceFilter::All, true, false)
 }
 
+/// Plays a scene from the start while the cursor follows `steps`, such as `1 0.5 0.5; 2 0.9 0.3 click`:
+/// seconds, position on the screen and, optionally, `down`, `up` or `click`. Prints what the scene does.
+fn play_pointer(
+    renderer: &mut SceneRenderer,
+    gpu: &GpuContext,
+    size: (u32, u32),
+    steps: &str,
+    until_sec: f32,
+) -> Result<Option<(f32, f32)>, String> {
+    let mut pending = Vec::new();
+    for step in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut words = step.split_whitespace();
+        let mut number = || words.next().and_then(|word| word.parse::<f32>().ok());
+        let (Some(time), Some(x), Some(y)) = (number(), number(), number()) else {
+            return Err(format!(
+                "`{step}` is not `<seconds> <x> <y> [down|up|click]`"
+            ));
+        };
+        pending.push((time, (x, y), words.next().unwrap_or("").to_string()));
+    }
+    let mut pending = pending.into_iter().peekable();
+    let mut cursor = None;
+    let mut places = renderer.layer_places();
+    let mut shared = renderer.shared_values();
+    let mut playing: HashMap<String, String> = HashMap::new();
+    for sound in renderer.take_sound_ops() {
+        println!("  load {sound:?}");
+    }
+    let mut frame = 0u32;
+    loop {
+        let time = frame as f32 / 30.0;
+        while let Some((_, (x, y), action)) = pending.next_if(|(at, ..)| *at <= time) {
+            cursor = Some((x, y));
+            renderer.dispatch_cursor_move(x, y);
+            println!(
+                "{time:6.2} {action} ({x}, {y}) {:?}",
+                renderer.layers_under(x, y)
+            );
+            if matches!(action.as_str(), "down" | "click") {
+                renderer.dispatch_cursor_down(x, y);
+            }
+            if matches!(action.as_str(), "up" | "click") {
+                renderer.dispatch_cursor_up(x, y);
+            }
+        }
+        renderer.follow_cursor(cursor);
+        renderer
+            .render_to_rgba(gpu, size.0, size.1, time, cursor)
+            .map_err(|e| e.to_string())?;
+        for sound in renderer.take_sound_ops() {
+            println!("{time:6.2} {sound:?}");
+        }
+        let now = renderer.shared_values();
+        for (name, value) in &now {
+            // Numbers can change in every frame.
+            let as_number = |value: Option<&serde_json::Value>| value.and_then(|v| v.as_f64());
+            let changed = match (as_number(Some(value)), as_number(shared.get(name))) {
+                (Some(a), Some(b)) => a.trunc() != b.trunc(),
+                _ => shared.get(name) != Some(value),
+            };
+            if changed {
+                println!("{time:6.2} shared.{name} = {value}");
+                shared.insert(name.clone(), value.clone());
+            }
+        }
+        for (layer, clips) in renderer.active_clips(time) {
+            let before = playing.entry(layer.to_string()).or_default();
+            if frame.is_multiple_of(6) && *before != clips {
+                println!("{time:6.2} {layer} plays [{clips}]");
+                *before = clips;
+            }
+        }
+        let now = renderer.layer_places();
+        for ((layer, is_shown, [x, y, _]), before) in now.iter().zip(&mut places) {
+            if *is_shown != before.1 {
+                println!(
+                    "{time:6.2} {} {layer}",
+                    if *is_shown { "shows" } else { "hides" }
+                );
+                before.1 = *is_shown;
+            }
+            let moved = (x - before.2[0]).abs().max((y - before.2[1]).abs());
+            if frame.is_multiple_of(15) && moved > 100.0 {
+                println!("{time:6.2} moves {layer} to {x:.0}, {y:.0}");
+                before.2 = [*x, *y, 0.0];
+            }
+        }
+        if time >= until_sec {
+            return Ok(cursor);
+        }
+        frame += 1;
+    }
+}
+
 /// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
 pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let scene_path = args
@@ -200,6 +294,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     if demo_click {
         let _ = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None);
         renderer.dispatch_cursor_down(0.5, 0.5);
+        renderer.dispatch_cursor_up(0.5, 0.5);
         renderer.set_pointer_buttons(true, true);
         let mut t = 1.0 / 30.0;
         while t < time_sec {
@@ -209,6 +304,9 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         }
     }
     let mut final_cursor = None;
+    if let Some(steps) = parse_str_flag(args, "--pointer") {
+        final_cursor = play_pointer(&mut renderer, &gpu, (width, height), steps, time_sec)?;
+    }
     if demo_pointer_move {
         let steps = 18usize;
         let dt = 1.0 / 30.0;
@@ -232,6 +330,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             final_cursor = Some((cx, cy));
         }
     }
+    renderer.fit_effect_targets(&gpu, time_sec);
     renderer
         .render_to_png(&gpu, width, height, time_sec, final_cursor, &out_path)
         .map_err(|e| e.to_string())?;
@@ -734,8 +833,6 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut stalls = PresentStalls::default();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_key: Option<(String, (i32, i32))> = None;
-    #[cfg(target_os = "linux")]
-    let mut active_cursor_down: Option<(f32, f32)> = None;
     // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
     // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
     if !synthetic
@@ -826,6 +923,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                             if let Some(ref mut sp) = sound_player {
                                 apply_sound_ops(sp, rebuilt.renderer.take_sound_ops());
                             }
+                            sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                             bundle_opt = Some(rebuilt);
                             media_rev = 0;
                             static_frame_painted = false;
@@ -862,6 +960,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         preset_dir.as_deref(),
                     )?;
                     let _ = rebuilt.renderer.take_sound_specs();
+                    sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }
@@ -883,24 +982,21 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 if let Some(ref sp) = sound_player {
                     rebuilt.renderer.adopt_sound_states(&sp.layer_states());
                 }
+                sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                 bundle_opt = Some(rebuilt);
                 static_frame_painted = false;
                 unpainted = crate::unpainted_monitors(&host);
                 media_rev = 0;
             }
             if manual_paused || ev.all_monitors_paused() {
-                #[cfg(target_os = "linux")]
-                {
-                    if !was_all_paused && let Some(ref b) = bundle_opt {
-                        b.renderer.set_pointer_buttons(false, false);
-                        if let Some((x, y)) = active_cursor_down.take() {
-                            b.renderer.dispatch_cursor_up(x, y);
-                        }
-                    }
-                    let _ = host.take_raw_left_button_events();
-                    prev_lbutton_down = host.poll_left_mouse_button().0;
-                    prev_cursor_key = None;
+                if !was_all_paused && let Some(ref b) = bundle_opt {
+                    b.renderer.set_pointer_buttons(false, false);
+                    b.renderer.release_cursor();
                 }
+                // Clicks made while it is paused are not for the wallpaper.
+                let _ = host.take_raw_left_button_events();
+                prev_lbutton_down = host.poll_left_mouse_button().0;
+                prev_cursor_key = None;
                 let since = *paused_since.get_or_insert(now);
                 if !windows_revealed || !unpainted.is_empty() {
                     // Paint one initial frame even if another window is maximized so the
@@ -982,12 +1078,16 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     if let Some(ref sp) = sound_player {
                         rebuilt.renderer.adopt_sound_states(&sp.layer_states());
                     }
+                    sim_time_sec = rebuilt.renderer.resume_time(sim_time_sec);
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }
                 if let Some(ref audio) = audio_capture {
                     audio.set_paused(false);
                 }
+                // The click that brought it back, and those made while it was being rebuilt.
+                let _ = host.take_raw_left_button_events();
+                prev_lbutton_down = host.poll_left_mouse_button().0;
             }
             if static_frame_painted
                 && bundle_opt
@@ -1045,6 +1145,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         {
             bundle.renderer.dispatch_media(&bundle.gpu, &snap);
         }
+        bundle.renderer.fit_effect_targets(&bundle.gpu, elapsed);
         let cursor = if bundle.renderer.needs_cursor_tracking() {
             host.sample_cursor_now().cloned()
         } else {
@@ -1078,10 +1179,6 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         .renderer
                         .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
                 }
-                #[cfg(target_os = "linux")]
-                if triggered_down || active_cursor_down.is_some() {
-                    active_cursor_down = Some(c.normalized_xy);
-                }
                 if cursor_moved {
                     bundle
                         .renderer
@@ -1089,16 +1186,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     prev_cursor_key = cursor_key.map(|(monitor, xy)| (monitor.to_owned(), xy));
                 }
                 if triggered_up {
-                    #[cfg(windows)]
                     bundle
                         .renderer
                         .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
-                    #[cfg(target_os = "linux")]
-                    if active_cursor_down.take().is_some() {
-                        bundle
-                            .renderer
-                            .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
-                    }
                 }
                 prev_lbutton_down = lbutton_down;
             } else {
@@ -1106,12 +1196,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 #[cfg(windows)]
                 if !lbutton_down {
                     prev_lbutton_down = false;
+                    bundle.renderer.release_cursor();
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    if let Some((x, y)) = active_cursor_down.take() {
-                        bundle.renderer.dispatch_cursor_up(x, y);
-                    }
+                    bundle.renderer.release_cursor();
                     prev_lbutton_down = lbutton_down;
                     if let Some(ref c) = cursor
                         && cursor_moved
@@ -1134,6 +1223,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
             prev_cursor_key = cursor_key.map(|(monitor, xy)| (monitor.to_owned(), xy));
         }
+        let over_wallpaper = cursor
+            .as_ref()
+            .filter(|c| c.over_desktop || cfg!(target_os = "linux"));
+        bundle
+            .renderer
+            .follow_cursor(over_wallpaper.map(|c| c.normalized_xy));
         let mut any_rendered = false;
         let mut all_rendered = !host.windows().is_empty();
 

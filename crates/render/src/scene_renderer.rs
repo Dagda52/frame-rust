@@ -26,8 +26,9 @@ use frame_scene::{
     parse_vec3_str,
 };
 use frame_script::{
-    LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptHandle, ScriptLayerChanges, ScriptLayerInfo,
-    ScriptLayerOp, ScriptSoundOp, ScriptTarget, ScriptTimeline, ScriptValue, ScriptedEffect,
+    CursorEvent, CursorHit, LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle,
+    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptParallax, ScriptPose, ScriptSoundOp,
+    ScriptTarget, ScriptTimeline, ScriptValue, ScriptedEffect, is_obfuscated,
 };
 use serde_json::Value;
 
@@ -825,6 +826,12 @@ impl Mat4 {
         Self::mul(Self::mul(rot_z, rot_y), rot_x)
     }
 
+    /// Where a point ends up, if the matrix has no perspective.
+    fn transform(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let m = &self.0;
+        std::array::from_fn(|row| m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row])
+    }
+
     /// Computes the general 4×4 matrix inverse (returning `None` for singular matrices).
     fn invert(&self) -> Option<Self> {
         let m = &self.0;
@@ -1105,9 +1112,6 @@ enum PassTarget {
 enum SceneCameraMode {
     Ortho,
     Perspective {
-        eye: [f32; 3],
-        center: [f32; 3],
-        up: [f32; 3],
         fov_deg: f32,
         near_z: f32,
         far_z: f32,
@@ -1289,41 +1293,170 @@ struct CompactStageUniforms {
 /// by 5×–8× on multi-effect scenes with zero aliasing.
 #[derive(Default)]
 struct RenderTargetPool {
-    slots: HashMap<(u32, u32), Vec<Arc<GpuTexture>>>,
-    tinted_images: HashMap<(u32, u32), Arc<GpuTexture>>,
+    slots: HashMap<TargetSize, Vec<Arc<GpuTexture>>>,
+    tinted_images: HashMap<TargetSize, Arc<GpuTexture>>,
 }
 
 impl RenderTargetPool {
-    fn get_or_alloc(&mut self, gpu: &GpuContext, w: u32, h: u32, slot: usize) -> Arc<GpuTexture> {
-        let key = (w.max(1), h.max(1));
-        let entry = self.slots.entry(key).or_default();
+    fn get_or_alloc(
+        &mut self,
+        gpu: &GpuContext,
+        size: impl Into<TargetSize>,
+        slot: usize,
+    ) -> Arc<GpuTexture> {
+        let size = size.into();
+        let entry = self.slots.entry(size).or_default();
         while entry.len() <= slot {
-            let idx = entry.len();
-            entry.push(Arc::new(GpuTexture::render_target(
-                gpu,
-                key.0,
-                key.1,
-                OFFSCREEN_FORMAT,
-                &format!("rt-pool-{}x{}-{idx}", key.0, key.1),
-            )));
+            let label = format!("rt-pool-{}x{}-{}", size.drawn.0, size.drawn.1, entry.len());
+            entry.push(size.allocate(gpu, &label));
         }
         Arc::clone(&entry[slot])
     }
 
     /// Target for the image of a layer with its color and opacity. No effect writes to it.
-    fn tinted_image(&mut self, gpu: &GpuContext, w: u32, h: u32) -> Arc<GpuTexture> {
-        let target = self.tinted_images.entry((w, h)).or_insert_with(|| {
-            let label = format!("tinted-image-{w}x{h}");
-            Arc::new(GpuTexture::render_target(
-                gpu,
-                w,
-                h,
-                OFFSCREEN_FORMAT,
-                &label,
-            ))
+    fn tinted_image(&mut self, gpu: &GpuContext, size: TargetSize) -> Arc<GpuTexture> {
+        let target = self.tinted_images.entry(size).or_insert_with(|| {
+            let label = format!("tinted-image-{}x{}", size.drawn.0, size.drawn.1);
+            size.allocate(gpu, &label)
         });
         Arc::clone(target)
     }
+}
+
+/// Size of an image that effects draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TargetSize {
+    drawn: (u32, u32),
+    /// Size that shaders take it to have, if it is drawn at the size its layer has on screen. An
+    /// effect that measures in pixels then looks the same at any size.
+    nominal: Option<(u32, u32)>,
+}
+
+impl TargetSize {
+    const fn of(target: &GpuTexture) -> Self {
+        Self {
+            drawn: target.texture_size,
+            nominal: target.shader_size,
+        }
+    }
+
+    fn allocate(self, gpu: &GpuContext, label: &str) -> Arc<GpuTexture> {
+        let (width, height) = self.drawn;
+        let mut target = GpuTexture::render_target(gpu, width, height, OFFSCREEN_FORMAT, label);
+        target.shader_size = self.nominal;
+        Arc::new(target)
+    }
+}
+
+impl From<(u32, u32)> for TargetSize {
+    fn from((width, height): (u32, u32)) -> Self {
+        Self {
+            drawn: (width.max(1), height.max(1)),
+            nominal: None,
+        }
+    }
+}
+
+/// Pixels that the images of a layer get for each one that it takes on screen. Every effect samples
+/// the image of the previous one, so a long chain of them would blur a layer drawn at its exact size.
+const EFFECT_DETAIL: f32 = 2.0;
+
+/// Keeps the images that the effects of a layer draw at the size that the layer has on screen, which
+/// changes with the zoom of the scene and the scale of the layer.
+#[derive(Debug, Clone)]
+struct FittedTargets {
+    /// Longest side of the images when a unit of the layer takes a pixel on screen.
+    side: f32,
+    nominal: (u32, u32),
+    /// Shortest and longest that the longest side of the images can be.
+    limits: [u32; 2],
+    drawn_side: u32,
+    /// Longest side that was needed since `checked_at`.
+    peak: u32,
+    checked_at: f32,
+    /// Seconds that images larger than needed are kept.
+    patience: f32,
+}
+
+impl FittedTargets {
+    /// `pixels` is what a unit of the layer takes on screen.
+    fn new(side: f32, nominal: (u32, u32), limits: [u32; 2], pixels: f32) -> Self {
+        let mut fitted = Self {
+            side,
+            nominal,
+            limits,
+            drawn_side: 0,
+            peak: 0,
+            checked_at: 0.0,
+            patience: 1.0,
+        };
+        fitted.drawn_side = fitted.needed_side(pixels);
+        fitted
+    }
+
+    fn needed_side(&self, pixels: f32) -> u32 {
+        let side = self.side * pixels;
+        if side <= self.limits[0] as f32 * 1.01 {
+            return self.limits[0];
+        }
+        // In steps, so that layers of about the same size share their images.
+        (((side / 32.0).ceil() * 32.0) as u32).clamp(self.limits[0], self.limits[1])
+    }
+
+    fn size(&self) -> TargetSize {
+        let (width, height) = self.nominal;
+        let scale = self.drawn_side as f32 / width.max(height) as f32;
+        let scaled = |side: u32| ((side as f32 * scale).round() as u32).max(1);
+        TargetSize {
+            drawn: (scaled(width), scaled(height)),
+            nominal: Some(self.nominal),
+        }
+    }
+
+    /// Follows the layer to its current size on screen. Returns whether the images have to change.
+    fn follow(&mut self, pixels: f32, time_sec: f32) -> bool {
+        let needed = self.needed_side(pixels);
+        self.peak = self.peak.max(needed);
+        if needed as f32 > self.drawn_side as f32 * 1.15 {
+            self.drawn_side = (needed + needed / 8).min(self.limits[1]);
+            // A layer that grows after it shrank may keep doing so.
+            self.patience = (self.patience * 2.0).min(60.0);
+            return true;
+        }
+        if (time_sec - self.checked_at).abs() < self.patience {
+            return false;
+        }
+        self.checked_at = time_sec;
+        let peak = std::mem::replace(&mut self.peak, needed);
+        let shrinks = peak as f32 * 1.1 < self.drawn_side as f32
+            || (peak == self.limits[0] && peak < self.drawn_side);
+        if shrinks {
+            self.drawn_side = peak;
+        }
+        shrinks
+    }
+}
+
+/// How much a mesh enlarges the most stretched part of its image, whose size in units is `size`.
+fn mesh_stretch(mesh: &frame_pkg::MdlSubmesh, size: [f32; 2]) -> f32 {
+    let area = |[a, b, c]: [[f32; 2]; 3]| {
+        ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+    };
+    let mut largest = 1.0_f32;
+    for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+        let corner = |index: u16| mesh.vertices.get(usize::from(index));
+        let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else {
+            continue;
+        };
+        let shown = area([a, b, c].map(|v| [v.position[0], v.position[1]]));
+        let of_image =
+            area([a, b, c].map(|v| [v.tex_coord[0] * size[0], v.tex_coord[1] * size[1]]));
+        // Slivers say nothing about the detail that the image needs.
+        if shown > 8.0 {
+            largest = largest.max((shown / of_image).sqrt());
+        }
+    }
+    largest
 }
 
 struct SpriteSheetAnim {
@@ -1404,6 +1537,16 @@ impl BoundTimeline {
             written: Cell::default(),
             track,
         })
+    }
+
+    /// Seconds that it plays by itself when the scene opens, if it plays once.
+    fn opening_sec(&self) -> f32 {
+        let plays_once = matches!(self.track.mode(), TimelineMode::Single);
+        if plays_once && !self.starts_paused && self.track.fps() > 0.0 {
+            self.track.length() / self.track.fps()
+        } else {
+            0.0
+        }
     }
 
     /// Frame to show: where the scripts left it, or the one that corresponds to `time_sec`.
@@ -1570,10 +1713,11 @@ struct PassSwitch {
     when_shown: bool,
 }
 
-/// Effect that a script shows and hides.
+/// Effect that scripts show and hide: its own, or others through `getEffect()`.
 struct SwitchedEffect {
-    script: ScriptHandle,
-    effect: ScriptedEffect,
+    script: Option<(ScriptHandle, ScriptedEffect)>,
+    /// [`SceneEffect::index`].
+    index: usize,
     shown: Cell<bool>,
 }
 
@@ -1625,6 +1769,28 @@ struct CompiledPass {
     tinted: Option<BoundTextures>,
     /// Draws the image that the passes with `tinted` read. Only needed for them.
     only_tinted: bool,
+    /// Set when only effects that scripts can hide come before the pass.
+    untouched: Option<UntouchedInput>,
+}
+
+/// How a pass does without the effects before its own while all of them are hidden.
+struct UntouchedInput {
+    /// How many there are.
+    effects_before: usize,
+    /// What the pass reads then: the image that they would have changed.
+    bound: Option<BoundTextures>,
+    /// Whether the pass only hands on that image, which the next effect can read by itself.
+    is_copy: bool,
+}
+
+/// What a pass reads instead of its own textures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassInput {
+    Own,
+    /// [`CompiledPass::tinted`]
+    Tinted,
+    /// [`CompiledPass::untouched`]
+    Untouched,
 }
 
 /// Textures of a pass, bound for both shader stages.
@@ -1635,10 +1801,16 @@ struct BoundTextures {
 }
 
 impl CompiledPass {
-    fn bind_groups(&self, tinted: bool, page: usize) -> [&wgpu::BindGroup; 2] {
-        match &self.tinted {
-            Some(bound) if tinted => [&bound.vs_bind_group, &bound.fs_bind_group],
-            _ => {
+    fn bind_groups(&self, input: PassInput, page: usize) -> [&wgpu::BindGroup; 2] {
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let bound = match input {
+            PassInput::Own => None,
+            PassInput::Tinted => self.tinted.as_ref(),
+            PassInput::Untouched => untouched,
+        };
+        match bound {
+            Some(bound) => [&bound.vs_bind_group, &bound.fs_bind_group],
+            None => {
                 let of_page = self.page_fs_bind_groups.get(page);
                 [&self.vs_bind_group, of_page.unwrap_or(&self.fs_bind_group)]
             }
@@ -1699,6 +1871,8 @@ impl CompiledPass {
     ) {
         let bind = |textures: &[_]| self.bind_replacing(device, textures, old, new, fallback_white);
         let tinted = self.tinted.as_ref().and_then(|bound| bind(&bound.textures));
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let untouched = untouched.and_then(|bound| bind(&bound.textures));
         if let Some(bound) = bind(&self.textures) {
             self.textures = bound.textures;
             self.vs_bind_group = bound.vs_bind_group;
@@ -1707,6 +1881,18 @@ impl CompiledPass {
         if tinted.is_some() {
             self.tinted = tinted;
         }
+        if let (Some(input), Some(bound)) = (&mut self.untouched, untouched) {
+            input.bound = Some(bound);
+        }
+    }
+
+    /// Every texture that it can read, once for each slot.
+    fn all_textures(&self) -> impl Iterator<Item = &Arc<GpuTexture>> {
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let others = self.tinted.iter().chain(untouched);
+        self.textures
+            .iter()
+            .chain(others.flat_map(|bound| &bound.textures))
     }
 }
 
@@ -1743,6 +1929,41 @@ struct LayerScripts {
     puppet_blends: Vec<(usize, ScriptedF32)>,
     /// Scripted `animationlayers[].rate`.
     puppet_rates: Vec<ScriptedRate>,
+    /// Constants of effects that are never drawn. Their scripts can still feed the other ones.
+    hidden_constants: Vec<ScriptedConstant>,
+}
+
+impl LayerScripts {
+    /// Values that `init()` of the scripts gave to the properties of the layer.
+    fn take_started(&self, se: &mut SceneScriptEngine) -> ScriptLayerChanges {
+        let mut take = |script: Option<ScriptHandle>| script.and_then(|s| se.take_started(s));
+        let mut vector = |script: &Option<ScriptedVec3>| match take(script.as_ref()?.handle.into())
+        {
+            Some(ScriptValue::Vec3(value)) => Some(value),
+            _ => None,
+        };
+        let [color, origin, scale, angles] =
+            [&self.color, &self.origin, &self.scale, &self.angles].map(&mut vector);
+        ScriptLayerChanges {
+            visible: match take(self.visible.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::Bool(value)) => Some(value),
+                _ => None,
+            },
+            alpha: match take(self.alpha.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::Float(value)) => Some(value),
+                _ => None,
+            },
+            text: match take(self.text.as_ref().map(|s| s.handle)) {
+                Some(ScriptValue::String(value)) => Some(value),
+                _ => None,
+            },
+            color,
+            origin,
+            scale,
+            angles,
+            ..Default::default()
+        }
+    }
 }
 
 /// Playback speed of a puppet animation layer, driven by a script (dances that follow the music).
@@ -1796,10 +2017,13 @@ fn effect_owner(layer: &str, effect: &SceneEffect, pass: usize) -> String {
 /// Every timeline of the scene, for scripts to play. Empty if no script asks for one.
 fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
     let mut out: Vec<ScriptTimeline> = Vec::new();
-    if !any_script(objects, |source| source.contains("getAnimation")) {
+    let asks = |source: &str| {
+        script_mentions(source, "getAnimation") || script_mentions(source, "animationEvent")
+    };
+    if !any_script(objects, asks) {
         return out;
     }
-    let mut add = |owner: &str, animations: Vec<(&str, &Value)>| {
+    let mut add = |layer: &str, owner: &str, animations: Vec<(&str, &Value)>| {
         let first = out.len();
         let mut links = Vec::new();
         for (property, animation) in animations {
@@ -1809,6 +2033,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
             links.push(track.linked_to().map(str::to_string));
             out.push(ScriptTimeline {
                 owner: owner.to_string(),
+                layer: layer.to_string(),
                 property: property.to_string(),
                 name: track.name().to_string(),
                 fps: track.fps(),
@@ -1820,6 +2045,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
                 },
                 starts_paused: track.starts_paused(),
                 leader: out.len(),
+                events: track.events().to_vec(),
             });
         }
         for (index, link) in links.into_iter().enumerate() {
@@ -1834,7 +2060,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
             .into_iter()
             .filter_map(|(property, value)| Some((property, value?.animation_json()?)))
             .collect();
-        add(&obj.name, layer);
+        add(&obj.name, &obj.name, layer);
         for effect in &obj.effects {
             for (index, pass) in effect.passes.iter().enumerate() {
                 let constants = pass
@@ -1842,7 +2068,11 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
                     .iter()
                     .filter_map(|(key, value)| Some((key.as_str(), value.get("animation")?)))
                     .collect();
-                add(&effect_owner(&obj.name, effect, index), constants);
+                add(
+                    &obj.name,
+                    &effect_owner(&obj.name, effect, index),
+                    constants,
+                );
             }
         }
     }
@@ -1881,6 +2111,19 @@ impl LayerTimelines {
             scale: bind("scale").map(|t| (t, scale)),
             angles: bind("angles").map(|t| (t, angles)),
         }
+    }
+
+    /// Seconds until the timelines that only play when the scene opens are over.
+    fn opening_sec(&self) -> f32 {
+        let vectors = [&self.color, &self.origin, &self.scale, &self.angles];
+        let vectors = vectors.into_iter().flatten().map(|(timeline, _)| timeline);
+        self.visible
+            .iter()
+            .map(|(timeline, _)| timeline)
+            .chain(self.alpha.iter().map(|(timeline, _)| timeline))
+            .chain(vectors)
+            .map(BoundTimeline::opening_sec)
+            .fold(0.0, f32::max)
     }
 
     const fn has_any(&self) -> bool {
@@ -1977,6 +2220,8 @@ struct PreparedParticleNode {
 /// SceneScripts or timeline animations driving `shared.*` state or timers.
 struct PreparedScriptController {
     name: String,
+    parent_transform: Cell<Mat4>,
+    parallax_depth: [f32; 2],
     visible: Visibility,
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
@@ -2051,6 +2296,8 @@ struct PreparedLayer {
     unpadded_vertex_buffer: Option<wgpu::Buffer>,
     /// Full un-downscaled layer RT resolution `[rt_w, rt_h]` for `g_TexelSize` on downscaled FBO passes.
     rt_size: [f32; 2],
+    /// Set if the images of its effects follow the size of the layer on screen.
+    fitted: Option<FittedTargets>,
     /// Optional `.mdl` puppet mesh vertex/index buffers and skeletal rig evaluator (Stage S5).
     puppet_vb: Option<wgpu::Buffer>,
     puppet_ib: Option<wgpu::Buffer>,
@@ -2077,7 +2324,84 @@ impl PreparedLayer {
         let is_switched_on = pass.switch.is_none_or(|switch| {
             self.switched_effects[switch.effect].shown.get() == switch.when_shown
         });
-        is_switched_on && (tinted || !pass.only_tinted)
+        let is_spare_copy = pass.untouched.as_ref().is_some_and(|input| input.is_copy)
+            && self.input_of(pass, tinted) == PassInput::Untouched;
+        is_switched_on && (tinted || !pass.only_tinted) && !is_spare_copy
+    }
+
+    fn input_of(&self, pass: &CompiledPass, tinted: bool) -> PassInput {
+        let effects_before = pass.untouched.as_ref().map(|input| input.effects_before);
+        let are_hidden = |count| {
+            let effects: &[SwitchedEffect] = &self.switched_effects[..count];
+            effects.iter().all(|effect| !effect.shown.get())
+        };
+        if tinted {
+            PassInput::Tinted
+        } else if effects_before.is_some_and(are_hidden) {
+            PassInput::Untouched
+        } else {
+            PassInput::Own
+        }
+    }
+
+    fn all_passes_mut(&mut self) -> impl Iterator<Item = &mut CompiledPass> {
+        let of_puppets = self.secondary_puppets.iter_mut();
+        self.passes
+            .iter_mut()
+            .chain(of_puppets.map(|puppet| &mut puppet.submesh.pass))
+    }
+
+    /// Images that follow the size of the layer on screen, see [`FittedTargets`].
+    fn fitted_targets(&self) -> Vec<Arc<GpuTexture>> {
+        let of_puppets = self.secondary_puppets.iter();
+        let mut targets: Vec<Arc<GpuTexture>> = Vec::new();
+        for pass in self
+            .passes
+            .iter()
+            .chain(of_puppets.map(|puppet| &puppet.submesh.pass))
+        {
+            let drawn = match &pass.target {
+                PassTarget::Offscreen(target) => Some(target),
+                PassTarget::SceneOutput | PassTarget::FinalSwapchain => None,
+            };
+            let copied = pass.pre_copies.iter().flat_map(|(from, to)| [from, to]);
+            for target in drawn.into_iter().chain(copied) {
+                if target.shader_size.is_some()
+                    && !targets.iter().any(|known| Arc::ptr_eq(known, target))
+                {
+                    targets.push(Arc::clone(target));
+                }
+            }
+        }
+        targets
+    }
+
+    /// Draws `new` instead of `old`, and samples it wherever `old` was sampled.
+    fn replace_target(
+        &mut self,
+        device: &wgpu::Device,
+        old: &Arc<GpuTexture>,
+        new: &Arc<GpuTexture>,
+        fallback_white: &Arc<GpuTexture>,
+    ) {
+        let replace = |target: &mut Arc<GpuTexture>| {
+            if Arc::ptr_eq(target, old) {
+                *target = Arc::clone(new);
+            }
+        };
+        for puppet in &mut self.secondary_puppets {
+            replace(&mut puppet.target_rt);
+        }
+        for pass in self.all_passes_mut() {
+            pass.replace_texture(device, old, new, fallback_white);
+            if let PassTarget::Offscreen(target) = &mut pass.target {
+                replace(target);
+            }
+            for (from, to) in &mut pass.pre_copies {
+                replace(from);
+                replace(to);
+            }
+        }
     }
 
     /// Whether the layer has a color, a brightness or an opacity of its own.
@@ -2233,6 +2557,28 @@ enum SceneNode {
     ScriptController(Box<PreparedScriptController>),
 }
 
+/// A layer that listens to the cursor or stops clicks.
+struct CursorTarget {
+    node: usize,
+    /// Left, right, bottom and top of the layer in its own units. Texts change theirs. `None` if it
+    /// is not known what it covers on the screen, as in 3D: the cursor is always over it.
+    bounds: Option<[f32; 4]>,
+    /// Whether it gets events and stops clicks. Scripts can change it.
+    is_solid: Cell<bool>,
+    stops_clicks: bool,
+}
+
+/// What the cursor is doing. Layers are numbers of [`CursorTarget`]s.
+#[derive(Default)]
+struct CursorState {
+    /// Where it was last, in the scene.
+    world: [f32; 3],
+    /// Layers it is over.
+    over: Vec<usize>,
+    /// Layers where the button was pressed, until it is released.
+    pressed: Option<Vec<usize>>,
+}
+
 /// What every kind of layer has.
 struct CommonProperties<'a> {
     name: &'a str,
@@ -2243,10 +2589,52 @@ struct CommonProperties<'a> {
     scale: &'a Cell<[f32; 3]>,
     /// In radians.
     angles: &'a Cell<[f32; 3]>,
+    timelines: &'a LayerTimelines,
     scripts: &'a LayerScripts,
 }
 
+impl CommonProperties<'_> {
+    /// Current value of the properties that timelines animate, as scripts read them.
+    fn animated_values(&self) -> ScriptLayerChanges {
+        let LayerTimelines {
+            visible,
+            alpha,
+            color,
+            origin,
+            scale,
+            angles,
+        } = self.timelines;
+        ScriptLayerChanges {
+            visible: visible.as_ref().map(|_| self.visible.get()),
+            alpha: alpha.as_ref().map(|_| self.alpha.get()),
+            color: color.as_ref().map(|_| self.color.get()),
+            origin: origin.as_ref().map(|_| self.origin.get()),
+            scale: scale.as_ref().map(|_| self.scale.get()),
+            angles: angles
+                .as_ref()
+                .map(|_| self.angles.get().map(f32::to_degrees)),
+            ..Default::default()
+        }
+    }
+}
+
 impl SceneNode {
+    fn text(&self) -> Option<&TextQuadRenderer> {
+        match self {
+            Self::Text(layer) => Some(&layer.renderer),
+            Self::Image(layer) => layer.text_source.as_ref().map(|(text, _)| text),
+            _ => None,
+        }
+    }
+
+    fn puppet_rig(&self) -> Option<&PuppetRig> {
+        match self {
+            Self::Image(layer) => layer.puppet_rig.as_ref(),
+            Self::Model3D(model) => model.puppet_rig.as_ref(),
+            _ => None,
+        }
+    }
+
     fn common(&self) -> CommonProperties<'_> {
         macro_rules! common {
             ($layer:ident) => {
@@ -2258,6 +2646,7 @@ impl SceneNode {
                     origin: &$layer.origin,
                     scale: &$layer.scale,
                     angles: &$layer.angles,
+                    timelines: &$layer.timelines,
                     scripts: &$layer.scripts,
                 }
             };
@@ -2278,6 +2667,7 @@ struct SceneTransformEntry {
     parent_id: Option<u64>,
     attachment: Option<String>,
     node_index: Option<usize>,
+    parallax_depth: [f32; 2],
     static_local: Mat4,
     static_visible: bool,
 }
@@ -2296,7 +2686,30 @@ pub struct SceneRenderer {
     skip_text: bool,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
-    zoom: f32,
+    zoom: Cell<f32>,
+    zoom_timeline: Option<(BoundTimeline, f32)>,
+    zoom_script: Option<ScriptedF32>,
+    /// Layers that listen to the cursor or stop clicks, from bottom to top.
+    cursor_targets: Vec<CursorTarget>,
+    cursor: RefCell<CursorState>,
+    /// How far the parallax moved the layers of depth 1 in the last frame.
+    parallax_shift: Cell<[f32; 2]>,
+    /// Layers with timelines, and the values of them that scripts already know.
+    animated_values: RefCell<Vec<(usize, ScriptLayerChanges)>>,
+    /// Layers with a puppet whose bones scripts read.
+    read_puppets: RefCell<Vec<usize>>,
+    /// Texts, and the sizes of them that scripts already know. Empty if no script asks for sizes.
+    text_sizes: RefCell<Vec<(usize, [f32; 2])>>,
+    /// The view while there is no camera layer, which scripts can change. If there is one, its view.
+    static_camera: Cell<ScriptCamera>,
+    has_camera_layer: bool,
+    /// How far a camera layer moves the view of an orthographic scene from the center of the scene.
+    camera_offset: Cell<[f32; 2]>,
+    camera_origin_timeline: Option<(BoundTimeline, [f32; 3])>,
+    /// Size of the part of an orthographic scene that the last frame showed.
+    visible_size: Cell<[f32; 2]>,
+    /// Screen pixels that a unit of the scene takes without zoom. Infinite if it depends on the depth.
+    pixels_per_unit: f32,
     clear_color: wgpu::Color,
     clear_enabled: bool,
     ambient_color: [f32; 3],
@@ -2304,10 +2717,8 @@ pub struct SceneRenderer {
     fog_distance_color: [f32; 3],
     fog_distance_params: [f32; 4],
     lights: Vec<SceneLight>,
-    parallax_enabled: bool,
-    parallax_amount: f32,
-    parallax_delay: f32,
-    parallax_mouse_influence: f32,
+    parallax: Cell<ScriptParallax>,
+    /// Where the cursor has taken the parallax, from the center of the screen and upwards.
     parallax_cursor: Cell<[f32; 2]>,
     target_format: wgpu::TextureFormat,
     has_depth: bool,
@@ -2467,6 +2878,7 @@ impl SceneRenderer {
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
         let user_props = assets.load_user_property_defaults();
         make_layer_names_unique(&mut doc.objects);
+        mark_switched_effects(&mut doc.objects);
         let composite_sources = insert_composite_sources(&mut doc, &user_props);
         let doc = doc;
         let scripts_tint_layers = any_script(&doc.objects, |source| {
@@ -2485,7 +2897,8 @@ impl SceneRenderer {
             .objects
             .iter()
             .find(|o| o.camera.as_deref() == Some("default"))
-            .or_else(|| doc.objects.iter().find(|o| o.camera.is_some()));
+            .or_else(|| doc.objects.iter().find(|o| o.camera.is_some()))
+            .filter(|o| obj_is_visible(o, &user_props));
 
         let mut camera_path_files: Vec<String> = Vec::new();
         if let Some(cam_obj) = active_cam_obj
@@ -2501,8 +2914,9 @@ impl SceneRenderer {
         }
         let camera_path = CompiledCameraPath::load(assets, &camera_path_files);
 
-        let camera_mode = if doc.general.orthogonalprojection.is_some() {
-            SceneCameraMode::Ortho
+        let (camera_mode, [eye, center, up]) = if doc.general.orthogonalprojection.is_some() {
+            let look = [[0.0, 0.0, 1.0], [0.0; 3], [0.0, 1.0, 0.0]];
+            (SceneCameraMode::Ortho, look)
         } else if let Some(cam_obj) = active_cam_obj {
             let cam_origin = cam_obj
                 .origin
@@ -2516,10 +2930,7 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
             let (eye, center, up) = camera_object_look_at(cam_origin, cam_angles);
-            SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
+            let mode = SceneCameraMode::Perspective {
                 fov_deg: cam_obj
                     .fov
                     .or(doc.general.fov)
@@ -2527,7 +2938,8 @@ impl SceneRenderer {
                     .clamp(5.0, 160.0),
                 near_z: doc.general.nearz.unwrap_or(0.01).max(1e-4),
                 far_z: doc.general.farz.unwrap_or(10000.0),
-            }
+            };
+            (mode, [eye, center, up])
         } else {
             let eye = doc
                 .camera
@@ -2547,20 +2959,56 @@ impl SceneRenderer {
                 .as_deref()
                 .and_then(parse_vec3_str)
                 .unwrap_or([0.0, 1.0, 0.0]);
-            SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
+            let mode = SceneCameraMode::Perspective {
                 fov_deg: doc.general.fov.unwrap_or(50.0).clamp(5.0, 160.0),
                 near_z: doc.general.nearz.unwrap_or(0.01).max(1e-4),
                 far_z: doc.general.farz.unwrap_or(10000.0),
-            }
+            };
+            (mode, [eye, center, up])
         };
-        let zoom = active_cam_obj
-            .and_then(|o| o.zoom)
-            .or(doc.general.zoom)
+        let zoom_value = active_cam_obj
+            .and_then(|o| o.zoom.as_ref())
+            .or(doc.general.zoom.as_ref());
+        let zoom = zoom_value
+            .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(1.0)
-            .max(0.01);
+            .max(MIN_ZOOM);
+        let camera_timeline = |property: &str| {
+            let animation_of = |property: &str| match property {
+                "zoom" => zoom_value?.animation_json(),
+                "origin" => active_cam_obj?.origin.as_ref()?.animation_json(),
+                _ => None,
+            };
+            let owner = active_cam_obj.map_or("", |o| o.name.as_str());
+            BoundTimeline::new(
+                animation_of(property)?,
+                owner,
+                property,
+                &scripted_timelines,
+                animation_of,
+            )
+        };
+        let zoom_timeline = camera_timeline("zoom");
+        let zoom_moves =
+            zoom_timeline.is_some() || zoom_value.is_some_and(|zoom| zoom.has_script());
+        let largest_zoom = zoom_timeline
+            .as_ref()
+            .map_or(zoom, |timeline| timeline.track.largest_f32(zoom).max(zoom));
+        let resting_zoom = zoom_timeline.as_ref().map_or(zoom, |timeline| {
+            timeline.track.resting_f32(zoom).unwrap_or(largest_zoom)
+        });
+        // Textures reduced to the size of the screen would be blurred by the zoom.
+        let max_uncompressed_tex_dim = max_uncompressed_tex_dim.map(|side| {
+            let zoomed = (side as f32 * largest_zoom.max(1.0)) as u32;
+            zoomed.min(MAX_RT_DIM).max(side)
+        });
+        // A camera object pans an orthographic scene from its center. The `camera` block of the file
+        // does not: there it only holds the last view of the editor.
+        let camera_origin = active_cam_obj
+            .and_then(|o| o.origin.as_ref())
+            .and_then(|d| dynamic_to_vec3(d, &user_props))
+            .unwrap_or_default();
+        let camera_origin_timeline = camera_timeline("origin").map(|t| (t, camera_origin));
         let ambient_color = doc
             .general
             .ambientcolor
@@ -2607,31 +3055,21 @@ impl SceneRenderer {
             a: 1.0,
         };
         let clear_enabled = doc.general.clearenabled.unwrap_or(true);
-        let parallax_enabled = doc
-            .general
-            .cameraparallax
-            .as_ref()
-            .and_then(|d| dynamic_to_bool(d, &user_props))
-            .unwrap_or(false);
-        let parallax_amount = doc
-            .general
-            .cameraparallaxamount
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.5);
-        let parallax_delay = doc
-            .general
-            .cameraparallaxdelay
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.1)
-            .clamp(0.0, 2.0);
-        let parallax_mouse_influence = doc
-            .general
-            .cameraparallaxmouseinfluence
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.5);
+        let general = &doc.general;
+        let number = |value: &Option<DynamicValue>, default: f32| {
+            let value = value.as_ref().and_then(|d| dynamic_to_f32(d, &user_props));
+            value.unwrap_or(default)
+        };
+        let mut parallax = ScriptParallax {
+            enabled: general
+                .cameraparallax
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, &user_props))
+                .unwrap_or(false),
+            amount: number(&general.cameraparallaxamount, 0.5),
+            delay: number(&general.cameraparallaxdelay, 0.1).clamp(0.0, 2.0),
+            mouse_influence: number(&general.cameraparallaxmouseinfluence, 0.5),
+        };
 
         let ndc_verts = build_ndc_quad();
         let ndc_quad_vb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
@@ -2918,18 +3356,21 @@ impl SceneRenderer {
         let layers_can_grow = any_script(&doc.objects, |source| {
             script_assigns(source, ".scale") || source.contains("createLayer")
         });
-        let pixels_per_unit = match scaled_viewport {
-            Some((w, h)) if !layers_can_grow && doc.general.orthogonalprojection.is_some() => {
-                let to_fill = (w as f32 / ortho_w as f32).max(h as f32 / ortho_h as f32);
-                // A centered scene is not reduced to fit, so its layers need at least their own size.
-                let size = if quality.alignment == SceneAlignment::Center {
-                    to_fill.max(1.0)
-                } else {
-                    to_fill
-                };
-                size * zoom
+        let fitted_viewport =
+            scaled_viewport.filter(|_| doc.general.orthogonalprojection.is_some());
+        let pixels_per_unit = fitted_viewport.map_or(f32::INFINITY, |(w, h)| {
+            let to_fill = (w as f32 / ortho_w as f32).max(h as f32 / ortho_h as f32);
+            // A centered scene is not reduced to fit, so its layers need at least their own size.
+            if quality.alignment == SceneAlignment::Center {
+                to_fill.max(1.0)
+            } else {
+                to_fill
             }
-            _ => f32::INFINITY,
+        });
+        let largest_pixels_per_unit = if layers_can_grow {
+            f32::INFINITY
+        } else {
+            pixels_per_unit * largest_zoom
         };
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats {
@@ -2944,7 +3385,7 @@ impl SceneRenderer {
             &user_props,
             has_dynamic_layer_scripts,
             max_uncompressed_tex_dim,
-            pixels_per_unit,
+            largest_pixels_per_unit,
             &mut tex_cache,
             &mut stats,
         );
@@ -2958,6 +3399,22 @@ impl SceneRenderer {
         let mut sound_specs: Vec<SoundLayerSpec> = Vec::new();
         let mut sound_volume_scripts: Vec<(String, ScriptedF32)> = Vec::new();
         let mut script_engine: Option<SceneScriptEngine> = None;
+        let mut static_camera = ScriptCamera {
+            eye,
+            center,
+            up,
+            zoom,
+        };
+        if any_script(&doc.objects, |_| true)
+            && let Some(engine) = ensure_script_engine(
+                &mut script_engine,
+                (ortho_w, ortho_h),
+                &user_props,
+                &doc.objects,
+            )
+        {
+            engine.set_camera(&static_camera);
+        }
         let mut used_direct_swapchain_final = false;
         let mut named_layer_cursor = 0usize;
 
@@ -2974,11 +3431,14 @@ impl SceneRenderer {
                     .all(|obj| obj_is_visible(obj, &user_props));
             // Groups and "code" layers draw nothing, but their scripts feed the other layers, and
             // scripts can move and hide a whole group.
-            let is_code_only = obj.kind() == SceneObjectKind::Other
-                && (obj_has_any_script(obj) || has_dynamic_layer_scripts);
+            let draws_nothing =
+                obj.kind() == SceneObjectKind::Other || is_empty_group(obj, &user_props);
+            let is_code_only =
+                draws_nothing && (obj_has_any_script(obj) || has_dynamic_layer_scripts);
             if !starts_shown || is_code_only {
-                let keep_drawable = (has_dynamic_layer_scripts
-                    || obj_can_be_shown(obj, &obj_by_id, &user_props))
+                let keep_drawable = !draws_nothing
+                    && (has_dynamic_layer_scripts
+                        || obj_can_be_shown(obj, &obj_by_id, &user_props))
                     && matches!(
                         obj.kind(),
                         SceneObjectKind::ImageOrModel
@@ -2988,73 +3448,18 @@ impl SceneRenderer {
                     );
                 if !keep_drawable {
                     if is_code_only || obj_has_any_script(obj) {
-                        let origin = obj
-                            .origin
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let scale = obj
-                            .scale
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let angles = obj
-                            .angles
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let color = obj
-                            .color
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let alpha = obj
-                            .alpha
-                            .as_ref()
-                            .and_then(|d| dynamic_to_f32(d, &user_props))
-                            .unwrap_or(1.0);
-                        let timelines = LayerTimelines::from_object(
-                            obj,
-                            &obj.name,
-                            &scripted_timelines,
-                            initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                        );
-                        let scripts = compile_layer_scripts(
+                        node_doc_indices.push(doc_layer_idx);
+                        node_obj_indices.push(idx);
+                        nodes.push(build_script_controller(
                             &mut script_engine,
                             (ortho_w, ortho_h),
                             &user_props,
                             &doc.objects,
                             obj,
                             initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                            "",
-                            None,
+                            &scripted_timelines,
                             &mut stats,
-                        );
-                        node_doc_indices.push(doc_layer_idx);
-                        node_obj_indices.push(idx);
-                        nodes.push(SceneNode::ScriptController(Box::new(
-                            PreparedScriptController {
-                                name: obj.name.clone(),
-                                visible: Visibility::new(initial_visible),
-                                origin: Cell::new(origin),
-                                scale: Cell::new(scale),
-                                angles: Cell::new(angles),
-                                color: Cell::new(color),
-                                alpha: Cell::new(alpha),
-                                timelines,
-                                scripts,
-                            },
-                        )));
+                        ));
                     } else {
                         skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
                     }
@@ -3101,12 +3506,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -3148,6 +3548,7 @@ impl SceneRenderer {
                     text: String::new(),
                     tex_frame: None,
                     alignment: obj.alignment.clone(),
+                    ..Default::default()
                 };
 
                 let mut submeshes = Vec::new();
@@ -3368,12 +3769,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -3501,12 +3897,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -3604,8 +3995,8 @@ impl SceneRenderer {
                                 text_tex.texture_size.1,
                                 rt_max_dim,
                             );
-                            let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
-                            let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
+                            let ping_a = rt_pool.get_or_alloc(gpu, (rt_w, rt_h), 0);
+                            let ping_b = rt_pool.get_or_alloc(gpu, (rt_w, rt_h), 1);
                             let eff_layer_info = ScriptLayerInfo {
                                 name: obj.name.clone(),
                                 origin,
@@ -3617,6 +4008,7 @@ impl SceneRenderer {
                                 text: effective_text,
                                 tex_frame: None,
                                 alignment: obj.alignment.clone(),
+                                ..Default::default()
                             };
                             // The effects read the text itself unless its opacity is not always full.
                             let is_always_opaque = (alpha - 1.0).abs() < 1e-3
@@ -3751,6 +4143,7 @@ impl SceneRenderer {
                                     vertex_buffer,
                                     unpadded_vertex_buffer: None,
                                     rt_size: [rt_w as f32, rt_h as f32],
+                                    fitted: None,
                                     puppet_vb: None,
                                     puppet_ib: None,
                                     puppet_index_count: 0,
@@ -3853,6 +4246,23 @@ impl SceneRenderer {
                     }
                 }
                 continue;
+            }
+            // Sounds and lights are not nodes, but their scripts also feed the other layers.
+            if matches!(obj.kind(), SceneObjectKind::Sound | SceneObjectKind::Light)
+                && obj_has_any_script(obj)
+            {
+                node_doc_indices.push(doc_layer_idx);
+                node_obj_indices.push(idx);
+                nodes.push(build_script_controller(
+                    &mut script_engine,
+                    (ortho_w, ortho_h),
+                    &user_props,
+                    &doc.objects,
+                    obj,
+                    initial_visible,
+                    &scripted_timelines,
+                    &mut stats,
+                ));
             }
             if obj.kind() == SceneObjectKind::Sound {
                 let mut tracks = Vec::with_capacity(obj.sound.len());
@@ -3973,22 +4383,11 @@ impl SceneRenderer {
                 .filter(|effect| effect_is_used(effect, &user_props))
                 .collect();
 
-            // Empty `"solid": true` group containers (no `image`, no `sprite`, no `size`, no
-            // active effects) are transform-only parent folders in WE, not visible white quads.
-            if obj.solid == Some(true)
-                && obj.image.is_none()
-                && obj.sprite.is_none()
-                && obj.size.is_none()
-                && visible_effects.is_empty()
-            {
-                continue;
-            }
-
             // True compose/fullscreen/project layers with zero visible effects must be skipped
             // (never draw a blank fallback quad over the scene). Non-compose custom background
             // models (e.g. `models/cloudsbg.json`) that merely list `_rt_FullFrameBuffer` in slot 0
             // still run their own custom base shader.
-            if (is_compose_object(obj)
+            if (is_empty_group(obj, &user_props)
                 || is_compose
                     && mat_pass.shader.as_deref().is_none_or(|s| {
                         s.is_empty()
@@ -4250,17 +4649,36 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
             let parent_transform = compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-            let parallax_depth = obj
-                .parallax_depth_camel
-                .as_deref()
-                .or(obj.parallax_depth.as_deref())
-                .and_then(parse_vec2_str)
-                .unwrap_or([0.0, 0.0]);
+            let parallax_depth = parallax_depth_of(obj);
             let color = obj
                 .color
                 .as_ref()
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([1.0, 1.0, 1.0]);
+            let fitted = fitted_viewport
+                .filter(|_| !is_compose && composite_source.is_none())
+                .filter(|_| has_puppet || zoom_moves)
+                .and_then(|(width, height)| {
+                    let nominal = rt_w.max(rt_h);
+                    let unit = pixels_per_unit * unit_length(&parent_transform, scale);
+                    // While the zoom enlarges a layer, only a part of it is on the screen.
+                    let while_zoomed = (width.max(height) * 2).min(MAX_RT_DIM);
+                    let (pixels_wide, limits) = if let Some((mesh, ..)) = &loaded_puppet {
+                        let shown = quad_size[0].max(quad_size[1]) * mesh_stretch(mesh, quad_size);
+                        let detailed = shown * EFFECT_DETAIL;
+                        let largest = while_zoomed.max((detailed * unit * resting_zoom) as u32);
+                        (detailed, [nominal.min(64), nominal.min(largest)])
+                    } else {
+                        let whole = quad_size[0].max(quad_size[1]) as u32;
+                        let largest = whole.min(while_zoomed).max(nominal);
+                        (nominal as f32 / (unit * resting_zoom), [nominal, largest])
+                    };
+                    let fitted = FittedTargets::new(pixels_wide, (rt_w, rt_h), limits, unit * zoom);
+                    (limits[0] < limits[1]).then_some(fitted)
+                });
+            let rt_size = fitted
+                .as_ref()
+                .map_or_else(|| (rt_w, rt_h).into(), FittedTargets::size);
             let brightness = obj
                 .brightness
                 .as_ref()
@@ -4319,8 +4737,8 @@ impl SceneRenderer {
 
             if !visible_effects.is_empty() {
                 // Reuse shared ping-pong RTs from `rt_pool` instead of allocating fresh per-layer RTs.
-                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
-                let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
+                let ping_b = rt_pool.get_or_alloc(gpu, rt_size, 1);
 
                 let simple_base_shader = mat_pass.shader.as_deref().is_none_or(|s| {
                     s.eq_ignore_ascii_case("genericimage2")
@@ -4358,6 +4776,7 @@ impl SceneRenderer {
                     text: String::new(),
                     tex_frame: None,
                     alignment: obj.alignment.clone(),
+                    ..Default::default()
                 };
                 let (eff_final_target, eff_final_format) = if direct_swapchain_final {
                     (PassTarget::FinalSwapchain, target_format)
@@ -4505,7 +4924,7 @@ impl SceneRenderer {
                     } else if tint_can_change {
                         // The effects read the texture of the layer, unless there is something to
                         // apply to it first.
-                        let image = rt_pool.tinted_image(gpu, rt_w, rt_h);
+                        let image = rt_pool.tinted_image(gpu, rt_size);
                         let mut tint_pass = compile_material_pass(
                             gpu,
                             assets,
@@ -4556,7 +4975,7 @@ impl SceneRenderer {
                 let source = if let Some(rt) = blend_source {
                     rt
                 } else {
-                    let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                    let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                     prepared_passes.push(compile_material_pass(
                         gpu,
                         assets,
@@ -4578,7 +4997,7 @@ impl SceneRenderer {
                 };
                 let (w, h) = scene.texture_size;
                 let below = (0..)
-                    .map(|slot| rt_pool.get_or_alloc(gpu, w, h, slot))
+                    .map(|slot| rt_pool.get_or_alloc(gpu, (w, h), slot))
                     .find(|rt| !Arc::ptr_eq(rt, &source))
                     .expect("the pool has a second target");
                 prepared_passes.push(build_compiled_pass(
@@ -4611,7 +5030,7 @@ impl SceneRenderer {
             // (or effects failed to compile), allocate an offscreen atlas RT so channelmaps can
             // composite onto the unskinned base texture before skeletal deformation.
             if has_channelmaps && puppet_channelmap_rt.is_none() {
-                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                 let base_pass = compile_material_pass(
                     gpu,
                     assets,
@@ -4641,7 +5060,7 @@ impl SceneRenderer {
                     Some(rt) => rt,
                     None if is_compose => continue,
                     None => {
-                        let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                        let ping_a = rt_pool.get_or_alloc(gpu, rt_size, 0);
                         prepared_passes.push(compile_material_pass(
                             gpu,
                             assets,
@@ -5086,6 +5505,7 @@ impl SceneRenderer {
                 vertex_buffer,
                 unpadded_vertex_buffer,
                 rt_size: [rt_w as f32, rt_h as f32],
+                fitted,
                 puppet_vb,
                 puppet_ib,
                 puppet_index_count,
@@ -5141,6 +5561,7 @@ impl SceneRenderer {
                 parent_id: obj.parent,
                 attachment: obj.attachment.clone(),
                 node_index: node_index_by_doc_idx.get(&doc_idx).copied(),
+                parallax_depth: parallax_depth_of(obj),
                 static_local,
                 static_visible: obj_is_visible(obj, &user_props),
             });
@@ -5197,19 +5618,117 @@ impl SceneRenderer {
             }
         }
 
+        let zoom_script =
+            zoom_value
+                .and_then(DynamicValue::script_binding)
+                .and_then(|(source, properties)| {
+                    let engine = ensure_script_engine(
+                        &mut script_engine,
+                        (ortho_w, ortho_h),
+                        &user_props,
+                        &doc.objects,
+                    )?;
+                    let compiled = engine.compile_property(
+                        "scene.zoom",
+                        source,
+                        properties,
+                        &user_props,
+                        &ScriptValue::Float(zoom),
+                        &ScriptLayerInfo::default(),
+                    );
+                    match compiled {
+                        Ok((handle, _)) => {
+                            stats.scripts_loaded += 1;
+                            Some(ScriptedF32 {
+                                handle,
+                                current: Cell::new(zoom),
+                            })
+                        }
+                        Err(err) => {
+                            tracing::warn!("{err}");
+                            None
+                        }
+                    }
+                });
+
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
         let mut initial_layer_ops = Vec::new();
         let mut initial_sound_ops = Vec::new();
         let mut initial_layer_changes = HashMap::new();
+        let mut read_puppets = Vec::new();
+        let mut cursor_targets = Vec::new();
         if let Some(ref mut se) = script_engine {
+            let bounds: Vec<Option<[f32; 4]>> = std::iter::zip(&nodes, &node_obj_indices)
+                .map(|(node, &index)| layer_bounds(node, &doc.objects[index], (ortho_w, ortho_h)))
+                .collect();
+            let sizes: Vec<(&str, [f32; 2])> = std::iter::zip(&nodes, &bounds)
+                .filter_map(|(node, bounds)| {
+                    let [left, right, bottom, top] = (*bounds)?;
+                    Some((node.common().name, [right - left, top - bottom]))
+                })
+                .collect();
+            se.set_layer_sizes(&sizes);
+            let puppets: Vec<_> = nodes
+                .iter()
+                .filter_map(|node| Some(node.puppet_rig()?.describe(node.common().name)))
+                .collect();
+            se.set_puppets(&puppets);
+            // From then on, only the ones that they do read.
+            if any_script(&doc.objects, |source| script_mentions(source, "Bone")) {
+                let pose = |node| script_pose(node, node_matrix(node, [0.0; 2]), 0.0);
+                let poses: Vec<_> = nodes.iter().filter_map(pose).collect();
+                se.set_poses(&poses);
+            }
+            se.set_parallax(&parallax);
+            let listening = se.cursor_layers();
+            for (index, bounds) in bounds.into_iter().enumerate() {
+                let obj = &doc.objects[node_obj_indices[index]];
+                let stops_clicks = obj.disablepropagation == Some(true);
+                let is_layer = bounds.is_some() || obj.kind() == SceneObjectKind::Model3D;
+                if is_layer && (stops_clicks || listening.contains(&obj.name)) {
+                    let is_flat = matches!(camera_mode, SceneCameraMode::Ortho);
+                    cursor_targets.push(CursorTarget {
+                        node: index,
+                        bounds: bounds.filter(|_| is_flat),
+                        is_solid: Cell::new(obj.solid.unwrap_or(true)),
+                        stops_clicks,
+                    });
+                }
+            }
+            se.start_scripts();
+            // Before any event, which can change the same properties.
+            let mut changes: HashMap<String, ScriptLayerChanges> = nodes
+                .iter()
+                .map(SceneNode::common)
+                .map(|layer| (layer.name.to_string(), layer.scripts.take_started(se)))
+                .collect();
             let ops = se.take_scene_ops();
             initial_layer_ops = ops.layer_ops;
             initial_sound_ops = ops.sound_ops;
-            let changes = se.take_layer_mutations();
-            apply_layer_mutations(&nodes, &mut [], &changes);
+            if let Some(camera) = ops.camera.filter(|_| active_cam_obj.is_none()) {
+                static_camera = camera;
+            }
+            parallax = ops.parallax.unwrap_or(parallax);
+            read_puppets = find_layers(&nodes, &ops.read_puppets.unwrap_or_default());
+            for (layer, newer) in se.take_layer_mutations() {
+                changes.entry(layer).or_default().update(newer);
+            }
+            apply_layer_mutations(&nodes, &mut [], &cursor_targets, &changes);
             keep_changes_of_new_layers(&initial_layer_ops, changes, &mut initial_layer_changes);
         }
+
+        let is_animated = |node: &SceneNode| node.common().timelines.has_any();
+        let animated_values = (0..nodes.len())
+            .filter(|&index| is_animated(&nodes[index]))
+            .map(|index| (index, ScriptLayerChanges::default()))
+            .collect();
+
+        let asks_for_sizes = any_script(&doc.objects, |source| script_mentions(source, ".size"));
+        let text_sizes = (0..nodes.len())
+            .filter(|&index| asks_for_sizes && nodes[index].text().is_some())
+            .map(|index| (index, [0.0; 2]))
+            .collect();
 
         // Flush any remaining texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
         gpu.flush_uploads();
@@ -5336,7 +5855,21 @@ impl SceneRenderer {
             skip_text: quality.skip_text,
             camera_mode,
             camera_path,
-            zoom,
+            zoom: Cell::new(static_camera.zoom.max(MIN_ZOOM)),
+            cursor_targets,
+            cursor: RefCell::default(),
+            parallax_shift: Cell::default(),
+            animated_values: RefCell::new(animated_values),
+            read_puppets: RefCell::new(read_puppets),
+            text_sizes: RefCell::new(text_sizes),
+            static_camera: Cell::new(static_camera),
+            has_camera_layer: active_cam_obj.is_some(),
+            zoom_timeline: zoom_timeline.map(|t| (t, zoom)),
+            zoom_script,
+            camera_offset: Cell::new([camera_origin[0], camera_origin[1]]),
+            camera_origin_timeline,
+            visible_size: Cell::new([ortho_w as f32, ortho_h as f32]),
+            pixels_per_unit,
             clear_color,
             clear_enabled,
             ambient_color,
@@ -5344,11 +5877,8 @@ impl SceneRenderer {
             fog_distance_color,
             fog_distance_params,
             lights,
-            parallax_enabled,
-            parallax_amount,
-            parallax_delay,
-            parallax_mouse_influence,
-            parallax_cursor: Cell::new([0.5, 0.5]),
+            parallax: Cell::new(parallax),
+            parallax_cursor: Cell::default(),
             target_format,
             has_depth,
             depth_target: RefCell::new(None),
@@ -5432,7 +5962,7 @@ impl SceneRenderer {
         self.script_engine.is_some()
             || self.uses_pointer_position
             || self.uses_pointer_buttons
-            || (self.parallax_enabled && self.parallax_mouse_influence.abs() > 1e-6)
+            || (self.parallax.get().enabled && self.parallax.get().mouse_influence.abs() > 1e-6)
     }
 
     /// Triggers an immediate QuickJS GC pass if this scene owns a SceneScript engine.
@@ -5454,10 +5984,7 @@ impl SceneRenderer {
             let slots = layer
                 .passes
                 .iter()
-                .flat_map(|pass| {
-                    let tinted = pass.tinted.iter().flat_map(|bound| &bound.textures);
-                    pass.textures.iter().chain(tinted)
-                })
+                .flat_map(CompiledPass::all_textures)
                 .filter(|t| Arc::ptr_eq(t, video))
                 .count();
             if slots == 0 {
@@ -5484,8 +6011,10 @@ impl SceneRenderer {
         if self.script_engine.is_some()
             || !self.video_textures.is_empty()
             || !self.dynamic_nodes.borrow().is_empty()
-            || self.parallax_enabled
+            || self.parallax.get().enabled
             || self.camera_path.is_some()
+            || self.zoom_timeline.is_some()
+            || self.camera_origin_timeline.is_some()
             || self.uses_audio
             || self.uses_media
             || self.uses_pointer_buttons
@@ -5572,14 +6101,32 @@ impl SceneRenderer {
         }
     }
 
+    /// Shows the view that a script chose. The camera has no effect while a camera layer is active.
+    fn change_view(&self, camera: Option<ScriptCamera>, parallax: Option<ScriptParallax>) {
+        if let Some(camera) = camera.filter(|_| !self.has_camera_layer) {
+            self.zoom.set(camera.zoom.max(MIN_ZOOM));
+            self.static_camera.set(camera);
+        }
+        self.parallax.set(parallax.unwrap_or(self.parallax.get()));
+    }
+
     /// Takes what scripts did between frames. The layers they create, and what they set on them,
     /// wait for the next frame.
     fn collect_script_effects(&self, se: &mut SceneScriptEngine) {
         let ops = se.take_scene_ops();
         self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
+        self.change_view(ops.camera, ops.parallax);
+        if let Some(names) = ops.read_puppets {
+            self.read_puppets.replace(find_layers(&self.nodes, &names));
+        }
         let changes = se.take_layer_mutations();
-        apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &changes);
+        apply_layer_mutations(
+            &self.nodes,
+            &mut self.dynamic_nodes.borrow_mut(),
+            &self.cursor_targets,
+            &changes,
+        );
         keep_changes_of_new_layers(
             &self.pending_layer_ops.borrow(),
             changes,
@@ -5626,12 +6173,7 @@ impl SceneRenderer {
                 let SceneNode::Image(layer) = node else {
                     continue;
                 };
-                let puppets = &mut layer.secondary_puppets;
-                let passes = layer
-                    .passes
-                    .iter_mut()
-                    .chain(puppets.iter_mut().map(|puppet| &mut puppet.submesh.pass));
-                for pass in passes {
+                for pass in layer.all_passes_mut() {
                     pass.replace_texture(gpu.device(), &slot.shown, &texture, &self.fallback_white);
                 }
             }
@@ -5639,53 +6181,324 @@ impl SceneRenderer {
         }
     }
 
+    /// Where the clock of the scene goes on when it was loaded again at `time_sec`. Its scripts start
+    /// over, so a scene that was still in its opening has to play it from the beginning.
+    #[must_use]
+    pub fn resume_time(&self, time_sec: f32) -> f32 {
+        let camera = [
+            self.zoom_timeline.as_ref().map(|(timeline, _)| timeline),
+            self.camera_origin_timeline.as_ref().map(|(t, _)| t),
+        ];
+        let layers = self.nodes.iter().map(|node| node.common().timelines);
+        let opening_sec = layers
+            .map(LayerTimelines::opening_sec)
+            .chain(camera.into_iter().flatten().map(BoundTimeline::opening_sec))
+            .fold(0.0, f32::max);
+        if self.script_engine.is_some() && time_sec < opening_sec {
+            0.0
+        } else {
+            time_sec
+        }
+    }
+
+    /// Draws the effects of each layer at the size that the layer has on screen now. Call it before
+    /// each frame.
+    pub fn fit_effect_targets(&mut self, gpu: &GpuContext, time_sec: f32) {
+        self.step_camera_timelines(time_sec, None);
+        let pixels = self.pixels_per_unit * self.zoom.get();
+        // Layers that share their images still share them after changing to the same size.
+        let mut changed: Vec<[Arc<GpuTexture>; 2]> = Vec::new();
+        for node in &mut self.nodes {
+            let SceneNode::Image(layer) = node else {
+                continue;
+            };
+            let unit = unit_length(&layer.parent_transform.get(), layer.scale.get());
+            let Some(fitted) = &mut layer.fitted else {
+                continue;
+            };
+            if !fitted.follow(pixels * unit, time_sec) {
+                continue;
+            }
+            let size = fitted.size();
+            for old in layer.fitted_targets() {
+                let known = changed
+                    .iter()
+                    .find(|[from, to]| Arc::ptr_eq(from, &old) && TargetSize::of(to) == size);
+                let new = if let Some([_, new]) = known {
+                    Arc::clone(new)
+                } else {
+                    let new = size.allocate(gpu, "rt-fitted");
+                    changed.push([Arc::clone(&old), Arc::clone(&new)]);
+                    new
+                };
+                layer.replace_target(gpu.device(), &old, &new, &self.fallback_white);
+            }
+        }
+    }
+
+    /// Point of an orthographic scene at the center of the screen.
+    fn view_center(&self) -> [f32; 2] {
+        let [x, y] = self.camera_offset.get();
+        let [eye_x, eye_y, _] = self.static_camera.get().eye;
+        [
+            self.ortho_width * 0.5 + x + eye_x,
+            self.ortho_height * 0.5 + y + eye_y,
+        ]
+    }
+
     fn cursor_world_pos(&self, norm_x: f32, norm_y: f32) -> [f32; 3] {
         match self.camera_mode {
-            SceneCameraMode::Ortho => [
-                norm_x * self.ortho_width,
-                (1.0 - norm_y) * self.ortho_height,
-                0.0,
-            ],
-            SceneCameraMode::Perspective { center, .. } => [
-                center[0] + (norm_x - 0.5) * self.ortho_width,
-                center[1] + (0.5 - norm_y) * self.ortho_height,
-                center[2],
-            ],
-        }
-    }
-
-    /// Dispatches a desktop primary-button click (`cursorDown` / `cursorClick`) to interactive
-    /// SceneScript handlers and immediately synchronizes any resulting cross-layer mutations.
-    pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_down(world);
-            self.collect_script_effects(&mut se);
-        }
-    }
-
-    /// Dispatches a desktop primary-button release (`cursorUp`) to interactive SceneScript handlers.
-    pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_up(world);
-            self.collect_script_effects(&mut se);
-        }
-    }
-
-    /// Dispatches desktop cursor movement (`cursorMove`) to interactive SceneScript handlers.
-    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            if !se.has_cursor_handlers() {
-                return;
+            SceneCameraMode::Ortho => {
+                let [cx, cy] = self.view_center();
+                let [width, height] = self.visible_size.get();
+                [
+                    cx + (norm_x - 0.5) * width,
+                    cy + (0.5 - norm_y) * height,
+                    0.0,
+                ]
             }
-            se.dispatch_cursor_move(world);
-            self.collect_script_effects(&mut se);
+            SceneCameraMode::Perspective { .. } => {
+                let center = self.static_camera.get().center;
+                [
+                    center[0] + (norm_x - 0.5) * self.ortho_width,
+                    center[1] + (0.5 - norm_y) * self.ortho_height,
+                    center[2],
+                ]
+            }
         }
+    }
+
+    /// The main button of the mouse is pressed at a point of the screen.
+    pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
+        // The same press can be noticed twice.
+        if self.cursor.borrow().pressed.is_some() {
+            return;
+        }
+        self.follow_cursor(Some((norm_x, norm_y)));
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        let hits = self.click_targets_at(world);
+        self.cursor.borrow_mut().pressed = Some(hits.iter().map(|(target, _)| *target).collect());
+        self.set_cursor_button(true);
+        self.send_cursor_event(CursorEvent::Down, world, &hits);
+    }
+
+    /// The main button of the mouse is released at a point of the screen.
+    pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
+        let Some(pressed) = self.cursor.borrow_mut().pressed.take() else {
+            return;
+        };
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        let under = self.click_targets_at(world);
+        let mut clicked = under.clone();
+        clicked.retain(|(target, _)| pressed.contains(target));
+        // The layers where the button was pressed notice the release wherever it is.
+        let elsewhere = pressed
+            .iter()
+            .filter(|target| !clicked.iter().any(|(hit, _)| hit == *target))
+            .map(|&target| (target, self.point_in_target(target, world)));
+        let released: Vec<_> = under.into_iter().chain(elsewhere).collect();
+        self.set_cursor_button(false);
+        self.send_cursor_event(CursorEvent::Up, world, &released);
+        self.send_cursor_event(CursorEvent::Click, world, &clicked);
+        self.follow_cursor(Some((norm_x, norm_y)));
+    }
+
+    /// The main button of the mouse is released where the wallpaper is not told: no layer is clicked.
+    pub fn release_cursor(&self) {
+        let Some(pressed) = self.cursor.borrow_mut().pressed.take() else {
+            return;
+        };
+        let world = self.cursor.borrow().world;
+        let released: Vec<_> = pressed
+            .into_iter()
+            .map(|target| (target, self.point_in_target(target, world)))
+            .collect();
+        self.set_cursor_button(false);
+        self.send_cursor_event(CursorEvent::Up, world, &released);
+    }
+
+    /// The cursor moves to a point of the screen.
+    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
+        self.follow_cursor(Some((norm_x, norm_y)));
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        self.cursor.borrow_mut().world = world;
+        let pressed = self.cursor.borrow().pressed.clone();
+        let hits = match pressed {
+            // Until the button is released, only the layers where it was pressed are told.
+            Some(pressed) => pressed
+                .into_iter()
+                .map(|target| (target, self.point_in_target(target, world)))
+                .collect(),
+            None => self.cursor_targets_at(world),
+        };
+        self.send_cursor_event(CursorEvent::Move, world, &hits);
+    }
+
+    /// Tells the layers that the cursor enters or leaves them. Call it in every frame, since layers
+    /// also move under a still cursor. `None` if it is not over the wallpaper.
+    pub fn follow_cursor(&self, point: Option<(f32, f32)>) {
+        if self.cursor_targets.is_empty() || self.cursor.borrow().pressed.is_some() {
+            return;
+        }
+        let world = point.map(|(x, y)| self.cursor_world_pos(x, y));
+        let hits = world.map_or_else(Vec::new, |world| self.cursor_targets_at(world));
+        let (left, entered, world) = {
+            let mut cursor = self.cursor.borrow_mut();
+            cursor.world = world.unwrap_or(cursor.world);
+            let over = hits.iter().map(|(target, _)| *target).collect();
+            let before = std::mem::replace(&mut cursor.over, over);
+            let mut entered = hits;
+            entered.retain(|(target, _)| !before.contains(target));
+            let left: Vec<_> = before
+                .into_iter()
+                .filter(|target| !cursor.over.contains(target))
+                .collect();
+            (left, entered, cursor.world)
+        };
+        let left: Vec<_> = left
+            .into_iter()
+            .map(|target| (target, self.point_in_target(target, world)))
+            .collect();
+        self.send_cursor_event(CursorEvent::Leave, world, &left);
+        self.send_cursor_event(CursorEvent::Enter, world, &entered);
+    }
+
+    /// Names of the layers at a point of the screen that listen to the cursor, from top to bottom.
+    #[must_use]
+    pub fn layers_under(&self, norm_x: f32, norm_y: f32) -> Vec<&str> {
+        let hits = self.cursor_targets_at(self.cursor_world_pos(norm_x, norm_y));
+        hits.into_iter()
+            .map(|(target, _)| self.nodes[self.cursor_targets[target].node].common().name)
+            .collect()
+    }
+
+    /// What the scripts share with each other, as JSON.
+    #[must_use]
+    pub fn shared_values(&self) -> serde_json::Map<String, Value> {
+        let engine = self.script_engine.as_ref();
+        engine.map_or_else(Default::default, |engine| {
+            engine.borrow_mut().shared_values()
+        })
+    }
+
+    /// Name of each layer with a puppet and the clips that move it at `time_sec`, each one with its
+    /// frame and how much it counts.
+    #[must_use]
+    pub fn active_clips(&self, time_sec: f32) -> Vec<(&str, String)> {
+        let puppets = self.nodes.iter();
+        puppets
+            .filter_map(|node| {
+                let clips = node.puppet_rig()?.active_clips(time_sec).into_iter();
+                let clips: Vec<_> = clips
+                    .map(|(name, frame, weight)| format!("{name} {frame:.0} x{weight:.1}"))
+                    .collect();
+                Some((node.common().name, clips.join(", ")))
+            })
+            .collect()
+    }
+
+    /// Name of each layer, whether it is shown and where it is, from bottom to top.
+    #[must_use]
+    pub fn layer_places(&self) -> Vec<(String, bool, [f32; 3])> {
+        let layers = self.nodes.iter().map(SceneNode::common);
+        layers
+            .map(|layer| {
+                let place = (layer.visible.is_shown(), layer.origin.get());
+                (layer.name.to_string(), place.0, place.1)
+            })
+            .collect()
+    }
+
+    fn set_cursor_button(&self, down: bool) {
+        if let Some(engine) = &self.script_engine {
+            engine.borrow_mut().set_cursor_button(down);
+        }
+    }
+
+    fn send_cursor_event(&self, event: CursorEvent, world: [f32; 3], hits: &[(usize, [f32; 2])]) {
+        let Some(engine) = self.script_engine.as_ref().filter(|_| !hits.is_empty()) else {
+            return;
+        };
+        let layer_of = |target: usize| self.nodes[self.cursor_targets[target].node].common().name;
+        let hits: Vec<CursorHit> = hits
+            .iter()
+            .map(|&(target, local)| CursorHit {
+                layer: layer_of(target).to_string(),
+                local,
+            })
+            .collect();
+        let mut engine = engine.borrow_mut();
+        engine.send_cursor_event(event, world, &hits);
+        self.collect_script_effects(&mut engine);
+    }
+
+    /// Like [`Self::cursor_targets_at`], down to the first layer that keeps clicks for itself.
+    fn click_targets_at(&self, world: [f32; 3]) -> Vec<(usize, [f32; 2])> {
+        let mut hits = self.cursor_targets_at(world);
+        let stops = |(target, _): &(usize, [f32; 2])| self.cursor_targets[*target].stops_clicks;
+        if let Some(last) = hits.iter().position(stops) {
+            hits.truncate(last + 1);
+        }
+        hits
+    }
+
+    /// Targets of the cursor at a point of the scene, from top to bottom, and where that point is from
+    /// the top left corner of each. Hidden layers count: scenes use them as buttons, or show them when
+    /// the cursor enters.
+    fn cursor_targets_at(&self, world: [f32; 3]) -> Vec<(usize, [f32; 2])> {
+        (0..self.cursor_targets.len())
+            .rev()
+            .filter(|&target| self.cursor_targets[target].is_solid.get())
+            .filter_map(|target| {
+                let [x, y] = self.point_in_target(target, world);
+                let is_over =
+                    self.target_bounds(target)
+                        .is_none_or(|[left, right, bottom, top]| {
+                            (0.0..=right - left).contains(&x) && (0.0..=top - bottom).contains(&y)
+                        });
+                is_over.then_some((target, [x, y]))
+            })
+            .collect()
+    }
+
+    /// Left, right, bottom and top of a target of the cursor in its own units, if they are known.
+    fn target_bounds(&self, target: usize) -> Option<[f32; 4]> {
+        let target = &self.cursor_targets[target];
+        let bounds = target.bounds?;
+        Some(self.nodes[target.node].text().map_or(bounds, |text| {
+            let (left, right, bottom, top) = text.text_bounds();
+            [left, right, bottom, top]
+        }))
+    }
+
+    /// Where a point of the scene is from the top left corner of a target of the cursor.
+    fn point_in_target(&self, target: usize, [x, y, _]: [f32; 3]) -> [f32; 2] {
+        let outside = [f32::INFINITY; 2];
+        let node = &self.nodes[self.cursor_targets[target].node];
+        let Some(to_layer) = self.layer_matrix(node).invert() else {
+            return outside;
+        };
+        // A layer can be turned in space: this is where the line of sight crosses it.
+        let at = |z: f32| to_layer.transform([x, y, z]);
+        let (near, far) = (at(0.0), at(1.0));
+        let step = far[2] - near[2];
+        if step.abs() < 1e-6 {
+            return outside;
+        }
+        let distance = -near[2] / step;
+        let [local_x, local_y] =
+            [0, 1].map(|axis| near[axis] + (far[axis] - near[axis]) * distance);
+        let [left, _, _, top] = self.target_bounds(target).unwrap_or_default();
+        [local_x - left, top - local_y]
+    }
+
+    /// Where a layer is drawn in the scene.
+    fn layer_matrix(&self, node: &SceneNode) -> Mat4 {
+        if matches!(node, SceneNode::Image(layer) if layer.fullscreen) {
+            let [x, y] = self.view_center();
+            return Mat4::translate(x, y, 0.0);
+        }
+        node_matrix(node, self.parallax_shift.get())
     }
 
     fn apply_layer_ops(&self, gpu: &GpuContext, ops: Vec<ScriptLayerOp>, time_sec: f32) {
@@ -5791,7 +6604,64 @@ impl SceneRenderer {
         }
     }
 
+    /// Tells the scripts the size of the texts that have changed.
+    fn share_text_sizes(&self, se: &mut SceneScriptEngine) {
+        let mut changed = Vec::new();
+        for (node, shared) in self.text_sizes.borrow_mut().iter_mut() {
+            let node = &self.nodes[*node];
+            if let Some(size) = node.text().map(TextQuadRenderer::text_size)
+                && size != *shared
+            {
+                *shared = size;
+                changed.push((node.common().name, size));
+            }
+        }
+        if !changed.is_empty() {
+            se.set_layer_sizes(&changed);
+        }
+    }
+
+    /// Tells the scripts where the bones that they read are in this frame.
+    fn share_poses(&self, se: &mut SceneScriptEngine, time_sec: f32) {
+        let nodes = self.read_puppets.borrow();
+        let nodes = nodes.iter().map(|&index| &self.nodes[index]);
+        let poses: Vec<_> = nodes
+            .filter_map(|node| script_pose(node, self.layer_matrix(node), time_sec))
+            .collect();
+        if !poses.is_empty() {
+            se.set_poses(&poses);
+        }
+    }
+
+    /// Tells the scripts the values that timelines gave to the layers in this frame.
+    fn share_animated_values(&self, se: &mut SceneScriptEngine) {
+        for (node, shared) in self.animated_values.borrow_mut().iter_mut() {
+            let layer = self.nodes[*node].common();
+            let values = layer.animated_values();
+            if values != *shared {
+                se.set_layer_values(layer.name, &values);
+                *shared = values;
+            }
+        }
+    }
+
+    fn step_camera_timelines(&self, time_sec: f32, script_frames: Option<&[f32]>) {
+        if let Some((timeline, base)) = &self.zoom_timeline
+            && let Some(frame) = timeline.frame_due(time_sec, script_frames)
+        {
+            let [zoom] = timeline.track.eval_frame(frame, [*base]);
+            self.zoom.set(zoom.max(MIN_ZOOM));
+        }
+        if let Some((timeline, base)) = &self.camera_origin_timeline
+            && let Some(frame) = timeline.frame_due(time_sec, script_frames)
+        {
+            let [x, y, _] = timeline.track.eval_frame(frame, *base);
+            self.camera_offset.set([x, y]);
+        }
+    }
+
     fn step_layer_timelines(&self, time_sec: f32, script_frames: Option<&[f32]>) {
+        self.step_camera_timelines(time_sec, script_frames);
         for node in &self.nodes {
             match node {
                 SceneNode::Image(layer) => layer.timelines.apply_to(
@@ -5927,47 +6797,21 @@ impl SceneRenderer {
             parallax_dx: f32,
             parallax_dy: f32,
         ) -> Mat4 {
+            let [depth_x, depth_y] = entry.parallax_depth;
+            let shift = Mat4::translate(parallax_dx * depth_x, parallax_dy * depth_y, 0.0);
             let Some(ni) = entry.node_index else {
-                return entry.static_local;
+                return Mat4::mul(shift, entry.static_local);
             };
-            let (o, s, a, pd) = match &nodes[ni] {
-                SceneNode::Image(l) => (
-                    l.origin.get(),
-                    l.scale.get(),
-                    l.angles.get(),
-                    l.parallax_depth,
-                ),
-                SceneNode::Model3D(m) => (
-                    m.origin.get(),
-                    m.scale.get(),
-                    m.angles.get(),
-                    m.parallax_depth,
-                ),
-                SceneNode::Text(t) => (
-                    t.origin.get(),
-                    t.scale.get(),
-                    t.angles.get(),
-                    t.parallax_depth,
-                ),
-                SceneNode::Particle(p) => (
-                    p.origin.get(),
-                    p.scale.get(),
-                    p.angles.get(),
-                    p.layer.parallax_depth,
-                ),
-                SceneNode::ScriptController(c) => {
-                    (c.origin.get(), c.scale.get(), c.angles.get(), [0.0, 0.0])
-                }
-            };
-            let px = o[0] + parallax_dx * pd[0];
-            let py = o[1] + parallax_dy * pd[1];
-            Mat4::mul(
-                Mat4::translate(px, py, o[2]),
+            let layer = nodes[ni].common();
+            let (o, s, a) = (layer.origin.get(), layer.scale.get(), layer.angles.get());
+            let local = Mat4::mul(
+                Mat4::translate(o[0], o[1], o[2]),
                 Mat4::mul(
                     Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
                     Mat4::scale(s[0], s[1], s[2]),
                 ),
-            )
+            );
+            Mat4::mul(shift, local)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -6049,12 +6893,18 @@ impl SceneRenderer {
                 SceneNode::Model3D(m) => m.parent_transform.set(pt),
                 SceneNode::Text(t) => t.parent_transform.set(pt),
                 SceneNode::Particle(p) => p.parent_transform.set(pt),
-                SceneNode::ScriptController(_) => {}
+                SceneNode::ScriptController(c) => c.parent_transform.set(pt),
             }
         }
     }
 
     fn step_layer_scripts(&self, gpu: &GpuContext, se: &mut SceneScriptEngine, time_sec: f32) {
+        if let Some(script) = &self.zoom_script {
+            let zoom = se.update_f32(script.handle, self.zoom.get());
+            if zoom.is_finite() {
+                self.zoom.set(zoom.max(MIN_ZOOM));
+            }
+        }
         for (name, script) in &self.sound_volume_scripts {
             let previous = script.current.get();
             let volume = se.update_f32(script.handle, previous).clamp(0.0, 1.0);
@@ -6225,8 +7075,9 @@ impl SceneRenderer {
                 }
                 SceneNode::Image(layer) => {
                     for switched in &layer.switched_effects {
-                        let shown = se.update_effect(switched.script, switched.effect);
-                        switched.shown.set(shown);
+                        if let Some((script, effect)) = switched.script {
+                            switched.shown.set(se.update_effect(script, effect));
+                        }
                     }
                     if let Some(s) = &layer.scripts.visible {
                         let v = se.update_bool(s.handle, layer.visible.get());
@@ -6280,16 +7131,30 @@ impl SceneRenderer {
                 }
             }
         }
+        for node in &self.nodes {
+            for constant in &node.common().scripts.hidden_constants {
+                constant.step(se, None);
+            }
+        }
         let ops = se.take_scene_ops();
         let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
         all_ops.extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
+        self.change_view(ops.camera, ops.parallax);
+        if let Some(names) = ops.read_puppets {
+            self.read_puppets.replace(find_layers(&self.nodes, &names));
+        }
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let mut changes = std::mem::take(&mut *self.pending_layer_changes.borrow_mut());
         for (layer, newer) in se.take_layer_mutations() {
             changes.entry(layer).or_default().update(newer);
         }
-        apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &changes);
+        apply_layer_mutations(
+            &self.nodes,
+            &mut self.dynamic_nodes.borrow_mut(),
+            &self.cursor_targets,
+            &changes,
+        );
     }
 
     /// Extracts all loaded `kind=Sound` audio specs once for handoff to `SceneSoundPlayer`.
@@ -6358,11 +7223,11 @@ impl SceneRenderer {
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
             SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
-        vis_w /= self.zoom;
-        vis_h /= self.zoom;
+        vis_w /= self.zoom.get();
+        vis_h /= self.zoom.get();
+        self.visible_size.set([vis_w, vis_h]);
 
-        let cx = self.ortho_width * 0.5;
-        let cy = self.ortho_height * 0.5;
+        let [cx, cy] = self.view_center();
         let (mouse_x, mouse_y) = cursor_norm.unwrap_or((0.5, 0.5));
         let frametime = match self.last_time_sec.replace(Some(time_sec)) {
             Some(prev) => (time_sec - prev).clamp(1.0 / 240.0, 0.1),
@@ -6375,30 +7240,27 @@ impl SceneRenderer {
             self.pointer_state
                 .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
         }
-        let mut parallax_position = [0.5, 0.5];
-        let (parallax_dx, parallax_dy) = if self.parallax_enabled {
-            let prev_p = self.parallax_cursor.get();
-            let smooth = if self.parallax_delay <= 1e-3 {
+        let parallax = self.parallax.get();
+        let is_flat = matches!(self.camera_mode, SceneCameraMode::Ortho);
+        let [parallax_x, parallax_y] = if parallax.enabled && is_flat {
+            let smooth = if parallax.delay <= 1e-3 {
                 1.0
             } else {
-                (1.0 - (-frametime / self.parallax_delay).exp()).clamp(0.01, 1.0)
+                (1.0 - (-frametime / parallax.delay).exp()).clamp(0.01, 1.0)
             };
-            let sx = prev_p[0] + (mouse_x - prev_p[0]) * smooth;
-            let sy = prev_p[1] + (mouse_y - prev_p[1]) * smooth;
-            self.parallax_cursor.set([sx, sy]);
-            // World space points up, the cursor's Y points down.
-            parallax_position = [
-                0.5 + (sx - 0.5) * self.parallax_mouse_influence,
-                0.5 + (0.5 - sy) * self.parallax_mouse_influence,
-            ];
-            let gain = self.parallax_amount * self.parallax_mouse_influence * 0.65;
-            (
-                (sx - 0.5) * gain * self.ortho_width,
-                (0.5 - sy) * gain * self.ortho_height,
-            )
+            // World space points up, the cursor's Y points down. A new influence also comes slowly.
+            let target = [mouse_x - 0.5, 0.5 - mouse_y].map(|d| d * parallax.mouse_influence);
+            let before = self.parallax_cursor.get();
+            std::array::from_fn(|axis| before[axis] + (target[axis] - before[axis]) * smooth)
         } else {
-            (0.0, 0.0)
+            [0.0; 2]
         };
+        self.parallax_cursor.set([parallax_x, parallax_y]);
+        let parallax_position = [0.5 + parallax_x, 0.5 + parallax_y];
+        // The layers go the opposite way: what is on the side of the cursor comes into view.
+        let parallax_dx = -parallax_x * parallax.amount * self.ortho_width;
+        let parallax_dy = -parallax_y * parallax.amount * self.ortho_height;
+        self.parallax_shift.set([parallax_dx, parallax_dy]);
 
         let mut persp_cam_frame = None;
         let (vp, eye_position) = match self.camera_mode {
@@ -6414,18 +7276,18 @@ impl SceneRenderer {
                 [cx, cy, 1000.0],
             ),
             SceneCameraMode::Perspective {
-                eye,
-                center,
-                up,
                 fov_deg,
                 near_z,
                 far_z,
             } => {
+                let ScriptCamera {
+                    eye, center, up, ..
+                } = self.static_camera.get();
                 let (act_eye, act_center, act_up) = self
                     .camera_path
                     .as_ref()
                     .map_or((eye, center, up), |path| path.evaluate(time_sec));
-                let eff_fov = (fov_deg / self.zoom).clamp(5.0, 160.0).to_radians();
+                let eff_fov = (fov_deg / self.zoom.get()).clamp(5.0, 160.0).to_radians();
                 let proj = Mat4::perspective_wgpu_rh(eff_fov, view_aspect, near_z, far_z);
                 let view = Mat4::look_at_rh(act_eye, act_center, act_up);
                 persp_cam_frame = Some((proj, act_eye, act_center, act_up));
@@ -6902,12 +7764,22 @@ impl SceneRenderer {
         let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
         if let Some(se_cell) = &self.script_engine {
             let mut se = se_cell.borrow_mut();
+            let camera = ScriptCamera {
+                zoom: self.zoom.get(),
+                ..self.static_camera.get()
+            };
+            if self.static_camera.replace(camera) != camera {
+                se.set_camera(&camera);
+            }
+            self.share_poses(&mut se, time_sec);
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
             let frames = se.timeline_frames();
             if !frames.is_empty() {
                 self.step_layer_timelines(time_sec, Some(&frames));
                 self.timeline_frames.replace(frames);
             }
+            self.share_animated_values(&mut se);
+            self.share_text_sizes(&mut se);
             self.step_layer_scripts(gpu, &mut se, time_sec);
         }
         self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
@@ -6968,7 +7840,7 @@ impl SceneRenderer {
             ImagePass {
                 layer: &'a PreparedLayer,
                 pass: &'a CompiledPass,
-                tinted: bool,
+                input: PassInput,
                 fs_page: usize,
             },
             DynamicImage {
@@ -7054,10 +7926,10 @@ impl SceneRenderer {
                     SceneOutputDraw::ImagePass {
                         layer,
                         pass,
-                        tinted,
+                        input,
                         fs_page,
                     } => {
-                        let [vs_bg, fs_bg] = pass.bind_groups(tinted, fs_page);
+                        let [vs_bg, fs_bg] = pass.bind_groups(input, fs_page);
                         rpass.set_pipeline(&pass.pipeline);
                         rpass.set_bind_group(0, vs_bg, &[]);
                         rpass.set_bind_group(1, fs_bg, &[]);
@@ -7937,13 +8809,14 @@ impl SceneRenderer {
                     }
 
                     let active_fs_page = if pass_idx == 0 { ss_page } else { 0 };
-                    let [active_vs_bg, active_fs_bg] = cpass.bind_groups(tinted, active_fs_page);
+                    let input = layer.input_of(cpass, tinted);
+                    let [active_vs_bg, active_fs_bg] = cpass.bind_groups(input, active_fs_page);
                     match &cpass.target {
                         PassTarget::SceneOutput => {
                             pending_draws.push(SceneOutputDraw::ImagePass {
                                 layer,
                                 pass: cpass,
-                                tinted,
+                                input,
                                 fs_page: active_fs_page,
                             });
                         }
@@ -8673,7 +9546,9 @@ struct LoadStats {
 fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
     let check = |dv: Option<&DynamicValue>| -> bool {
         dv.and_then(DynamicValue::script_binding)
-            .is_some_and(|(src, _)| src.contains("getLayer") || src.contains("applyUserProperties"))
+            .is_some_and(|(source, _)| {
+                script_mentions(source, "getLayer") || source.contains("applyUserProperties")
+            })
     };
     doc.objects.iter().any(|o| {
         check(o.visible.as_ref())
@@ -8722,13 +9597,19 @@ fn any_script(objects: &[SceneObject], test: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// Whether a script assigns a value to `property`, written with its dot.
+/// Whether a script may use `name`. If it hides the names it uses, it may.
+fn script_mentions(source: &str, name: &str) -> bool {
+    source.contains(name) || is_obfuscated(source)
+}
+
+/// Whether a script may assign a value to `property`, written with its dot.
 fn script_assigns(source: &str, property: &str) -> bool {
-    source.split(property).skip(1).any(|rest| {
+    let assigns = source.split(property).skip(1).any(|rest| {
         let rest = rest.trim_start();
         let rest = rest.strip_prefix(['+', '-', '*', '/']).unwrap_or(rest);
         rest.starts_with('=') && !rest.starts_with("==")
-    })
+    });
+    assigns || is_obfuscated(source)
 }
 
 /// Returns `true` when `obj.visible` can change at runtime via a SceneScript or timeline animation.
@@ -9066,6 +9947,7 @@ fn keep_changes_of_new_layers(
 fn apply_layer_mutations(
     nodes: &[SceneNode],
     dynamic_nodes: &mut [DynamicSceneNode],
+    cursor_targets: &[CursorTarget],
     changes: &HashMap<String, ScriptLayerChanges>,
 ) {
     if changes.is_empty() {
@@ -9164,6 +10046,23 @@ fn apply_layer_mutations(
             if let (Some(frame), Some(ss)) = (c.tex_frame, &layer.spritesheet) {
                 ss.frame_override.set(Some(frame));
             }
+            if let Some(effects) = &c.effects {
+                for switched in &layer.switched_effects {
+                    if let Some(shown) = effects.get(switched.index) {
+                        switched.shown.set(*shown);
+                    }
+                }
+            }
+        }
+        if let (Some(animations), Some(rig)) = (&c.animations, node.puppet_rig()) {
+            rig.set_animations(animations.clone());
+        }
+    }
+
+    for target in cursor_targets {
+        let changes = changes.get(nodes[target.node].common().name);
+        if let Some(is_solid) = changes.and_then(|c| c.solid) {
+            target.is_solid.set(is_solid);
         }
     }
 }
@@ -9177,6 +10076,7 @@ fn ensure_script_engine<'a>(
     if e.is_none() {
         match SceneScriptEngine::new(canvas_size, user_props) {
             Ok(mut se) => {
+                se.hold_scripts();
                 // Pre-register every named scene object so `thisScene.getLayer(name)` works
                 // during both `init()` and `update()` regardless of layer z-order.
                 let names: HashMap<u64, &str> = all_objects
@@ -9244,6 +10144,16 @@ fn ensure_script_engine<'a>(
                         text,
                         tex_frame: None,
                         alignment: obj.alignment.clone(),
+                        solid: obj.solid.unwrap_or(true),
+                        effects: Some(
+                            obj.effects
+                                .iter()
+                                .map(|effect| {
+                                    let name = effect.name.clone().unwrap_or_default();
+                                    (name, effect_is_shown(effect, user_props))
+                                })
+                                .collect(),
+                        ),
                     };
                     let parent = obj.parent.and_then(|id| names.get(&id).copied());
                     se.register_layer_snapshot(&info, parent);
@@ -9277,6 +10187,78 @@ fn layer_target<'a>(obj: &'a SceneObject, property: &'a str) -> ScriptTarget<'a>
         property,
         effect: None,
     }
+}
+
+/// Node of an object that draws nothing but has scripts or timelines to run.
+#[allow(clippy::too_many_arguments)]
+fn build_script_controller(
+    engine: &mut Option<SceneScriptEngine>,
+    canvas_size: (u32, u32),
+    user_props: &BTreeMap<String, Value>,
+    all_objects: &[SceneObject],
+    obj: &SceneObject,
+    initial_visible: bool,
+    scripted_timelines: &ScriptedTimelines,
+    stats: &mut LoadStats,
+) -> SceneNode {
+    let vector = |value: &Option<DynamicValue>, default: f32| {
+        let value = value.as_ref().and_then(|d| dynamic_to_vec3(d, user_props));
+        value.unwrap_or([default; 3])
+    };
+    let origin = match &obj.origin {
+        None if obj.image.is_some() => {
+            default_object_origin(obj, canvas_size.0 as f32, canvas_size.1 as f32)
+        }
+        origin => vector(origin, 0.0),
+    };
+    let scale = vector(&obj.scale, 1.0);
+    let angles = vector(&obj.angles, 0.0);
+    let color = vector(&obj.color, 1.0);
+    let alpha = obj
+        .alpha
+        .as_ref()
+        .and_then(|d| dynamic_to_f32(d, user_props))
+        .unwrap_or(1.0);
+    let timelines = LayerTimelines::from_object(
+        obj,
+        &obj.name,
+        scripted_timelines,
+        initial_visible,
+        origin,
+        scale,
+        angles,
+        color,
+        alpha,
+    );
+    let scripts = compile_layer_scripts(
+        engine,
+        canvas_size,
+        user_props,
+        all_objects,
+        obj,
+        initial_visible,
+        origin,
+        scale,
+        angles,
+        color,
+        alpha,
+        "",
+        None,
+        stats,
+    );
+    SceneNode::ScriptController(Box::new(PreparedScriptController {
+        name: obj.name.clone(),
+        parent_transform: Cell::new(Mat4::identity()),
+        parallax_depth: parallax_depth_of(obj),
+        visible: Visibility::new(initial_visible),
+        origin: Cell::new(origin),
+        scale: Cell::new(scale),
+        angles: Cell::new(angles),
+        color: Cell::new(color),
+        alpha: Cell::new(alpha),
+        timelines,
+        scripts,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9313,6 +10295,7 @@ fn compile_layer_scripts(
         text: initial_text.to_string(),
         tex_frame: None,
         alignment: obj.alignment.clone(),
+        ..Default::default()
     };
 
     if let Some((src, sp)) = obj.visible.as_ref().and_then(DynamicValue::script_binding)
@@ -9555,12 +10538,36 @@ fn compile_layer_scripts(
         }
     }
 
+    let hidden_effects = obj
+        .effects
+        .iter()
+        .filter(|e| !effect_is_used(e, user_props));
+    for pass in hidden_effects.flat_map(|effect| &effect.passes) {
+        for (key, raw) in &pass.constantshadervalues {
+            if raw.get("script").is_some()
+                && let Some(se) = ensure_script_engine(engine, canvas_size, user_props, all_objects)
+            {
+                out.hidden_constants.extend(ScriptedConstant::compile(
+                    se,
+                    &obj.name,
+                    &obj.name,
+                    key,
+                    raw,
+                    Some(&resolve_maybe_dynamic(raw, user_props)),
+                    user_props,
+                    &layer_info,
+                    stats,
+                ));
+            }
+        }
+    }
     out
 }
 
 impl SwitchedEffect {
-    /// Compiles the script that decides whether `effect` is visible.
-    fn compile(
+    /// Compiles the script that decides whether `effect` is visible, if it has one. `None` if no
+    /// script can change that.
+    fn new(
         se: &mut SceneScriptEngine,
         effect: &SceneEffect,
         layer_name: &str,
@@ -9568,48 +10575,80 @@ impl SwitchedEffect {
         user_props: &BTreeMap<String, Value>,
         stats: &mut LoadStats,
     ) -> Option<Self> {
-        let visible = effect.visible.as_ref()?;
-        let (source, script_properties) = visible.script_binding()?;
-        let shown = dynamic_to_bool(visible, user_props).unwrap_or(true);
-        let scripted = se.add_effect(shown);
-        let owner = effect_owner(&layer_info.name, effect, 0);
-        let target = ScriptTarget {
-            owner: &owner,
-            property: "visible",
-            effect: Some(scripted),
+        let shown = effect_is_shown(effect, user_props);
+        let mut compile = |source, script_properties| {
+            let scripted = se.add_effect(&layer_info.name, effect.index, shown);
+            let owner = effect_owner(&layer_info.name, effect, 0);
+            let target = ScriptTarget {
+                owner: &owner,
+                property: "visible",
+                effect: Some(scripted),
+            };
+            let compiled = se.compile_property_of(
+                target,
+                &format!("{layer_name}.{}.visible", effect.file),
+                source,
+                script_properties,
+                user_props,
+                &ScriptValue::Bool(shown),
+                layer_info,
+            );
+            match compiled {
+                Ok((script, _)) => {
+                    stats.scripts_loaded += 1;
+                    Some((script, scripted))
+                }
+                Err(err) => {
+                    tracing::warn!("{err}");
+                    None
+                }
+            }
         };
-        match se.compile_property_of(
-            target,
-            &format!("{layer_name}.{}.visible", effect.file),
-            source,
-            script_properties,
-            user_props,
-            &ScriptValue::Bool(shown),
-            layer_info,
-        ) {
-            Ok((script, _)) => {
-                stats.scripts_loaded += 1;
-                Some(Self {
-                    script,
-                    effect: scripted,
-                    shown: Cell::new(shown),
-                })
-            }
-            Err(err) => {
-                tracing::warn!("{err}");
-                None
-            }
+        let binding = effect
+            .visible
+            .as_ref()
+            .and_then(DynamicValue::script_binding);
+        let script = binding.and_then(|(source, properties)| compile(source, properties));
+        (script.is_some() || effect.switched).then(|| Self {
+            script,
+            index: effect.index,
+            shown: Cell::new(shown),
+        })
+    }
+}
+
+/// Whether an effect is shown before any script runs.
+fn effect_is_shown(effect: &SceneEffect, user_props: &BTreeMap<String, Value>) -> bool {
+    let visible = effect.visible.as_ref();
+    visible
+        .and_then(|visible| dynamic_to_bool(visible, user_props))
+        .unwrap_or(true)
+}
+
+/// Numbers the effects of every layer and marks the ones that scripts may show and hide. A script
+/// that hides the names it uses is expected to call them by theirs.
+fn mark_switched_effects(objects: &mut [SceneObject]) {
+    let any_effect = any_script(objects, |source| {
+        source.contains("getEffect") && !is_obfuscated(source)
+    });
+    let named_effects = any_effect || any_script(objects, is_obfuscated);
+    for obj in objects {
+        for (index, effect) in obj.effects.iter_mut().enumerate() {
+            let has_name = effect.name.as_ref().is_some_and(|name| !name.is_empty());
+            effect.index = index;
+            effect.switched = any_effect || (named_effects && has_name);
         }
     }
 }
 
 /// Whether an effect is drawn, now or when a script shows it.
 fn effect_is_used(effect: &SceneEffect, user_props: &BTreeMap<String, Value>) -> bool {
+    let is_scripted = effect
+        .visible
+        .as_ref()
+        .is_some_and(DynamicValue::has_script);
     !effect.file.is_empty()
-        && effect
-            .visible
-            .as_ref()
-            .is_none_or(|v| v.has_script() || dynamic_to_bool(v, user_props).unwrap_or(true))
+        && (is_scripted || effect.switched || effect_is_shown(effect, user_props))
 }
 
 /// Draws the image of a layer to `target` as it is. `blending` is that of the layer when the target
@@ -9730,6 +10769,45 @@ impl LoadStats {
     }
 }
 
+/// Lets the passes of an effect read the image of the layer by themselves while the `effects_before`
+/// it, which scripts can hide, are hidden. Nothing has to hand that image on to them then.
+fn read_untouched_image(
+    device: &wgpu::Device,
+    passes_before: &mut [CompiledPass],
+    passes: &mut [CompiledPass],
+    effects_before: usize,
+    input: &Arc<GpuTexture>,
+    untouched: &Arc<GpuTexture>,
+    fallback_white: &Arc<GpuTexture>,
+) {
+    let is = |texture: &Arc<GpuTexture>, other| Arc::ptr_eq(texture, other);
+    // A pass cannot read what it draws to, and copies are always made from the usual input.
+    let needs_input = passes.iter().any(|pass| {
+        matches!(&pass.target, PassTarget::Offscreen(target) if is(target, untouched))
+            || pass.pre_copies.iter().any(|(from, _)| is(from, input))
+    });
+    if needs_input {
+        return;
+    }
+    for pass in passes {
+        let bound = pass.bind_replacing(device, &pass.textures, input, untouched, fallback_white);
+        pass.untouched = Some(UntouchedInput {
+            effects_before,
+            bound,
+            is_copy: false,
+        });
+    }
+    let last = passes_before.last_mut();
+    if let Some(copy) = last.filter(|pass| pass.switch.is_some_and(|switch| !switch.when_shown)) {
+        let input = copy.untouched.get_or_insert(UntouchedInput {
+            effects_before: effects_before - 1,
+            bound: None,
+            is_copy: true,
+        });
+        input.is_copy = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_layer_effect_passes(
     gpu: &GpuContext,
@@ -9792,6 +10870,8 @@ fn build_layer_effect_passes(
     // - Multi-effect fullscreen compose layers (`parsed_effects.len() >= 2`) sample `scene_rt` -> `ping_a`
     //   in effect 0, then switch `prev_rt` to `ping_a` before the final effect writes back to `scene_rt`!
     let mut all_passes: Vec<CompiledPass> = Vec::new();
+    // Whether scripts can hide every effect so far.
+    let mut all_switched = true;
     let (mut prev_rt, mut next_rt, used_direct_input) = if let Some(base_tex) = direct_base_tex {
         (Arc::clone(base_tex), Arc::clone(ping_a), true)
     } else if is_compose
@@ -9803,6 +10883,7 @@ fn build_layer_effect_passes(
         (Arc::clone(ping_a), Arc::clone(ping_b), false)
     };
     let spare_rt = Arc::clone(ping_b);
+    let untouched_image = Arc::clone(&prev_rt);
     let mut first_direct_swap = used_direct_input;
     let total_effects = parsed_effects.len();
 
@@ -9870,7 +10951,7 @@ fn build_layer_effect_passes(
                     &format!("rt-persist-{}-{}", layer_name, fbo.name),
                 ))
             } else {
-                rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx)
+                rt_pool.get_or_alloc(gpu, (fw, fh), 2 + fbo_idx)
             };
             fbo_map.insert(fbo.name.clone(), rt);
         }
@@ -10227,12 +11308,7 @@ fn build_layer_effect_passes(
             {
                 let mut snap = None;
                 for slot in 0..32usize {
-                    let cand = rt_pool.get_or_alloc(
-                        gpu,
-                        target_rt.texture_size.0,
-                        target_rt.texture_size.1,
-                        slot,
-                    );
+                    let cand = rt_pool.get_or_alloc(gpu, TargetSize::of(&target_rt), slot);
                     if !Arc::ptr_eq(&cand, &target_rt)
                         && !resolved_textures.iter().any(|t| Arc::ptr_eq(t, &cand))
                     {
@@ -10297,15 +11373,17 @@ fn build_layer_effect_passes(
             stats.effects_loaded += 1;
             stats.effect_passes_compiled += effect_compiled_passes.len();
             stats.we_shaders_compiled += effect_compiled_passes.len();
-            if scene_eff
+            let has_script = scene_eff
                 .visible
                 .as_ref()
-                .is_some_and(DynamicValue::has_script)
+                .is_some_and(DynamicValue::has_script);
+            let effects_before = switched_effects.len();
+            let previous_input = Arc::clone(&effect_input);
+            if (has_script || scene_eff.switched)
                 && let Some(se) =
                     ensure_script_engine(script_engine, canvas_size, user_props, all_objects)
-                && let Some(switched) = SwitchedEffect::compile(
-                    se, scene_eff, layer_name, layer_info, user_props, stats,
-                )
+                && let Some(switched) =
+                    SwitchedEffect::new(se, scene_eff, layer_name, layer_info, user_props, stats)
             {
                 let effect = switched_effects.len();
                 switched_effects.push(switched);
@@ -10358,6 +11436,18 @@ fn build_layer_effect_passes(
                     effect_compiled_passes.push(pass);
                 }
             }
+            if all_switched && effects_before > 0 {
+                read_untouched_image(
+                    gpu.device(),
+                    &mut all_passes,
+                    &mut effect_compiled_passes,
+                    effects_before,
+                    &previous_input,
+                    &untouched_image,
+                    fallback_white,
+                );
+            }
+            all_switched &= switched_effects.len() > effects_before;
             all_passes.append(&mut effect_compiled_passes);
             if effect_wrote_ping_pong {
                 if first_direct_swap {
@@ -10998,6 +12088,7 @@ fn build_compiled_pass(
         switch: None,
         tinted: None,
         only_tinted: false,
+        untouched: None,
     })
 }
 
@@ -11062,6 +12153,7 @@ fn create_shadow_map_pass(
         texture_size: (atlas_dim, atlas_dim),
         image_size: (atlas_dim, atlas_dim),
         natural_size: (atlas_dim, atlas_dim),
+        shader_size: None,
         flags: 0,
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
@@ -11234,6 +12326,7 @@ fn create_ssao_pass(
             texture_size: (w, h),
             image_size: (w, h),
             natural_size: (w, h),
+            shader_size: None,
             flags: 0,
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
@@ -11846,7 +12939,7 @@ fn insert_composite_sources(
         /// Prepares every layer `obj` samples and rewrites its texture slots.
         fn link(&mut self, obj: &mut SceneObject, own_id: Option<u64>) {
             for effect in &mut obj.effects {
-                if !self.is_active(effect.visible.as_ref()) {
+                if !effect_is_used(effect, self.user_props) {
                     continue;
                 }
                 for texture in effect.passes.iter_mut().flat_map(|p| p.textures.iter_mut()) {
@@ -12289,6 +13382,21 @@ fn vert_uses_mvp_in_main(vert_src: &str) -> bool {
     };
     let body = &vert_src[main_idx..];
     body.contains("g_ModelViewProjectionMatrix") || body.contains("M_MVP")
+}
+
+/// Whether a layer that could draw something is only there to hold others: a composition layer, or a
+/// `"solid": true` folder without an image or a size, that has no effects to show.
+fn is_empty_group(obj: &SceneObject, user_props: &BTreeMap<String, Value>) -> bool {
+    let is_folder = obj.solid == Some(true)
+        && obj.kind() == SceneObjectKind::ImageOrModel
+        && obj.image.is_none()
+        && obj.sprite.is_none()
+        && obj.size.is_none();
+    (is_folder || is_compose_object(obj))
+        && !obj
+            .effects
+            .iter()
+            .any(|effect| effect_is_used(effect, user_props))
 }
 
 fn is_compose_object(obj: &SceneObject) -> bool {
@@ -13099,6 +14207,21 @@ fn resolve_layer_size(
 }
 
 /// Center of a quad placed by `alignment`, as a fraction of its size.
+/// Left, right, bottom and top of a layer in its own units, if the cursor can be over it.
+fn layer_bounds(node: &SceneNode, obj: &SceneObject, canvas: (u32, u32)) -> Option<[f32; 4]> {
+    let size = match (obj.kind(), node) {
+        (SceneObjectKind::ImageOrModel, SceneNode::Image(layer)) => layer.quad.0,
+        (SceneObjectKind::ImageOrModel | SceneObjectKind::Text, _) => obj
+            .size
+            .as_deref()
+            .and_then(parse_vec2_str)
+            .unwrap_or([canvas.0 as f32, canvas.1 as f32]),
+        _ => return None,
+    };
+    let (left, right, bottom, top) = aligned_bounds(size[0], size[1], obj.alignment.as_deref());
+    Some([left, right, bottom, top])
+}
+
 fn alignment_pivot(alignment: Option<&str>) -> [f32; 2] {
     let (x0, x1, y0, y1) = aligned_bounds(1.0, 1.0, alignment);
     [(x0 + x1) * 0.5, (y0 + y1) * 0.5]
@@ -13281,6 +14404,9 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
+/// Smallest zoom of a scene, so that the view keeps a size.
+const MIN_ZOOM: f32 = 0.01;
+
 /// How many levels of parents a layer can have.
 const MAX_PARENTS: usize = 16;
 
@@ -13317,7 +14443,8 @@ fn is_group_hidden_for_good(
             let name = group.name.split(LAYER_KEY_SEPARATOR).next().unwrap_or("");
             let named = !name.is_empty()
                 && any_script(objects, |source| {
-                    source.contains(&format!("'{name}'")) || source.contains(&format!("\"{name}\""))
+                    script_mentions(source, &format!("'{name}'"))
+                        || source.contains(&format!("\"{name}\""))
                 });
             if !named {
                 return true;
@@ -13360,6 +14487,7 @@ fn compile_sound_volume_script(
         text: String::new(),
         tex_frame: None,
         alignment: None,
+        ..Default::default()
     };
     match se.compile_property(
         &format!("{}.volume", obj.name),
@@ -13410,6 +14538,67 @@ fn obj_can_be_shown(
         .all(|obj| obj_is_visible(obj, user_props) || obj_can_become_visible(obj))
 }
 
+/// Where a layer is drawn in the scene, unless it covers the screen. `parallax` is how far it moves
+/// layers of depth 1.
+fn node_matrix(node: &SceneNode, [parallax_x, parallax_y]: [f32; 2]) -> Mat4 {
+    let layer = node.common();
+    let (parent, depth, shift) = match node {
+        SceneNode::Image(l) => (
+            l.parent_transform.get(),
+            l.parallax_depth,
+            l.alignment_shift.get(),
+        ),
+        SceneNode::Text(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
+        SceneNode::Model3D(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+        SceneNode::Particle(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+        SceneNode::ScriptController(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
+    };
+    let ([x, y, z], [ax, ay, az]) = (layer.origin.get(), layer.angles.get());
+    // Flat layers can have no depth, which would leave nothing to invert.
+    let [sx, sy, sz] = layer.scale.get();
+    let sz = if sz == 0.0 { 1.0 } else { sz };
+    let steps = [
+        Mat4::translate(x + parallax_x * depth[0], y + parallax_y * depth[1], z),
+        Mat4::rotate_euler_xyz(ax, ay, az),
+        Mat4::scale(sx, sy, sz),
+        Mat4::translate(shift[0], shift[1], 0.0),
+    ];
+    steps.into_iter().fold(parent, Mat4::mul)
+}
+
+/// Where the bones of a layer with a puppet are at `time_sec`. `place` is where the layer is.
+fn script_pose(node: &SceneNode, place: Mat4, time_sec: f32) -> Option<ScriptPose<'_>> {
+    let rig = node.puppet_rig()?;
+    let layer = node.common();
+    let mut blends = vec![None; rig.layer_source_indices().len()];
+    for (index, blend) in &layer.scripts.puppet_blends {
+        if let Some(slot) = blends.get_mut(*index) {
+            *slot = Some(blend.current.get());
+        }
+    }
+    Some(ScriptPose {
+        layer: layer.name,
+        place: place.0,
+        bones: rig.bone_transforms(time_sec, &blends),
+    })
+}
+
+/// Numbers of the layers with the given unique names.
+fn find_layers(nodes: &[SceneNode], names: &[String]) -> Vec<usize> {
+    let find = |name: &String| nodes.iter().position(|node| node.common().name == name);
+    names.iter().filter_map(find).collect()
+}
+
+/// How much the parallax moves a layer. One that is attached to another only moves with it.
+fn parallax_depth_of(obj: &SceneObject) -> [f32; 2] {
+    let depth = obj.parallax_depth_camel.as_deref();
+    depth
+        .or(obj.parallax_depth.as_deref())
+        .filter(|_| obj.parent.is_none())
+        .and_then(parse_vec2_str)
+        .unwrap_or_default()
+}
+
 /// Default `origin` when `"origin"` is omitted in `scene.json`.
 ///
 /// Unparented layers default to the orthographic canvas center, whereas child layers
@@ -13420,6 +14609,15 @@ fn default_object_origin(obj: &SceneObject, ortho_w: f32, ortho_h: f32) -> [f32;
     } else {
         [ortho_w * 0.5, ortho_h * 0.5, 0.0]
     }
+}
+
+/// Length in the scene of a unit of a layer, along the axis that is enlarged the most.
+fn unit_length(parent: &Mat4, scale: [f32; 3]) -> f32 {
+    let along = |axis: usize| {
+        let [x, y, z] = std::array::from_fn(|row| parent.0[axis * 4 + row]);
+        (x * x + y * y + z * z).sqrt() * scale[axis].abs()
+    };
+    along(0).max(along(1))
 }
 
 fn compute_parent_transform(
@@ -14340,6 +15538,100 @@ void main() {
             "expected right side empty at t=1, got R={}",
             frame_t1[px_right_t0]
         );
+    }
+
+    #[test]
+    fn a_layer_follows_a_bone_until_a_timeline_reaches_an_event() {
+        // Workshop 3230719120: the images on a helmet follow the head, and the first ones give way to
+        // the next when their timeline ends.
+        let gpu = headless_gpu();
+        let place = |x: f32| frame_pkg::MdlBoneKeyframe {
+            position: [x, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        };
+        let corner = frame_pkg::MdlVertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [0.0; 2],
+            tex_coord_extra: [0.0; 2],
+            blend_indices: [0; 4],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let rest = Mat4::translate(12.0, 0.0, 0.0).0;
+        let puppet = frame_pkg::build_synthetic_puppet_mdl(
+            "materials/head.json",
+            &[corner; 3],
+            &[0, 1, 2],
+            &[(-1, rest, rest)],
+            &[frame_pkg::SyntheticMdlAnimation {
+                id: 77,
+                name: "Slide",
+                mode: "single",
+                fps: 1.0,
+                frame_count: 1,
+                bone_tracks: vec![vec![place(12.0), place(-12.0)]],
+            }],
+        );
+        let follow = "let offset;
+            export function update(value) {
+                const bone = thisScene.getLayer('Head').getBoneTransform(0).translation();
+                offset = offset || value.subtract(bone);
+                return offset.add(bone); }";
+        let vanish = "export function animationEvent(event) {
+                if (event.name === 'end') thisLayer.visible = false; }";
+        let scene = serde_json::json!({
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0",
+            },
+            "objects": [
+                {
+                    "id": 1, "name": "Head", "image": "models/head.json", "origin": "32 32 0",
+                    "size": "64 64", "animationlayers": [{ "animation": 77 }],
+                },
+                {
+                    "id": 2, "name": "Mask", "image": "models/mask.json", "size": "4 4",
+                    "origin": { "script": follow, "value": "44 40 0" },
+                    "angles": {
+                        "script": vanish, "value": "0 0 0",
+                        "animation": {
+                            "c0": [{ "frame": 0, "value": 0 }, { "frame": 10, "value": 0 }],
+                            "options": {
+                                "events": [{ "frame": 10, "name": "end" }],
+                                "fps": 10, "length": 10, "mode": "single",
+                            },
+                        },
+                    },
+                },
+            ],
+        })
+        .to_string();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene.as_bytes()),
+                (
+                    "models/head.json",
+                    br#"{"material":"materials/head.json","puppet":"models/head_puppet.mdl"}"#,
+                ),
+                ("models/head_puppet.mdl", &puppet),
+                ("models/mask.json", br#"{"material":"materials/head.json"}"#),
+                (
+                    "materials/head.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["head"]}]}"#,
+                ),
+                ("materials/head.tex", &white),
+            ],
+        );
+        let mask_at = |time: f32| {
+            renderer.render_to_rgba(&gpu, 64, 64, time, None).unwrap();
+            renderer.layer_places().remove(1)
+        };
+        assert_eq!(mask_at(0.0), ("Mask".to_string(), true, [44.0, 40.0, 0.0]));
+        assert_eq!(mask_at(0.5), ("Mask".to_string(), true, [32.0, 40.0, 0.0]));
+        assert_eq!(mask_at(1.0), ("Mask".to_string(), false, [20.0, 40.0, 0.0]));
     }
 
     #[test]
@@ -16016,6 +17308,656 @@ void main() {
         play(&mut renderer, None);
         let stopped = center(&renderer, 8.0);
         assert!(is_near(stopped, [51, 128, 255]), "{stopped:?}");
+    }
+
+    #[test]
+    fn the_zoom_of_a_scene_follows_its_timeline_script_and_option() {
+        // Workshop 2887099508 opens at 3x and shows the whole scene 15 seconds later.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let timeline = r#"{ "animation": {
+            "c0": [{ "frame": 0, "value": 3 }, { "frame": 60, "value": 1 }],
+            "options": { "fps": 30, "length": 60, "mode": "single" } }, "value": 3 }"#;
+        let script = r#"{ "script": "export function update(value) { return 1; }", "value": 3 }"#;
+        let option = r#"{ "user": "zoom", "value": 3 }"#;
+        let camera = r#", { "camera": "default", "name": "", "origin": "16 0 0", "zoom": 2 }"#;
+        let hidden = r#", { "camera": "default", "name": "", "zoom": 3, "visible": false }"#;
+        // Zoom of the scene, other objects, time, and the columns that the 10 unit dot covers.
+        let cases = [
+            ("1", "", 0.0, 27..37),
+            (timeline, "", 0.0, 17..47),
+            (timeline, "", 2.0, 27..37),
+            (script, "", 0.0, 27..37),
+            (option, "", 0.0, 22..42),
+            ("1", camera, 0.0, 0..10),
+            ("1", hidden, 0.0, 27..37),
+        ];
+        for (zoom, objects, time_sec, dot) in cases {
+            let scene = format!(
+                r#"{{ "general": {{ "orthogonalprojection": {{ "width": 64, "height": 64 }},
+                    "clearcolor": "0 0 0", "zoom": {zoom} }},
+                    "objects": [{{ "name": "Dot", "image": "models/bg.json", "origin": "32 32 0",
+                        "size": "10 10" }}{objects}] }}"#
+            );
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+            let assets = SceneAssetSource::from_parts(Some(pkg), None, None)
+                .with_user_property_overrides([("zoom".to_string(), Value::from(2))].into());
+            let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load scene");
+            // Scripts run once the camera is set, so what they do to it shows in the next frame.
+            let draw = || renderer.render_to_rgba(&gpu, 64, 64, time_sec, None);
+            draw().expect("first frame");
+            let rgba = draw().expect("frame");
+            for x in [2, 13, 19, 24, 32, 40, 45, 50] {
+                let expected = if dot.contains(&x) { [255; 3] } else { [0; 3] };
+                let color = color_at(&rgba, x, 32);
+                assert!(
+                    is_near(color, expected),
+                    "{color:?} at {x} for zoom {zoom}{objects} at {time_sec} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_before_the_first_frame_wins_over_what_scripts_started_with() {
+        // The title is empty until something plays, which can be known while the scene loads.
+        let gpu = headless_gpu();
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 } },
+            "objects": [{ "name": "Title", "origin": "32 32 0", "size": "64 32", "text": {
+                "script": "export function init() { return ''; } export function mediaPropertiesChanged(event) { thisLayer.text = event.title; }",
+                "value": "Placeholder" } }]
+        }"#;
+        let mut renderer = load_test_scene(&gpu, &[("scene.json", scene)]);
+        let text = |renderer: &SceneRenderer| match &renderer.nodes[0] {
+            SceneNode::Text(layer) => layer.runtime_text.borrow().clone(),
+            _ => panic!("not a text"),
+        };
+        assert_eq!(text(&renderer).as_deref(), Some(""));
+        let playing = MediaMetadataSnapshot {
+            title: "Song".to_string(),
+            ..Default::default()
+        };
+        renderer.dispatch_media(&gpu, &playing);
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert_eq!(text(&renderer).as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn scripts_run_even_if_what_they_belong_to_is_not_drawn() {
+        // Workshop 2887099508 does nothing until a hidden effect, an empty composition layer and a
+        // sound have run their scripts.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0" },
+            "objects": [
+                { "name": "Dot", "image": "models/bg.json", "origin": "32 32 0", "size": "20 20",
+                  "alpha": { "script": "export function update() { return shared.effect && shared.group && shared.sound ? 1 : 0; }", "value": 1 },
+                  "effects": [{ "file": "effects/none/effect.json", "visible": false, "passes": [{
+                    "constantshadervalues": { "speed": { "value": 1,
+                        "script": "export function init() { shared.effect = true; }" } } }] }] },
+                { "name": "Group", "image": "models/util/composelayer.json", "size": "10 10", "visible": {
+                    "script": "export function init() { shared.group = true; }", "value": true } },
+                { "name": "Music", "sound": ["sounds/none.mp3"], "origin": {
+                    "script": "export function init() { shared.sound = true; }", "value": "0 0 0" } }
+            ]
+        }"#;
+        let files: [(&str, &[u8]); 4] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+        ];
+        let renderer = load_test_scene(&gpu, &files);
+        assert_eq!(renderer.report().scripts_loaded, 4);
+        let rgba = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert!(is_near(color_at(&rgba, 32, 32), [255; 3]));
+    }
+
+    #[test]
+    fn scripts_move_the_camera_unless_a_camera_layer_is_active() {
+        // Workshop 2887099508: a black layer crosses the scene and its script keeps the camera on it,
+        // so it only darkens the view. Without the camera it was a black box over the wallpaper.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let follow = "let start;
+            export function update(value) {
+            const camera = thisScene.getCameraTransforms();
+            start = start || camera.eye.subtract(thisLayer.origin);
+            camera.eye = thisLayer.origin.add(start);
+            thisScene.setCameraTransforms(camera); return value; }";
+        let zoom_in = "export function update(value) {
+            thisScene.setCameraTransforms({ zoom: 2 }); return value; }";
+        let moving = r#"{ "animation": { "relative": true,
+            "c0": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 16 }],
+            "c1": [{ "frame": 0, "value": 0 }], "c2": [{ "frame": 0, "value": 0 }],
+            "options": { "fps": 30, "length": 30, "mode": "single" } }, "value": "5 5 0" }"#;
+        let camera_layer = r#", { "camera": "default", "name": "", "origin": "0 0 0" }"#;
+        // Script, other objects, and the columns that the dot covers at the end.
+        let cases = [
+            (follow, "", 11..21),
+            (zoom_in, "", 22..42),
+            (follow, camera_layer, 27..37),
+            (zoom_in, camera_layer, 27..37),
+        ];
+        for (script, objects, dot) in cases {
+            let script = serde_json::to_string(script).unwrap();
+            let scene = format!(
+                r#"{{ "general": {{ "orthogonalprojection": {{ "width": 64, "height": 64 }},
+                    "clearcolor": "0 0 0" }},
+                    "objects": [{{ "name": "Dot", "image": "models/bg.json", "origin": "32 32 0",
+                        "size": "10 10" }},
+                        {{ "name": "Guide", "image": "models/bg.json", "origin": {moving},
+                        "size": "1 1", "visible": {{ "script": {script}, "value": true }} }}{objects}] }}"#
+            );
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let renderer = load_test_scene(&gpu, &files);
+            // The camera starts wherever the layer is, so a half played opening would leave it aside.
+            assert_eq!(renderer.resume_time(0.5), 0.0);
+            assert_eq!(renderer.resume_time(1.5), 1.5);
+            let mut rgba = Vec::new();
+            for time_sec in [0.0, 1.0, 1.1, 1.2] {
+                rgba = renderer
+                    .render_to_rgba(&gpu, 64, 64, time_sec, None)
+                    .expect("frame");
+            }
+            for x in [2, 13, 19, 24, 32, 40, 45, 60] {
+                let expected = if dot.contains(&x) { [255; 3] } else { [0; 3] };
+                let color = color_at(&rgba, x, 32);
+                assert!(
+                    is_near(color, expected),
+                    "{color:?} at {x} for {script}{objects}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_reach_the_layers_under_the_cursor() {
+        let gpu = headless_gpu();
+        let script = "const add = (what) => { shared.log += thisLayer.name + '.' + what + ' '; };
+            export function init() { shared.log = ''; }
+            export function cursorEnter() { add('enter'); }
+            export function cursorLeave() { add('leave'); }
+            export function cursorDown() { add('down'); }
+            export function cursorMove() { add('move'); }
+            export function cursorUp() { add('up'); }
+            export function cursorClick(event) { add('click at ' + event.localPosition.x); }";
+        let listen = serde_json::json!({ "script": script, "value": "1 1 1" });
+        let layer = |name: &str, origin: &str, size: &str| {
+            serde_json::json!({
+                "name": name, "origin": origin, "size": size, "image": "models/bg.json",
+                "color": listen,
+            })
+        };
+        let mut back = layer("Back", "32 32 0", "64 64");
+        back["id"] = 1.into();
+        // Twice as big and turned a quarter: it covers from (36, 24) to (44, 56).
+        let mut holder = layer("Holder", "40 40 0", "0 0");
+        holder["id"] = 2.into();
+        holder["scale"] = "2 2 1".into();
+        holder["angles"] = "0 0 1.5707963".into();
+        holder["color"] = "1 1 1".into();
+        let mut button = layer("Button", "0 0 0", "16 4");
+        button["parent"] = 2.into();
+        button["visible"] = false.into();
+        let mut guard = layer("Guard", "8 32 0", "16 64");
+        guard["disablepropagation"] = true.into();
+        guard["color"] = "1 1 1".into();
+        let mut off = layer("Off", "32 32 0", "64 64");
+        off["solid"] = false.into();
+        let scene = serde_json::json!({
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 } },
+            "objects": [back, holder, button, guard, off],
+        });
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene.to_string().as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test"}]}"#,
+                ),
+            ],
+        );
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let mut seen = 0;
+        let mut log = || {
+            let log = renderer.shared_values()["log"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let new = log[seen..].trim().to_string();
+            seen = log.len();
+            new
+        };
+        let (on_button, beside, on_guard) = ((0.6, 0.2), (0.8, 0.2), (0.1, 0.5));
+        renderer.dispatch_cursor_move(on_button.0, on_button.1);
+        assert_eq!(log(), "Button.enter Back.enter Button.move Back.move");
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        // The same press, noticed again.
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        assert_eq!(log(), "Button.down Back.down");
+        renderer.dispatch_cursor_up(on_button.0, on_button.1);
+        let released = log();
+        let at = released
+            .strip_prefix("Button.up Back.up Button.click at ")
+            .unwrap();
+        let (across, rest) = at.split_once(' ').unwrap();
+        assert!((across.parse::<f32>().unwrap() - 13.6).abs() < 0.01, "{at}");
+        assert!(rest.starts_with("Back.click at 38.4"), "{at}");
+
+        // Pressed on the button and released beside it: only the background is clicked.
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        log();
+        renderer.dispatch_cursor_move(beside.0, beside.1);
+        assert_eq!(log(), "Button.move Back.move");
+        renderer.dispatch_cursor_up(beside.0, beside.1);
+        let released = log();
+        assert!(
+            released.starts_with("Back.up Button.up Back.click"),
+            "{released}"
+        );
+        assert!(released.ends_with("Button.leave"), "{released}");
+
+        // Nothing below the guard is clicked, but the cursor is still over it.
+        renderer.dispatch_cursor_down(on_guard.0, on_guard.1);
+        renderer.release_cursor();
+        assert_eq!(log(), "");
+        renderer.follow_cursor(None);
+        assert_eq!(log(), "Back.leave");
+        assert_eq!(renderer.layers_under(0.6, 0.9), ["Back"]);
+    }
+
+    #[test]
+    fn scripts_know_the_size_of_the_text_that_is_shown() {
+        // A media player draws a box as wide as the title of the song.
+        let gpu = headless_gpu();
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 400, "height": 64 } },
+            "objects": [
+                { "name": "Title", "origin": "200 32 0", "size": "300 20", "pointsize": 6,
+                  "font": "systemfont_arial", "text": { "value": "Song",
+                    "script": "export function update() { return engine.runtime < 1 ? 'iiii' : 'iiiiiiiiiiii'; }" } },
+                { "name": "Box", "image": "models/bg.json", "origin": "200 32 0", "size": "10 10", "scale": {
+                    "script": "export function update() { shared.width = thisScene.getLayer('Title').size.x; }",
+                    "value": "1 1 1" } }
+            ]
+        }"#;
+        let files: [(&str, &[u8]); 3] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test"}]}"#,
+            ),
+        ];
+        let renderer = load_test_scene(&gpu, &files);
+        let width_at = |time: f32| {
+            renderer.render_to_rgba(&gpu, 400, 64, time, None).unwrap();
+            renderer.shared_values()["width"].as_f64().unwrap()
+        };
+        width_at(0.0);
+        let short = width_at(0.1);
+        width_at(2.0);
+        let long = width_at(2.1);
+        assert!((10.0..60.0).contains(&short), "{short}");
+        assert!((2.8..3.2).contains(&(long / short)), "{short} {long}");
+    }
+
+    #[test]
+    fn scripts_show_the_effects_of_other_layers() {
+        // Workshop 2887099508 blushes when the cursor comes near.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let script = "export function update() {
+            const time = engine.runtime;
+            const face = thisScene.getLayer('Face');
+            face.getEffect('Red').visible = time === 1 || time === 3;
+            face.getEffect('Green').visible = time === 2 || time === 3;
+            face.getEffect(2).visible = time !== 4;
+            return 0; }";
+        let effect = |name: &str, visible: bool| {
+            serde_json::json!({
+                "file": format!("effects/{name}/effect.json"), "name": name, "visible": visible,
+                "passes": [{}],
+            })
+        };
+        let scene = serde_json::json!({
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0",
+            },
+            "objects": [
+                {
+                    "name": "Face", "image": "models/bg.json", "origin": "32 32 0", "size": "20 20",
+                    "effects": [effect("Red", false), effect("Green", false), effect("Blue", true)],
+                },
+                {
+                    "name": "Mouse", "image": "models/bg.json", "origin": "8 8 0", "size": "2 2",
+                    "alpha": { "script": script, "value": 0 },
+                },
+            ],
+        })
+        .to_string();
+        let vert = b"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+";
+        // Each effect takes away half of its color.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, color) in [
+            ("Red", "0.5, 1.0, 1.0"),
+            ("Green", "1.0, 0.5, 1.0"),
+            ("Blue", "1.0, 1.0, 0.5"),
+        ] {
+            let frag = format!(
+                "uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {{
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4({color}, 1.0);
+}}
+"
+            );
+            let effect = format!(r#"{{"passes":[{{"material":"materials/{name}.json"}}]}}"#);
+            let material = format!(r#"{{"passes":[{{"shader":"effects/{name}"}}]}}"#);
+            files.push((format!("effects/{name}/effect.json"), effect.into()));
+            files.push((format!("materials/{name}.json"), material.into()));
+            files.push((format!("shaders/effects/{name}.vert"), vert.to_vec()));
+            files.push((format!("shaders/effects/{name}.frag"), frag.into()));
+        }
+        let mut all_files: Vec<(&str, &[u8])> = vec![
+            ("scene.json", scene.as_bytes()),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+        ];
+        all_files.extend(
+            files
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), &bytes[..])),
+        );
+        let renderer = load_test_scene(&gpu, &all_files);
+        assert_eq!(renderer.report().effects_loaded, 3);
+        let passes_drawn = || {
+            let SceneNode::Image(face) = &renderer.nodes[0] else {
+                panic!("an image layer");
+            };
+            face.passes
+                .iter()
+                .filter(|pass| face.runs(pass, false))
+                .count()
+        };
+        // Hidden effects at the start of the chain cost nothing.
+        for (time, face, passes) in [
+            (0.0, [255, 255, 128], 1),
+            (1.0, [128, 255, 128], 3),
+            (2.0, [255, 128, 128], 2),
+            (3.0, [128, 128, 128], 3),
+            (4.0, [255, 255, 255], 1),
+            (5.0, [255, 255, 128], 1),
+        ] {
+            let rgba = renderer.render_to_rgba(&gpu, 64, 64, time, None).unwrap();
+            let shown = color_at(&rgba, 32, 32);
+            assert!(is_near(shown, face), "{shown:?} at {time}");
+            assert_eq!(passes_drawn(), passes, "at {time}");
+        }
+    }
+
+    #[test]
+    fn layers_move_against_the_cursor_and_take_theirs_with_them() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        // The numbers of the example in the documentation: the image moves up to `amount` times
+        // `cameraparallaxmouseinfluence` times half of the canvas.
+        let scene = |influence: f32| {
+            format!(
+                r#"{{
+                "general": {{
+                    "orthogonalprojection": {{ "width": 64, "height": 64 }}, "clearcolor": "0 0 0",
+                    "cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0,
+                    "cameraparallaxmouseinfluence": {influence}
+                }},
+                "objects": [
+                    {{ "id": 1, "name": "Near", "image": "models/bg.json", "origin": "32 32 0",
+                      "size": "8 8", "parallaxDepth": "1 1" }},
+                    {{ "id": 2, "name": "Attached", "parent": 1, "image": "models/bg.json",
+                      "origin": "0 -16 0", "size": "4 4", "parallaxDepth": "1 1" }},
+                    {{ "id": 3, "name": "Far", "image": "models/bg.json", "origin": "8 8 0",
+                      "size": "4 4", "parallaxDepth": "0 0" }}
+                ]
+            }}"#
+            )
+        };
+        // Shown at 256x256: four pixels for each unit.
+        let shown = |influence: f32, cursor: (f32, f32), points: &[(usize, usize)]| {
+            let scene = scene(influence);
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let renderer = load_test_scene(&gpu, &files);
+            let rgba = renderer.render_to_rgba(&gpu, 256, 256, 0.0, Some(cursor));
+            let rgba = rgba.unwrap();
+            let is_white = |&(x, y): &(usize, usize)| {
+                let at = (y * 256 + x) * 4;
+                rgba[at] > 128
+            };
+            points.iter().map(is_white).collect::<Vec<_>>()
+        };
+        // `Near`, the layer attached to it, and `Far`, with the cursor at the bottom left corner:
+        // 8 units to the right and upwards.
+        let moved = [(160, 96), (160, 160), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(0.5, (0.0, 1.0), &moved),
+            [true, true, true, false, false]
+        );
+        // A negative influence makes them follow the cursor.
+        let followed = [(96, 160), (96, 224), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(-0.5, (0.0, 1.0), &followed),
+            [true, true, true, false, false]
+        );
+        let still = [(128, 128), (128, 192), (32, 224)];
+        assert_eq!(shown(0.5, (0.5, 0.5), &still), [true, true, true]);
+    }
+
+    #[test]
+    fn the_pointer_stays_on_what_a_zoomed_scene_shows() {
+        let gpu = headless_gpu();
+        let scene = br#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+            "zoom": 4 }, "objects": [] }"#;
+        let renderer = load_test_scene(&gpu, &[("scene.json", scene)]);
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        assert_eq!(renderer.cursor_world_pos(0.5, 0.5), [32.0, 32.0, 0.0]);
+        assert_eq!(renderer.cursor_world_pos(1.0, 0.0), [40.0, 40.0, 0.0]);
+    }
+
+    #[test]
+    fn images_of_effects_follow_the_size_on_screen() {
+        // A layer 2048 units wide, on a screen that shows eight of them in each pixel.
+        let mut fitted =
+            FittedTargets::new(2048.0 * EFFECT_DETAIL, (2048, 1024), [64, 2048], 0.125);
+        let size = |fitted: &FittedTargets| fitted.size().drawn;
+        assert_eq!(size(&fitted), (512, 256));
+        assert_eq!(fitted.size().nominal, Some((2048, 1024)));
+        assert!(!fitted.follow(0.13, 10.0), "too small a change");
+        // It grows at once, with some margin, and shrinks when it has not needed the size for a while.
+        assert!(fitted.follow(0.25, 10.1));
+        assert_eq!(size(&fitted), (1152, 576));
+        assert!(!fitted.follow(0.125, 10.2));
+        assert!(fitted.follow(0.125, 13.0));
+        assert_eq!(size(&fitted), (1024, 512));
+        assert!(fitted.follow(0.125, 16.0));
+        assert_eq!(size(&fitted), (512, 256));
+        // Never larger than the image itself, nor so small that nothing is left.
+        assert!(fitted.follow(100.0, 17.0));
+        assert_eq!(size(&fitted), (2048, 1024));
+        assert!(!fitted.follow(0.0, 18.0));
+        assert!(fitted.follow(0.0, 30.0) || fitted.follow(0.0, 40.0));
+        assert_eq!(size(&fitted), (64, 32));
+    }
+
+    #[test]
+    fn a_layer_changes_its_images_when_the_zoom_ends() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        // The first effect turns white after a second, so an image that is not drawn again shows.
+        let clock = br#"
+uniform float g_Time;
+void main() {
+    gl_FragColor = vec4(vec3(step(1.0, g_Time)), 1.0);
+}
+"#;
+        // The second one draws nothing if it is not told the same size all the time.
+        let copy = br#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Texture0Resolution;
+varying vec2 v_TexCoord;
+void main() {
+    float same = step(abs(g_Texture0Resolution.x - 256.0), 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb * same + 0.2, 1.0);
+}
+"#;
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 2048, "height": 2048 }, "zoom": {
+                "animation": { "c0": [{ "frame": 0, "value": 3 }, { "frame": 60, "value": 1 }],
+                    "options": { "fps": 30, "length": 60, "mode": "single" } }, "value": 3 } },
+            "objects": [{ "name": "Back", "image": "models/bg.json", "origin": "1024 1024 0",
+                "size": "2048 2048", "effects": [
+                    { "file": "effects/clock/effect.json" }, { "file": "effects/copy/effect.json" }] }]
+        }"#;
+        let files: [(&str, &[u8]); 12] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+            (
+                "effects/clock/effect.json",
+                br#"{"passes":[{"material":"materials/clock.json"}]}"#,
+            ),
+            (
+                "effects/copy/effect.json",
+                br#"{"passes":[{"material":"materials/copy.json"}]}"#,
+            ),
+            (
+                "materials/clock.json",
+                br#"{"passes":[{"shader":"effects/clock"}]}"#,
+            ),
+            (
+                "materials/copy.json",
+                br#"{"passes":[{"shader":"effects/copy"}]}"#,
+            ),
+            ("shaders/effects/clock.vert", vert),
+            ("shaders/effects/clock.frag", clock),
+            ("shaders/effects/copy.vert", vert),
+            ("shaders/effects/copy.frag", copy),
+        ];
+        let pkg = PkgArchive::from_bytes(build_synthetic_pkg("PKGV0002", &files)).expect("pkg");
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        let mut renderer =
+            SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((256, 256)))
+                .expect("load scene");
+        assert_eq!(renderer.report().effects_loaded, 2);
+        // It keeps the large images until it has not needed them for a second.
+        for (time_sec, side, expected) in [
+            (0.0, 512, [51; 3]),
+            (5.0, 512, [255; 3]),
+            (7.0, 256, [255; 3]),
+        ] {
+            renderer.fit_effect_targets(&gpu, time_sec);
+            let SceneNode::Image(layer) = &renderer.nodes[0] else {
+                panic!("not an image layer");
+            };
+            let targets = layer.fitted_targets();
+            assert!(!targets.is_empty());
+            for target in targets {
+                assert_eq!(target.texture_size, (side, side), "at {time_sec} s");
+            }
+            let rgba = renderer
+                .render_to_rgba(&gpu, 64, 64, time_sec, None)
+                .expect("frame");
+            let color = color_at(&rgba, 32, 32);
+            assert!(is_near(color, expected), "{color:?} at {time_sec} s");
+        }
+    }
+
+    #[test]
+    fn a_mesh_needs_the_detail_of_its_most_stretched_part() {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]];
+        // The same triangle, taken from a piece of the image as large as it is and from a half of it.
+        let vertices = [0.1, 0.05].into_iter().flat_map(|size: f32| {
+            corners.map(|[x, y]| frame_pkg::MdlVertex {
+                position: [x, y, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                tex_coord: [x / 10.0 * size, y / 10.0 * size],
+                tex_coord_extra: [0.0; 2],
+                blend_indices: [0; 4],
+                blend_weights: [0.0; 4],
+            })
+        });
+        let mut mesh = frame_pkg::MdlSubmesh {
+            material_path: String::new(),
+            submesh_kind: 0,
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            vertex_flags: 0,
+            vertices: vertices.collect(),
+            indices: vec![0, 1, 2],
+            morph_slots: Vec::new(),
+        };
+        assert!((mesh_stretch(&mesh, [100.0, 100.0]) - 1.0).abs() < 1e-3);
+        mesh.indices = vec![0, 1, 2, 3, 4, 5];
+        assert!((mesh_stretch(&mesh, [100.0, 100.0]) - 2.0).abs() < 1e-3);
     }
 
     #[test]

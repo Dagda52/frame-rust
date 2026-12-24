@@ -411,8 +411,8 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub orthogonalprojection: Option<OrthogonalProjection>,
     /// Global scene zoom factor.
-    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
-    pub zoom: Option<f32>,
+    #[serde(default)]
+    pub zoom: Option<DynamicValue>,
     /// HDR rendering toggle.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub hdr: Option<bool>,
@@ -513,8 +513,8 @@ pub struct SceneObject {
     #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fov: Option<f32>,
     /// Camera zoom factor (on `Camera` objects).
-    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
-    pub zoom: Option<f32>,
+    #[serde(default)]
+    pub zoom: Option<DynamicValue>,
     /// Optional camera path JSON file path (on `Camera` objects, e.g. `"scripts/camera_paths_34.json"`).
     #[serde(default)]
     pub path: Option<String>,
@@ -579,6 +579,9 @@ pub struct SceneObject {
     /// Solid color layer flag.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub solid: Option<bool>,
+    /// Whether clicks on the layer do not reach the ones below it.
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
+    pub disablepropagation: Option<bool>,
     /// Procedural shape layer kind (e.g. `"quad"` for standalone lightshaft/effect layers).
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub shape: Option<String>,
@@ -801,6 +804,12 @@ pub struct SceneEffect {
     /// Per-pass uniform, combo, and texture overrides.
     #[serde(default)]
     pub passes: Vec<EffectPassOverride>,
+    /// Its number among the effects of the layer.
+    #[serde(skip)]
+    pub index: usize,
+    /// Whether scripts of the scene may show and hide it through its layer.
+    #[serde(skip)]
+    pub switched: bool,
     /// Any unmodeled effect fields.
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,

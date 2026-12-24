@@ -5,9 +5,10 @@
 //! `Runtime` + `Context` per scene with strict memory (`32 MiB`), stack (`512 KiB`), and
 //! per-call execution deadline (`50 ms`) guards.
 
+mod module;
 mod preamble;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ pub const LAYER_KEY_SEPARATOR: char = '\u{1}';
 pub struct ScriptTimeline {
     /// Object it belongs to: the unique name of a layer, or the key of one of its effects.
     pub owner: String,
+    /// Unique name of the layer it is in.
+    pub layer: String,
     /// Property it animates.
     pub property: String,
     /// Name given in the editor, if any.
@@ -89,6 +92,8 @@ pub struct ScriptTimeline {
     pub starts_paused: bool,
     /// Number of the timeline it is linked to, or its own.
     pub leader: usize,
+    /// Frame and name of each event that scripts are told of (`animationEvent()`).
+    pub events: Vec<(f32, String)>,
 }
 
 /// What a script is attached to. Decides its `thisObject`, and which timeline `getAnimation()`
@@ -130,6 +135,128 @@ pub struct ScriptLayerInfo {
     pub tex_frame: Option<usize>,
     /// Point of the layer that sits on its origin (`thisLayer.alignment`, e.g. `"bottom"`).
     pub alignment: Option<String>,
+    /// Whether it gets the events of the cursor (`thisLayer.solid`).
+    pub solid: bool,
+    /// Name of each effect and whether it is shown, if they are known (`thisLayer.getEffect()`).
+    pub effects: Option<Vec<(String, bool)>>,
+}
+
+/// A layer with a puppet, for `thisLayer.getAnimationLayer()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPuppet {
+    /// Unique name of the layer.
+    pub layer: String,
+    /// Name and parent of each bone.
+    pub bones: Vec<(String, i32)>,
+    /// Animations that the puppet has.
+    pub clips: Vec<ScriptClip>,
+    /// Animation layers of the scene that play them.
+    pub animations: Vec<ScriptAnimationLayer>,
+}
+
+/// Where the bones of a puppet are in a frame, for `thisLayer.getBoneTransform()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPose<'a> {
+    /// Unique name of the layer.
+    pub layer: &'a str,
+    /// Column-major transform of the layer in the scene.
+    pub place: [f32; 16],
+    /// Transform of each bone from its parent.
+    pub bones: Vec<[f32; 16]>,
+}
+
+/// An animation of a puppet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptClip {
+    /// Number that the scene knows it by.
+    pub id: u32,
+    /// Name given in the editor.
+    pub name: String,
+    /// Frames per second.
+    pub fps: f32,
+    /// Frames until it ends or repeats.
+    pub length: f32,
+    /// `"loop"`, `"mirror"` or `"single"`.
+    pub mode: &'static str,
+}
+
+/// An animation layer as the scene describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAnimationLayer {
+    /// Number of the entry of `animationlayers`.
+    pub source: usize,
+    /// [`ScriptClip::id`] of what it plays.
+    pub clip: u32,
+    /// Name given in the editor.
+    pub name: String,
+    /// Speed, relative to the one of the clip.
+    pub rate: f32,
+    /// How much it counts, up to 1.
+    pub blend: f32,
+    /// Whether it is applied and advances.
+    pub visible: bool,
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool,
+}
+
+/// How an animation layer plays, once a script has changed any of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAnimation {
+    /// [`ScriptAnimationLayer::source`], unless a script added it.
+    pub source: Option<usize>,
+    /// [`ScriptClip::id`] of what it plays.
+    pub clip: u32,
+    /// Whether it adds to the layers before it instead of replacing them.
+    pub additive: bool,
+    /// Whether a script controls it. If not, it goes on as the scene says.
+    pub controlled: bool,
+    /// Whether it is applied.
+    pub visible: bool,
+    /// How much it counts, if a script decides it.
+    pub blend: Option<f32>,
+    /// Frame where it was at `since`, before wrapping it to the length.
+    pub frame: f32,
+    /// Frames that it advances in a second.
+    pub speed: f32,
+    /// Time of the scene in seconds.
+    pub since: f32,
+    /// Whether it ends at the last frame, whatever its clip says.
+    pub once: bool,
+    /// Seconds that it takes to appear and to vanish.
+    pub fades: [f32; 2],
+}
+
+impl ScriptAnimation {
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let number = |member: &str| Some(value.get(member)?.as_f64()? as f32);
+        let flag = |member: &str| value.get(member).and_then(JsonValue::as_bool);
+        Some(Self {
+            source: value.get("source")?.as_u64().map(|source| source as usize),
+            clip: value.get("clip")?.as_u64()? as u32,
+            additive: flag("additive")?,
+            controlled: flag("controlled")?,
+            visible: flag("visible")?,
+            blend: number("blend"),
+            frame: number("frame")?,
+            speed: number("speed")?,
+            since: number("since")?,
+            once: flag("once")?,
+            fades: [number("fadeIn")?, number("fadeOut")?],
+        })
+    }
+}
+
+/// How the layers of a scene follow the cursor. Scripts can change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScriptParallax {
+    /// Whether they move at all.
+    pub enabled: bool,
+    /// How much they move.
+    pub amount: f32,
+    /// Seconds that they lag behind.
+    pub delay: f32,
+    /// How much of the movement is due to the cursor.
+    pub mouse_influence: f32,
 }
 
 /// Properties of a layer that scripts have changed.
@@ -153,6 +280,12 @@ pub struct ScriptLayerChanges {
     pub tex_frame: Option<usize>,
     /// New alignment.
     pub alignment: Option<String>,
+    /// Whether it gets the events of the cursor from now on.
+    pub solid: Option<bool>,
+    /// Whether each effect is shown.
+    pub effects: Option<Vec<bool>>,
+    /// The animation layers of its puppet, in the order they are applied.
+    pub animations: Option<Vec<ScriptAnimation>>,
 }
 
 impl ScriptLayerChanges {
@@ -167,6 +300,9 @@ impl ScriptLayerChanges {
         self.text = newer.text.or(self.text.take());
         self.tex_frame = newer.tex_frame.or(self.tex_frame);
         self.alignment = newer.alignment.or(self.alignment.take());
+        self.solid = newer.solid.or(self.solid);
+        self.effects = newer.effects.or(self.effects.take());
+        self.animations = newer.animations.or(self.animations.take());
     }
 }
 
@@ -183,6 +319,8 @@ impl Default for ScriptLayerInfo {
             text: String::new(),
             tex_frame: None,
             alignment: None,
+            solid: true,
+            effects: None,
         }
     }
 }
@@ -232,6 +370,101 @@ pub struct SceneScriptOps {
     pub layer_ops: Vec<ScriptLayerOp>,
     /// Sound layer controls, in the order the scripts called them.
     pub sound_ops: Vec<ScriptSoundOp>,
+    /// The static camera, if a script changed it.
+    pub camera: Option<ScriptCamera>,
+    /// The parallax of the scene, if a script changed it.
+    pub parallax: Option<ScriptParallax>,
+    /// Every layer whose bones scripts have read, if there are new ones. [`ScriptPose`] says where
+    /// the bones are.
+    pub read_puppets: Option<Vec<String>>,
+}
+
+/// What the cursor does to a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorEvent {
+    /// The button is pressed over it.
+    Down,
+    /// The button is released over it, or was pressed over it.
+    Up,
+    /// The button is pressed and released over it.
+    Click,
+    /// The cursor moves over it, or anywhere while the button that was pressed over it is down.
+    Move,
+    /// The cursor enters its bounds.
+    Enter,
+    /// The cursor leaves its bounds.
+    Leave,
+}
+
+impl CursorEvent {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Down => "cursorDown",
+            Self::Up => "cursorUp",
+            Self::Click => "cursorClick",
+            Self::Move => "cursorMove",
+            Self::Enter => "cursorEnter",
+            Self::Leave => "cursorLeave",
+        }
+    }
+}
+
+/// A layer that a cursor event is for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorHit {
+    /// Unique name of the layer.
+    pub layer: String,
+    /// Position of the cursor from the top left corner of the layer, in its own units.
+    pub local: [f32; 2],
+}
+
+/// Whether a script hides the names it uses. Obfuscators replace the names of its variables with
+/// `_0x` and a number, and write the rest in a way that a search does not find.
+#[must_use]
+pub fn is_obfuscated(source: &str) -> bool {
+    source.matches("_0x").nth(9).is_some()
+}
+
+/// The static camera of a scene: its view while no camera layer is active.
+///
+/// In a 2D scene `eye` is how far the view is from the center of the scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptCamera {
+    /// Position of the camera.
+    pub eye: [f32; 3],
+    /// Point the camera looks at.
+    pub center: [f32; 3],
+    /// Direction that points upwards from the camera.
+    pub up: [f32; 3],
+    /// Relative zoom of a 2D scene.
+    pub zoom: f32,
+}
+
+impl ScriptParallax {
+    fn from_json(settings: &JsonValue) -> Option<Self> {
+        let number = |member: &str| Some(settings.get(member)?.as_f64()? as f32);
+        Some(Self {
+            enabled: settings.get("cameraparallax")?.as_bool()?,
+            amount: number("cameraparallaxamount")?,
+            delay: number("cameraparallaxdelay")?,
+            mouse_influence: number("cameraparallaxmouseinfluence")?,
+        })
+    }
+}
+
+impl ScriptCamera {
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let point = |member: &str| {
+            let mut axes = value.get(member)?.as_array()?.iter().map(JsonValue::as_f64);
+            Some([axes.next()??, axes.next()??, axes.next()??].map(|axis| axis as f32))
+        };
+        Some(Self {
+            eye: point("eye")?,
+            center: point("center")?,
+            up: point("up")?,
+            zoom: value.get("zoom")?.as_f64()? as f32,
+        })
+    }
 }
 
 /// Opaque handle to a compiled SceneScript property instance inside [`SceneScriptEngine`].
@@ -243,6 +476,10 @@ struct CompiledScriptMeta {
     faulted: bool,
     /// Whether the script exports `update`. Many only react to events.
     has_update: bool,
+    /// What `init()` receives, until it runs.
+    waiting: Option<ScriptValue>,
+    /// What `init()` returned, if it did, until the property takes it.
+    started: Option<ScriptValue>,
 }
 
 /// Shared QuickJS-NG SceneScript host for one loaded Wallpaper Engine scene.
@@ -260,6 +497,8 @@ pub struct SceneScriptEngine {
     last_media: Option<MediaMetadataSnapshot>,
     timeline_count: usize,
     effect_count: usize,
+    /// Whether scripts wait for [`Self::start_scripts`] to run `init()`.
+    holds_scripts: bool,
 }
 
 impl SceneScriptEngine {
@@ -305,6 +544,7 @@ impl SceneScriptEngine {
             last_media: None,
             timeline_count: 0,
             effect_count: 0,
+            holds_scripts: false,
         };
 
         // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
@@ -378,62 +618,182 @@ impl SceneScriptEngine {
         });
     }
 
-    /// Dispatches a desktop left-click event (`cursorDown` / `cursorClick`) to all scripts
-    /// exporting cursor interaction callbacks (e.g. interactive jump / button scenes).
-    pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3]) {
+    /// Tells scripts the values that timelines gave to a layer. Only the ones that can be animated.
+    pub fn set_layer_values(&mut self, name: &str, values: &ScriptLayerChanges) {
+        let mut json = serde_json::Map::new();
+        let points = [
+            ("origin", values.origin),
+            ("scale", values.scale),
+            ("angles", values.angles),
+            ("color", values.color),
+        ];
+        for (property, value) in points {
+            if let Some(value) = value {
+                json.insert(property.to_string(), value.to_vec().into());
+            }
+        }
+        if let Some(alpha) = values.alpha {
+            json.insert("alpha".to_string(), alpha.into());
+        }
+        if let Some(visible) = values.visible {
+            json.insert("visible".to_string(), visible.into());
+        }
+        let json = JsonValue::Object(json).to_string();
+        let name = name.to_string();
         let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
+            let f: Function = ctx
                 .globals()
-                .get("__weDispatchCursorDown")
+                .get("__weSetLayerValues")
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
+            f.call::<_, ()>((name, json))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
         });
     }
 
-    /// Dispatches a primary mouse-button release (`cursorUp`) in scene world coordinates.
-    pub fn dispatch_cursor_up(&mut self, world_pos: [f32; 3]) {
+    /// Sets the static camera that `thisScene.getCameraTransforms()` returns.
+    pub fn set_camera(&mut self, camera: &ScriptCamera) {
+        let json = serde_json::json!({
+            "eye": camera.eye,
+            "center": camera.center,
+            "up": camera.up,
+            "zoom": camera.zoom,
+        })
+        .to_string();
         let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
+            let f: Function = ctx
                 .globals()
-                .get("__weDispatchCursorUp")
+                .get("__weSetCamera")
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
+            f.call::<_, ()>((json,))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
         });
     }
 
-    /// Dispatches a desktop cursor movement event (`cursorMove`) in scene world coordinates.
-    pub fn dispatch_cursor_move(&mut self, world_pos: [f32; 3]) {
-        if !self.has_cursor_handlers {
+    /// Sets the parallax that scripts read and change through `thisScene`.
+    pub fn set_parallax(&mut self, parallax: &ScriptParallax) {
+        let json = serde_json::json!({
+            "cameraparallax": parallax.enabled,
+            "cameraparallaxamount": parallax.amount,
+            "cameraparallaxdelay": parallax.delay,
+            "cameraparallaxmouseinfluence": parallax.mouse_influence,
+        });
+        self.call_global("__weSetSettings", (json.to_string(),));
+    }
+
+    /// Tells scripts the animations of the puppets and what plays them.
+    pub fn set_puppets(&mut self, puppets: &[ScriptPuppet]) {
+        let clip = |clip: &ScriptClip| {
+            serde_json::json!({
+                "id": clip.id,
+                "name": clip.name,
+                "fps": clip.fps,
+                "length": clip.length,
+                "mode": clip.mode,
+            })
+        };
+        let animation = |animation: &ScriptAnimationLayer| {
+            serde_json::json!({
+                "source": animation.source,
+                "clip": animation.clip,
+                "name": animation.name,
+                "rate": animation.rate,
+                "blend": animation.blend,
+                "visible": animation.visible,
+                "additive": animation.additive,
+            })
+        };
+        let puppets: Vec<_> = puppets
+            .iter()
+            .map(|puppet| {
+                serde_json::json!({
+                    "name": puppet.layer,
+                    "bones": puppet.bones,
+                    "clips": puppet.clips.iter().map(clip).collect::<Vec<_>>(),
+                    "layers": puppet.animations.iter().map(animation).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let json = JsonValue::Array(puppets).to_string();
+        self.call_global("__weSetPuppets", (json,));
+    }
+
+    /// Tells scripts where the bones of some puppets are.
+    pub fn set_poses(&mut self, poses: &[ScriptPose<'_>]) {
+        let poses: Vec<_> = poses
+            .iter()
+            .map(|pose| serde_json::json!([pose.layer, pose.place, pose.bones]))
+            .collect();
+        let json = JsonValue::Array(poses).to_string();
+        self.call_global("__weSetPoses", (json,));
+    }
+
+    /// Sends a cursor event to the scripts of the layers that it is for.
+    pub fn send_cursor_event(&mut self, event: CursorEvent, world: [f32; 3], hits: &[CursorHit]) {
+        if hits.is_empty() {
             return;
         }
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
+        let layers: Vec<_> = hits
+            .iter()
+            .map(|hit| serde_json::json!([hit.layer, hit.local[0], hit.local[1]]))
+            .collect();
+        let json = serde_json::json!({ "world": world, "layers": layers }).to_string();
+        self.call_global("__weSendCursorEvent", (event.name(), json));
+    }
+
+    /// Tells scripts whether the main button of the mouse is pressed.
+    pub fn set_cursor_button(&mut self, down: bool) {
+        self.call_global("__weSetCursorButton", (down,));
+    }
+
+    /// Unique names of the layers with scripts that listen to the cursor.
+    pub fn cursor_layers(&mut self) -> HashSet<String> {
+        self.with_timeout(|ctx| {
+            ctx.eval::<String, _>("globalThis.__weCursorLayers()")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
+        })
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+    }
+
+    /// What the scripts keep in `shared`.
+    pub fn shared_values(&mut self) -> serde_json::Map<String, JsonValue> {
+        self.with_timeout(|ctx| {
+            ctx.eval::<String, _>("globalThis.__weSharedValues()")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
+        })
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+    }
+
+    /// Tells scripts the size of the layers, by their unique names.
+    pub fn set_layer_sizes(&mut self, sizes: &[(&str, [f32; 2])]) {
+        let sizes: Vec<_> = sizes
+            .iter()
+            .map(|(name, [width, height])| serde_json::json!([name, width, height]))
+            .collect();
+        let json = JsonValue::Array(sizes).to_string();
+        self.call_global("__weSetLayerSizes", (json,));
+    }
+
+    /// Calls a function of the preamble that returns nothing.
+    fn call_global<A>(&mut self, name: &str, args: A)
+    where
+        A: for<'js> rquickjs::function::IntoArgs<'js>,
+    {
+        let result = self.with_timeout(|ctx| {
+            let function: Function = ctx
                 .globals()
-                .get("__weDispatchCursorMove")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
+                .get(name)
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            function
+                .call::<_, ()>(args)
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
         });
+        if let Err(err) = result {
+            tracing::warn!("{name}: {err}");
+        }
     }
 
     /// Drains any cross-layer property mutations written via `thisScene.getLayer(name)` during
@@ -466,6 +826,7 @@ impl SceneScriptEngine {
             };
             let number = |key: &str| Some(item.get(key)?.as_f64()? as f32);
             let string = |key: &str| Some(item.get(key)?.as_str()?.to_string());
+            let list = |key: &str| item.get(key).and_then(JsonValue::as_array);
             let vec3 = |key: &str| {
                 let v = item.get(key)?.as_array()?;
                 let at = |i: usize| Some(v.get(i)?.as_f64()? as f32);
@@ -483,6 +844,11 @@ impl SceneScriptEngine {
                     text: string("text"),
                     tex_frame: number("texFrame").map(|n| n as usize),
                     alignment: string("alignment"),
+                    solid: item.get("solid").and_then(JsonValue::as_bool),
+                    effects: list("effects")
+                        .map(|shown| shown.iter().filter_map(JsonValue::as_bool).collect()),
+                    animations: list("animations")
+                        .map(|a| a.iter().filter_map(ScriptAnimation::from_json).collect()),
                 },
             );
         }
@@ -568,6 +934,13 @@ impl SceneScriptEngine {
                 }
             }
         }
+        ops.camera = val.get("camera").and_then(ScriptCamera::from_json);
+        ops.parallax = val.get("settings").and_then(ScriptParallax::from_json);
+        let read_puppets = val.get("readPuppets").and_then(JsonValue::as_array);
+        ops.read_puppets = read_puppets.map(|names| {
+            let names = names.iter().filter_map(JsonValue::as_str);
+            names.map(str::to_string).collect()
+        });
         ops
     }
 
@@ -620,8 +993,10 @@ impl SceneScriptEngine {
     /// are compiled. Their numbers follow the order of `timelines`.
     pub fn add_timelines(&mut self, timelines: &[ScriptTimeline]) {
         for timeline in timelines {
+            let event = |(frame, name)| serde_json::json!({ "frame": frame, "name": name });
             let json = serde_json::json!({
                 "owner": timeline.owner,
+                "layer": timeline.layer,
                 "property": timeline.property,
                 "name": timeline.name,
                 "fps": timeline.fps,
@@ -629,6 +1004,7 @@ impl SceneScriptEngine {
                 "mode": timeline.mode,
                 "startPaused": timeline.starts_paused,
                 "leader": timeline.leader,
+                "events": timeline.events.iter().cloned().map(event).collect::<Vec<_>>(),
             });
             let _ = self.with_timeout(|ctx| {
                 ctx.eval::<(), _>(format!("globalThis.__weAddTimeline({json});"))
@@ -655,14 +1031,10 @@ impl SceneScriptEngine {
         .unwrap_or_default()
     }
 
-    /// Registers an effect whose visibility a script controls, for [`ScriptTarget::effect`].
-    pub fn add_effect(&mut self, visible: bool) -> ScriptedEffect {
-        let _ = self.with_timeout(|ctx| {
-            ctx.eval::<(), _>(format!(
-                "globalThis.__weEffects.push({{ visible: {visible} }});"
-            ))
-            .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
-        });
+    /// Registers the effect `index` of a layer, whose visibility a script controls, for
+    /// [`ScriptTarget::effect`].
+    pub fn add_effect(&mut self, layer: &str, index: usize, visible: bool) -> ScriptedEffect {
+        self.call_global("__weAddEffect", (layer, index, visible));
         self.effect_count += 1;
         ScriptedEffect(self.effect_count - 1)
     }
@@ -682,7 +1054,7 @@ impl SceneScriptEngine {
 
     /// Compiles one SceneScript property into an isolated scope, injects resolved
     /// `scriptproperties` overrides, executes `init(initial_value)` if exported, and returns
-    /// `(handle, value_after_init)`.
+    /// `(handle, value_after_init)`. If scripts are held, `init` does not run yet.
     pub fn compile_property(
         &mut self,
         label: &str,
@@ -724,9 +1096,11 @@ impl SceneScriptEngine {
         // Most scripts only need their layer.
         let needs_object = target.effect.is_some()
             || (!target.owner.is_empty()
-                && (source.contains("thisObject") || source.contains("getAnimation")));
+                && (source.contains("thisObject")
+                    || source.contains("getAnimation")
+                    || is_obfuscated(source)));
 
-        let (after_init, has_update) = self.with_timeout(|ctx| {
+        let has_update = self.with_timeout(|ctx| {
             let factory: Function = ctx.eval(factory_js).map_err(|e| ScriptError::Compile {
                 label: label.to_string(),
                 message: format_js_error(&ctx, e),
@@ -817,33 +1191,80 @@ impl SceneScriptEngine {
                     message: format_js_error(&ctx, e),
                 })?;
 
-            let eval_init: Function =
-                ctx.globals()
-                    .get("__weEvalInit")
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.to_string(),
-                        message: format_js_error(&ctx, e),
-                    })?;
-
-            let init_arg = script_value_to_js(&ctx, initial_value)?;
-            let init_res: JsValue =
-                eval_init
-                    .call((id as u32, init_arg))
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.to_string(),
-                        message: format!("init(): {}", format_js_error(&ctx, e)),
-                    })?;
-
-            Ok((js_to_script_value(&init_res, initial_value), has_update))
+            Ok(has_update)
         })?;
 
         self.scripts.push(CompiledScriptMeta {
             label: label.to_string(),
             faulted: false,
             has_update,
+            waiting: Some(initial_value.clone()),
+            started: None,
         });
+        let mut value = initial_value.clone();
+        if !self.holds_scripts {
+            if let Err(err) = self.start_script(id) {
+                self.scripts.pop();
+                return Err(ScriptError::Compile {
+                    label: label.to_string(),
+                    message: format!("init(): {err}"),
+                });
+            }
+            if let Some(started) = self.scripts[id].started.take() {
+                value = started;
+            }
+        }
+        self.refresh_listeners();
+        Ok((ScriptHandle(id), value))
+    }
 
-        // Refresh audio & media listener flags after instantiating this script.
+    /// Makes the scripts that are compiled from now on wait for [`Self::start_scripts`]: Wallpaper
+    /// Engine runs `init()` when all the layers are loaded.
+    pub fn hold_scripts(&mut self) {
+        self.holds_scripts = true;
+    }
+
+    /// Runs `init()` of the scripts that are waiting, in the order in which they were compiled. Their
+    /// properties take what it returns in their first update.
+    pub fn start_scripts(&mut self) {
+        self.holds_scripts = false;
+        for id in 0..self.scripts.len() {
+            if let Err(err) = self.start_script(id) {
+                let label = &self.scripts[id].label;
+                tracing::warn!("Disabling SceneScript `{label}`: init(): {err}");
+            }
+        }
+        self.refresh_listeners();
+    }
+
+    /// Value that `init()` gave to the property of a script, if nothing took it yet.
+    pub fn take_started(&mut self, handle: ScriptHandle) -> Option<ScriptValue> {
+        self.scripts.get_mut(handle.0)?.started.take()
+    }
+
+    fn start_script(&mut self, id: usize) -> Result<(), ScriptError> {
+        let waiting = self.scripts.get_mut(id).and_then(|s| s.waiting.take());
+        let Some(initial) = waiting else {
+            return Ok(());
+        };
+        let started = self.with_timeout(|ctx| {
+            let eval_init: Function = ctx
+                .globals()
+                .get("__weEvalInit")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            let value: JsValue = eval_init
+                .call((id as u32, script_value_to_js(&ctx, &initial)?))
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            Ok((!value.is_undefined()).then(|| js_to_script_value(&value, &initial)))
+        });
+        let script = &mut self.scripts[id];
+        script.faulted = started.is_err();
+        script.started = started?;
+        Ok(())
+    }
+
+    /// Finds out what the scripts listen to, which decides what the scene has to follow.
+    fn refresh_listeners(&mut self) {
         if !self.uses_audio
             && let Ok(has_audio) = self.with_timeout(|ctx| {
                 let f: Function = ctx
@@ -880,8 +1301,6 @@ impl SceneScriptEngine {
         {
             self.has_cursor_handlers = has_cursor;
         }
-
-        Ok((ScriptHandle(id), after_init))
     }
 
     /// Configures spritesheet frame count and loop duration for a registered layer so
@@ -1021,9 +1440,14 @@ impl SceneScriptEngine {
     }
 
     fn eval_update(&mut self, handle: ScriptHandle, fallback: &ScriptValue) -> ScriptValue {
-        let Some(meta) = self.scripts.get(handle.0) else {
+        if let Err(err) = self.start_script(handle.0) {
+            tracing::warn!("Disabling SceneScript: init(): {err}");
+        }
+        let Some(meta) = self.scripts.get_mut(handle.0) else {
             return fallback.clone();
         };
+        let started = meta.started.take();
+        let fallback = started.as_ref().unwrap_or(fallback);
         if meta.faulted || !meta.has_update {
             return fallback.clone();
         }
@@ -1228,6 +1652,12 @@ fn json_loosely_equal(a: &JsonValue, b: &JsonValue) -> bool {
 }
 
 fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
+    let effects = info.effects.as_ref().map(|effects| {
+        effects
+            .iter()
+            .map(|(name, visible)| serde_json::json!({ "name": name, "visible": visible }))
+            .collect::<Vec<_>>()
+    });
     serde_json::json!({
         "name": info.name,
         "origin": info.origin,
@@ -1238,6 +1668,8 @@ fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
         "color": info.color,
         "text": info.text,
         "alignment": info.alignment,
+        "solid": info.solid,
+        "effects": effects,
         "parent": parent,
     })
     .to_string()
@@ -1842,7 +2274,13 @@ export function update() {
             .expect("compile controller");
 
         // Trigger jump via desktop click.
-        engine.dispatch_cursor_down([150.0, 100.0, 0.0]);
+        let click = CursorHit {
+            layer: "mario_walk_1".to_string(),
+            local: [0.0; 2],
+        };
+        for event in [CursorEvent::Down, CursorEvent::Click] {
+            engine.send_cursor_event(event, [150.0, 100.0, 0.0], std::slice::from_ref(&click));
+        }
         let after_click = engine.take_layer_mutations();
         assert_eq!(after_click["mario_walk_1"].visible, Some(false));
         assert_eq!(after_click["vita_jump"].visible, Some(true));
@@ -2143,6 +2581,7 @@ export function update() {
         let mut engine = engine();
         let timeline = |owner: &str, property: &str, name: &str, leader| ScriptTimeline {
             owner: owner.to_string(),
+            layer: String::new(),
             property: property.to_string(),
             name: name.to_string(),
             fps: 10.0,
@@ -2150,6 +2589,7 @@ export function update() {
             mode: "single",
             starts_paused: true,
             leader,
+            events: Vec::new(),
         };
         engine.add_timelines(&[
             timeline("Cover/effect", "multiply", "Blend Cover", 0),
@@ -2202,6 +2642,117 @@ export function update() {
     }
 
     #[test]
+    fn scripts_are_told_when_a_timeline_reaches_an_event() {
+        let timeline = |name: &str, mode, starts_paused, leader| ScriptTimeline {
+            owner: format!("Cover/{name}"),
+            layer: "Cover".to_string(),
+            property: "point".to_string(),
+            name: name.to_string(),
+            fps: 10.0,
+            length: 10.0,
+            mode,
+            starts_paused,
+            leader,
+            events: [0.0, 4.0, 10.0]
+                .map(|frame| (frame, format!("{name}{frame}")))
+                .to_vec(),
+        };
+        let told = |mode, times: &[f32]| {
+            let mut engine = engine();
+            engine.add_timelines(&[
+                timeline("a", mode, false, 0),
+                timeline("b", "loop", true, 1),
+            ]);
+            let source = "shared.told = '';
+                export function animationEvent(event, value) {
+                    shared.told += event.name + ' ';
+                    if (event.frame === 4) return value / 2; }";
+            let target = ScriptTarget {
+                owner: "Cover",
+                property: "alpha",
+                effect: None,
+            };
+            compile(&mut engine, target, source, &ScriptValue::Float(1.0));
+            for time in times {
+                engine.begin_frame(0.1, *time, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+            }
+            let alpha = engine.take_layer_mutations().remove("Cover");
+            let told = engine.shared_values()["told"].clone();
+            (
+                told.as_str().unwrap_or_default().trim().to_string(),
+                alpha.and_then(|changes| changes.alpha),
+            )
+        };
+        // Each one once, and the last frame counts. The paused one says nothing.
+        let (names, alpha) = told("single", &[0.1, 0.3, 0.5, 0.6, 1.5, 3.0]);
+        assert_eq!(names, "a0 a4 a10");
+        assert_eq!(alpha, Some(0.5));
+        // The last frame of a loop is the first one of the next.
+        let (names, _) = told("loop", &[0.1, 0.5, 0.9, 1.1, 1.5]);
+        assert_eq!(names, "a0 a4 a0 a10 a4");
+        // Back and forth: the frame 4 comes again at 16.
+        let (names, _) = told("mirror", &[0.5, 1.2, 1.5, 1.7]);
+        assert_eq!(names, "a0 a4 a10 a4");
+    }
+
+    #[test]
+    fn scripts_read_the_bones_of_a_puppet() {
+        let mut engine = engine();
+        let source = "const about = () => [thisLayer.getBoneCount(), thisLayer.getBoneIndex('head'),
+                thisLayer.getBoneIndex('tail'), thisLayer.getBoneParentIndex('head')].join();
+            export function update(value) {
+                shared.bones = about();
+                if (value === 0) return value;
+                const at = thisLayer.getBoneTransform('head').translation();
+                const angle = thisLayer.getLocalBoneAngles(0).z;
+                shared.head = [at.x, at.y, thisLayer.getLocalBoneOrigin(1).x, angle].map(Math.round);
+                shared.angle = angle;
+                return value; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        engine.set_puppets(&[ScriptPuppet {
+            layer: "Cover".to_string(),
+            bones: vec![("hip".to_string(), -1), ("head".to_string(), 0)],
+            clips: Vec::new(),
+            animations: Vec::new(),
+        }]);
+        engine.update_f32(script, 0.0);
+        assert_eq!(engine.shared_values()["bones"], "2,1,-1,0");
+        assert_eq!(engine.take_scene_ops().read_puppets, None);
+
+        // The layer is at (100, 50) and twice as big, and the hip turns the head to its left.
+        let place = [
+            2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 50.0, 0.0, 1.0,
+        ];
+        let hip = [
+            0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0,
+        ];
+        let head = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0,
+        ];
+        engine.set_poses(&[ScriptPose {
+            layer: "Cover",
+            place,
+            bones: vec![hip, head],
+        }]);
+        engine.update_f32(script, 1.0);
+        let shared = engine.shared_values();
+        assert_eq!(shared["head"], serde_json::json!([120, 60, 5, 2]));
+        assert_eq!(
+            shared["angle"].as_f64().unwrap() as f32,
+            std::f32::consts::FRAC_PI_2
+        );
+        let read = Some(vec!["Cover".to_string()]);
+        assert_eq!(engine.take_scene_ops().read_puppets, read);
+        engine.update_f32(script, 1.0);
+        assert_eq!(engine.take_scene_ops().read_puppets, None);
+    }
+
+    #[test]
     fn scripts_show_and_hide_the_effect_they_belong_to() {
         let mut engine = engine();
         // From a media player of the Workshop: shows the last cover for a second.
@@ -2215,7 +2766,7 @@ export function update() {
                 }
             }
             export function init() { thisLayer.alpha = thisLayer.visible ? 0.5 : 0; }";
-        let effect = engine.add_effect(false);
+        let effect = engine.add_effect("Cover", 0, false);
         let target = ScriptTarget {
             owner: "Cover/effect",
             property: "visible",
@@ -2244,6 +2795,326 @@ export function update() {
         let blink = compile(&mut engine, target, blink, &ScriptValue::Bool(false));
         assert!(engine.update_effect(blink, effect));
         assert!(!engine.update_effect(blink, effect));
+    }
+
+    #[test]
+    fn held_scripts_start_when_all_of_them_are_loaded() {
+        let mut engine = engine();
+        engine.hold_scripts();
+        let mut compile = |source: &str| {
+            let no_props = BTreeMap::new();
+            let (initial, layer) = (ScriptValue::Float(1.0), ScriptLayerInfo::default());
+            engine
+                .compile_property("Layer.alpha", source, None, &no_props, &initial, &layer)
+                .expect("script")
+                .0
+        };
+        let first = compile("export function init(value) { shared.first = 5; return value + 1; }");
+        // Workshop 2887099508: a script empties `shared` while it loads.
+        let second = compile("shared.first = 0; export function init() { return shared.first; }");
+        let needed = compile(
+            "let ready; export function init() { ready = true; }
+            export function update() { return ready ? 3 : -1; }",
+        );
+        let broken = compile("export function init() { nothing(); }");
+        let silent = compile("export function init() {} export function cursorClick() {}");
+        assert_eq!(
+            engine.update_f32(needed, 1.0),
+            3.0,
+            "it starts if it is needed"
+        );
+        engine.start_scripts();
+        assert_eq!(engine.update_f32(first, 1.0), 2.0);
+        assert_eq!(engine.update_f32(first, 7.0), 7.0, "only the first time");
+        assert_eq!(engine.update_f32(second, 1.0), 5.0);
+        assert_eq!(engine.update_f32(broken, 1.0), 1.0);
+        // The value that a timeline gave to the property meanwhile is kept.
+        assert_eq!(engine.update_f32(silent, 0.25), 0.25);
+    }
+
+    #[test]
+    fn a_scene_finds_the_animations_of_its_layers() {
+        let mut engine = engine();
+        engine.add_timelines(&[ScriptTimeline {
+            owner: "Title".to_string(),
+            layer: String::new(),
+            property: "alpha".to_string(),
+            name: "fade".to_string(),
+            fps: 30.0,
+            length: 30.0,
+            mode: "single",
+            starts_paused: true,
+            leader: 0,
+            events: Vec::new(),
+        }]);
+        let (_, found) = engine
+            .compile_property(
+                "Other.alpha",
+                "export function init() {
+                    if (thisScene.getAnimation('nothing') !== null) return -1;
+                    thisScene.getAnimation('fade').play();
+                    return thisScene.getAnimation('alpha').isPlaying() ? 1 : 0; }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        assert_eq!(found, ScriptValue::Float(1.0));
+    }
+
+    #[test]
+    fn only_scripts_with_renamed_variables_are_obfuscated() {
+        assert!(!is_obfuscated(
+            "const color = 0x_ff; let a_0x1 = 1; // _0x1"
+        ));
+        let names: String = (0..12).map(|i| format!("var _0x4864a{i}=1;")).collect();
+        assert!(is_obfuscated(&names));
+    }
+
+    #[test]
+    fn scripts_read_the_values_of_timelines_without_changing_them() {
+        let mut engine = engine();
+        engine.register_layer_snapshot(
+            &ScriptLayerInfo {
+                name: "Guide".to_string(),
+                ..Default::default()
+            },
+            None,
+        );
+        let (handle, _) = engine
+            .compile_property(
+                "Text.alpha",
+                "export function update() {
+                    const guide = thisScene.getLayer('Guide');
+                    return guide.visible ? -1 : guide.origin.x + guide.alpha; }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        let values = ScriptLayerChanges {
+            origin: Some([30.0, 0.0, 0.0]),
+            alpha: Some(0.5),
+            visible: Some(false),
+            ..Default::default()
+        };
+        engine.set_layer_values("Guide", &values);
+        assert_eq!(engine.update_f32(handle, 0.0), 30.5);
+        assert!(engine.take_layer_mutations().is_empty());
+    }
+
+    #[test]
+    fn cursor_events_reach_only_the_layers_they_are_for() {
+        let mut engine = engine();
+        let click = "export function cursorClick(event) {
+            const { localPosition: local, worldPosition: world } = event;
+            shared[thisLayer.name] = [local.x, local.y, world.x, thisLayer.size.x]; }";
+        let idle = "export function update(value) { return value; }";
+        for (name, source) in [("Open", click), ("Close", click), ("Picture", idle)] {
+            let layer = ScriptLayerInfo {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            let initial = ScriptValue::Float(0.0);
+            engine
+                .compile_property(name, source, None, &BTreeMap::new(), &initial, &layer)
+                .expect("script");
+        }
+        engine.set_layer_sizes(&[("Open", [8.0, 4.0]), ("Close", [6.0, 2.0])]);
+        let listening = engine.cursor_layers();
+        assert_eq!(listening, ["Open", "Close"].map(String::from).into());
+
+        let hit = CursorHit {
+            layer: "Close".to_string(),
+            local: [3.0, 1.0],
+        };
+        engine.send_cursor_event(
+            CursorEvent::Down,
+            [10.0, 20.0, 0.0],
+            std::slice::from_ref(&hit),
+        );
+        assert!(engine.shared_values().is_empty());
+        engine.send_cursor_event(CursorEvent::Click, [10.0, 20.0, 0.0], &[hit]);
+        let expected = serde_json::json!({ "Close": [3, 1, 10, 6] });
+        assert_eq!(JsonValue::Object(engine.shared_values()), expected);
+    }
+
+    #[test]
+    fn scripts_play_the_animation_layers_of_a_puppet() {
+        let mut engine = engine();
+        let source = "export function update(step) {
+            const idle = thisLayer.getAnimationLayer('Idle');
+            if (step === 1) idle.visible = true;
+            if (step === 2) idle.pause();
+            if (step === 3) {
+                const turn = thisLayer.playSingleAnimation('Turn');
+                turn.addEndedCallback(() => { shared.ended = thisLayer.getAnimationLayerCount(); });
+            }
+            const missing = [thisLayer.getAnimationLayer(5), thisLayer.playSingleAnimation('Fly')];
+            return missing.every((found) => found === null) ? idle.getFrame() : -1; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        let clip = |id, name: &str, length, mode| ScriptClip {
+            id,
+            name: name.to_string(),
+            fps: 10.0,
+            length,
+            mode,
+        };
+        engine.set_puppets(&[ScriptPuppet {
+            layer: "Cover".to_string(),
+            bones: Vec::new(),
+            clips: vec![
+                clip(1, "Breath", 16.0, "loop"),
+                clip(2, "Turn", 10.0, "single"),
+            ],
+            animations: vec![ScriptAnimationLayer {
+                source: 4,
+                clip: 1,
+                name: "Idle".to_string(),
+                rate: 2.0,
+                blend: 1.0,
+                visible: false,
+                additive: false,
+            }],
+        }]);
+        let mut step = |time: f32, step: f32| {
+            engine.begin_frame(0.1, time, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+            let frame = engine.update_f32(script, step);
+            let mut changes = engine.take_layer_mutations();
+            let animations = changes.remove("Cover").and_then(|c| c.animations);
+            (frame, animations, engine.shared_values())
+        };
+        // A hidden layer does not advance.
+        assert_eq!(step(1.0, 0.0), (0.0, None, Default::default()));
+        let idle = ScriptAnimation {
+            source: Some(4),
+            clip: 1,
+            additive: false,
+            controlled: true,
+            visible: true,
+            blend: None,
+            frame: 0.0,
+            speed: 20.0,
+            since: 2.0,
+            once: false,
+            fades: [0.0; 2],
+        };
+        assert_eq!(step(2.0, 1.0).1, Some(vec![idle.clone()]));
+        assert_eq!(step(2.5, 0.0).0, 10.0);
+        let (frame, animations, _) = step(3.0, 2.0);
+        let paused = ScriptAnimation {
+            frame: 20.0,
+            speed: 0.0,
+            since: 3.0,
+            ..idle
+        };
+        assert_eq!((frame, animations), (4.0, Some(vec![paused.clone()])));
+        let turn = ScriptAnimation {
+            source: None,
+            clip: 2,
+            blend: Some(1.0),
+            speed: 10.0,
+            since: 4.0,
+            frame: 0.0,
+            once: true,
+            fades: [0.5; 2],
+            ..paused.clone()
+        };
+        let paused_at = |since| ScriptAnimation {
+            since,
+            ..paused.clone()
+        };
+        assert_eq!(step(4.0, 3.0).1, Some(vec![paused_at(4.0), turn]));
+        // It is removed when it ends.
+        assert_eq!(step(4.9, 0.0).1, None);
+        let (_, animations, shared) = step(5.0, 0.0);
+        assert_eq!(animations, Some(vec![paused_at(5.0)]));
+        assert_eq!(shared["ended"], 1);
+    }
+
+    #[test]
+    fn scripts_switch_effects_clicks_and_the_parallax() {
+        let mut engine = engine();
+        let layer = ScriptLayerInfo {
+            name: "Cover".to_string(),
+            effects: Some(vec![("Blush".to_string(), false), (String::new(), true)]),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&layer, None);
+        let parallax = ScriptParallax {
+            enabled: true,
+            amount: 0.5,
+            delay: 0.25,
+            mouse_influence: 1.0,
+        };
+        engine.set_parallax(&parallax);
+        let source = "export function update(on) {
+            if (thisLayer.getEffect('Glow') !== null || thisLayer.getEffectCount() !== 2) return -1;
+            thisLayer.getEffect('Blush').visible = on;
+            thisLayer.getEffect(1).visible = !on;
+            if (on) { thisLayer.solid = false; thisScene.cameraparallaxmouseinfluence = 0; }
+            return thisScene.cameraparallaxamount; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        assert_eq!(engine.update_f32(script, 0.0), 0.5);
+        assert_eq!(engine.take_layer_mutations(), HashMap::new());
+        assert_eq!(engine.take_scene_ops().parallax, None);
+        engine.update_f32(script, 1.0);
+        let changes = &engine.take_layer_mutations()["Cover"];
+        assert_eq!(changes.effects, Some(vec![true, false]));
+        assert_eq!(changes.solid, Some(false));
+        let still = ScriptParallax {
+            mouse_influence: 0.0,
+            ..parallax
+        };
+        assert_eq!(engine.take_scene_ops().parallax, Some(still));
+    }
+
+    #[test]
+    fn scripts_read_and_change_the_static_camera() {
+        let mut engine = engine();
+        let camera = ScriptCamera {
+            eye: [1.0, 2.0, 3.0],
+            center: [4.0, 5.0, 6.0],
+            up: [0.0, 1.0, 0.0],
+            zoom: 3.0,
+        };
+        engine.set_camera(&camera);
+        let source = "export function update(value) {
+            const camera = thisScene.getCameraTransforms();
+            if (thisScene.setCameraTransforms(null) || thisScene.setCameraTransforms(7)) return -1;
+            camera.eye.x += 10;
+            const kept = { center: 'nowhere', zoom: NaN };
+            const changed = thisScene.setCameraTransforms({ eye: camera.eye, ...kept });
+            return changed ? thisScene.getInitialCameraTransforms().eye.x : -2; }";
+        let (handle, _) = engine
+            .compile_property(
+                "Guide.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(0.0),
+                &ScriptLayerInfo::default(),
+            )
+            .expect("script");
+        assert_eq!(engine.update_f32(handle, 0.0), 1.0);
+        let moved = ScriptCamera {
+            eye: [11.0, 2.0, 3.0],
+            ..camera
+        };
+        assert_eq!(engine.take_scene_ops().camera, Some(moved));
+        assert_eq!(engine.take_scene_ops().camera, None);
     }
 
     #[test]

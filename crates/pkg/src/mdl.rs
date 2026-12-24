@@ -120,6 +120,28 @@ pub struct MdlSkeleton {
     /// On multi-part puppet sprite atlases, these matrices move detached limbs/ears/eyes
     /// from their bind-pose atlas coordinates into the assembled character rest pose.
     pub default_local_poses: Option<Vec<[f32; 16]>>,
+    /// Controllers of the limbs that inverse kinematics moves.
+    pub controllers: Vec<MdlController>,
+}
+
+/// What an [`MdlController`] decides about its limb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdlControllerKind {
+    /// Where the last bone of the limb stays.
+    Target,
+    /// Towards which side the limb bends.
+    Orientation,
+}
+
+/// Controller of a limb that is moved with inverse kinematics, such as an arm or a leg.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlController {
+    /// Last bone of the limb, such as the foot.
+    pub bone: u32,
+    /// What it decides.
+    pub kind: MdlControllerKind,
+    /// Column-major `4×4` transform in model space while the bones are in their bind pose.
+    pub bind_matrix: [f32; 16],
 }
 
 /// Playback wrap mode for a skeletal animation clip.
@@ -169,6 +191,11 @@ pub struct MdlAnimation {
     pub frame_count: u32,
     /// Per-bone keyframe sequences indexed by bone index.
     pub bone_tracks: Vec<Vec<MdlBoneKeyframe>>,
+    /// Bones that the clip leaves to the other ones ("Select Animation Bones" in the editor). Their
+    /// tracks hold the pose at rest.
+    pub excluded_bones: Vec<bool>,
+    /// Keyframes of each of [`MdlSkeleton::controllers`], in model space.
+    pub controller_tracks: Vec<MdlControllerTrack>,
     /// Auxiliary per-frame scalar tracks (e.g. texture channelmap blend weights).
     pub extra_tracks: Vec<Vec<f32>>,
     /// Optional per-bone alpha/visibility keyframe tracks (`MDLA0006` `has_alpha != 0`),
@@ -176,6 +203,15 @@ pub struct MdlAnimation {
     pub bone_alpha_tracks: Vec<Vec<f32>>,
     /// Morph target weights over the clip (`MDLA0006` `has_morph != 0`).
     pub morph_tracks: Vec<MdlMorphTrack>,
+}
+
+/// Keyframes of an [`MdlController`] over a clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlControllerTrack {
+    /// Whether the clip leaves it at rest, which is then what the keyframes hold.
+    pub excluded: bool,
+    /// One transform per frame (`frame_count + 1`).
+    pub keyframes: Vec<MdlBoneKeyframe>,
 }
 
 /// Weight of one morph target at every frame of a clip.
@@ -392,7 +428,10 @@ impl MdlFile {
                 attachments = parse_mdat_section(&mut r)?;
             } else if peek == b"MDLA" {
                 // A clip that cannot be read must not cost the ones before it.
-                let _ = parse_mdla_section(&mut r, &mut animations);
+                let controllers = skeleton
+                    .as_ref()
+                    .map_or(0, |skeleton: &MdlSkeleton| skeleton.controllers.len());
+                let _ = parse_mdla_section(&mut r, controllers, &mut animations);
             } else if peek == b"MDMP" {
                 morphs = parse_mdmp_section(&mut r).ok();
             } else if let Some(rel) = find_next_mdl_section(&bytes[r.position()..]) {
@@ -633,10 +672,7 @@ fn parse_mdls_section(r: &mut BinReader<'_>) -> Result<MdlSkeleton> {
                 context: format!("MDLS bone `{name}` matrix_byte_size {matrix_bytes} != 64"),
             });
         }
-        let mut bind_local_matrix = [0.0f32; 16];
-        for slot in &mut bind_local_matrix {
-            *slot = r.read_f32("MDLS bone bind_local_matrix")?;
-        }
+        let bind_local_matrix = read_mat4(r, "MDLS bone bind_local_matrix")?;
         let constraints_json = r.read_nul_string(MAX_JSON_LEN, "MDLS bone constraints_json")?;
         bones.push(MdlBone {
             name,
@@ -647,27 +683,14 @@ fn parse_mdls_section(r: &mut BinReader<'_>) -> Result<MdlSkeleton> {
         });
     }
 
-    // Optional default assembled pose matrices (`MDLS0002` tail): 2 flag bytes + `has_default_pose`.
-    let mut default_local_poses = None;
-    if section_end >= r.position() + 3 {
-        let _flag0 = r.read_u8("MDLS tail flag0")?;
-        let _flag1 = r.read_u8("MDLS tail flag1")?;
-        let has_default_pose = r.read_u8("MDLS tail has_default_pose")?;
-        let needed = (bone_count as usize).saturating_mul(64);
-        if has_default_pose != 0 && section_end >= r.position() + needed {
-            let mut poses = Vec::with_capacity(bone_count as usize);
-            for _ in 0..bone_count {
-                let mut m = [0.0f32; 16];
-                for slot in &mut m {
-                    *slot = r.read_f32("MDLS default_local_pose")?;
-                }
-                poses.push(m);
-            }
-            default_local_poses = Some(poses);
-        }
-    }
+    // What cannot be read there must not cost the skeleton.
+    let (controllers, default_local_poses) = if section_end >= r.position() + 3 {
+        parse_mdls_tail(r, bone_count, section_end).unwrap_or_default()
+    } else {
+        Default::default()
+    };
 
-    // Deterministically advance to `section_end` so trailing IK/physics metadata is skipped safely.
+    // Deterministically advance to `section_end` so trailing physics metadata is skipped safely.
     if section_end >= r.position() {
         r.seek(section_end, "MDLS section_end_offset")?;
     }
@@ -676,7 +699,52 @@ fn parse_mdls_section(r: &mut BinReader<'_>) -> Result<MdlSkeleton> {
         mdls_version,
         bones,
         default_local_poses,
+        controllers,
     })
+}
+
+/// Parses what follows the bones: `controller_count: u16`, then per controller its name, `bone: u32`,
+/// `kind: u32` and a matrix, and at last `has_default_pose: u8` and the matrices of the assembled pose.
+#[allow(clippy::type_complexity)]
+fn parse_mdls_tail(
+    r: &mut BinReader<'_>,
+    bone_count: u32,
+    section_end: usize,
+) -> Result<(Vec<MdlController>, Option<Vec<[f32; 16]>>)> {
+    let controller_count = r.read_u16("MDLS controller_count")?;
+    let mut controllers = Vec::new();
+    for _ in 0..controller_count {
+        let _name = r.read_nul_string(MAX_PATH_LEN, "MDLS controller name")?;
+        let bone = r.read_u32("MDLS controller bone")?;
+        let kind = match r.read_u32("MDLS controller kind")? {
+            0 => MdlControllerKind::Target,
+            _ => MdlControllerKind::Orientation,
+        };
+        let bind_matrix = read_mat4(r, "MDLS controller bind_matrix")?;
+        controllers.push(MdlController {
+            bone,
+            kind,
+            bind_matrix,
+        });
+    }
+
+    let has_default_pose = r.read_u8("MDLS tail has_default_pose")? != 0;
+    let needed = (bone_count as usize).saturating_mul(64);
+    let mut poses = Vec::new();
+    if has_default_pose && section_end >= r.position() + needed {
+        for _ in 0..bone_count {
+            poses.push(read_mat4(r, "MDLS default_local_pose")?);
+        }
+    }
+    Ok((controllers, Some(poses).filter(|poses| !poses.is_empty())))
+}
+
+fn read_mat4(r: &mut BinReader<'_>, what: &'static str) -> Result<[f32; 16]> {
+    let mut matrix = [0.0; 16];
+    for slot in &mut matrix {
+        *slot = r.read_f32(what)?;
+    }
+    Ok(matrix)
 }
 
 fn parse_mdat_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAttachment>> {
@@ -714,7 +782,39 @@ fn parse_mdat_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAttachment>> {
     Ok(attachments)
 }
 
-fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>) -> Result<()> {
+/// Reads the keyframes of a bone or a controller in the clip `name`, and whether the clip leaves it to
+/// the other clips.
+fn read_bone_track(r: &mut BinReader<'_>, name: &str) -> Result<(bool, Vec<MdlBoneKeyframe>)> {
+    let excluded = r.read_u32("MDLA bone_track excluded")? != 0;
+    let byte_len = r.read_u32("MDLA bone_track byte_len")? as usize;
+    if byte_len > MAX_TRACK_BYTES || !byte_len.is_multiple_of(36) {
+        return Err(PkgError::OutOfBounds {
+            context: format!(
+                "MDLA anim `{name}` bone_track byte_len {byte_len} invalid (not multiple of 36)"
+            ),
+        });
+    }
+    let raw = r.read_exact(byte_len, "MDLA bone_track frames")?;
+    let mut tr = BinReader::new(raw);
+    let mut frames = Vec::with_capacity(byte_len / 36);
+    for _ in 0..byte_len / 36 {
+        let mut vec3 = |what| Ok([tr.read_f32(what)?, tr.read_f32(what)?, tr.read_f32(what)?]);
+        frames.push(MdlBoneKeyframe {
+            position: vec3("kf position")?,
+            rotation: vec3("kf rotation")?,
+            scale: vec3("kf scale")?,
+        });
+    }
+    Ok((excluded, frames))
+}
+
+/// `controller_count` is the number of controllers of the skeleton: every clip has a track for each
+/// after the ones of the bones.
+fn parse_mdla_section(
+    r: &mut BinReader<'_>,
+    controller_count: usize,
+    animations: &mut Vec<MdlAnimation>,
+) -> Result<()> {
     let magic = r.read_nul_string(MAX_MAGIC_LEN, "MDLA magic")?;
     let mdla_version = parse_mdl_magic_version(&magic, "MDLA")?;
     let section_end = r.read_u32("MDLA section_end_offset")? as usize;
@@ -745,40 +845,19 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
         }
 
         let mut bone_tracks = Vec::with_capacity(bone_track_count as usize);
+        let mut excluded_bones = Vec::with_capacity(bone_track_count as usize);
         for _ in 0..bone_track_count {
-            let _track_unk = r.read_u32("MDLA bone_track unk")?;
-            let byte_len = r.read_u32("MDLA bone_track byte_len")? as usize;
-            if byte_len > MAX_TRACK_BYTES || !byte_len.is_multiple_of(36) {
-                return Err(PkgError::OutOfBounds {
-                    context: format!(
-                        "MDLA anim `{name}` bone_track byte_len {byte_len} invalid (not multiple of 36)"
-                    ),
-                });
-            }
-            let raw = r.read_exact(byte_len, "MDLA bone_track frames")?;
-            let mut tr = BinReader::new(raw);
-            let kf_count = byte_len / 36;
-            let mut frames = Vec::with_capacity(kf_count);
-            for _ in 0..kf_count {
-                frames.push(MdlBoneKeyframe {
-                    position: [
-                        tr.read_f32("kf pos.x")?,
-                        tr.read_f32("kf pos.y")?,
-                        tr.read_f32("kf pos.z")?,
-                    ],
-                    rotation: [
-                        tr.read_f32("kf rot.x")?,
-                        tr.read_f32("kf rot.y")?,
-                        tr.read_f32("kf rot.z")?,
-                    ],
-                    scale: [
-                        tr.read_f32("kf scale.x")?,
-                        tr.read_f32("kf scale.y")?,
-                        tr.read_f32("kf scale.z")?,
-                    ],
-                });
-            }
-            bone_tracks.push(frames);
+            let (excluded, keyframes) = read_bone_track(r, &name)?;
+            bone_tracks.push(keyframes);
+            excluded_bones.push(excluded);
+        }
+        let mut controller_tracks = Vec::with_capacity(controller_count);
+        for _ in 0..controller_count {
+            let (excluded, keyframes) = read_bone_track(r, &name)?;
+            controller_tracks.push(MdlControllerTrack {
+                excluded,
+                keyframes,
+            });
         }
 
         let extra_track_count = r.read_u32("MDLA anim extra_track_count")?;
@@ -919,6 +998,8 @@ fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>)
             fps,
             frame_count,
             bone_tracks,
+            excluded_bones,
+            controller_tracks,
             extra_tracks,
             bone_alpha_tracks,
             morph_tracks,
@@ -1409,6 +1490,101 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_controllers_of_limbs_and_the_bones_that_a_clip_leaves_out() {
+        let bone = (
+            -1,
+            translation_mat4(0.0, 0.0, 0.0),
+            translation_mat4(0.0, 0.0, 0.0),
+        );
+        let mut out = build_synthetic_puppet_mdl("materials/test.json", &[], &[], &[bone], &[]);
+        let skeleton = find_next_mdl_section(&out).expect("a skeleton");
+        out.truncate(skeleton);
+        let put = |out: &mut Vec<u8>, value: u32| out.extend_from_slice(&value.to_le_bytes());
+        let put_floats = |out: &mut Vec<u8>, values: &[f32]| {
+            for value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+
+        out.extend_from_slice(b"MDLS0002\0");
+        let section_end = out.len();
+        put(&mut out, 0);
+        put(&mut out, 2);
+        for parent in [-1, 0i32] {
+            out.push(0); // name
+            put(&mut out, 1); // flags
+            out.extend_from_slice(&parent.to_le_bytes());
+            put(&mut out, 64);
+            put_floats(&mut out, &translation_mat4(3.0, 0.0, 0.0));
+            out.extend_from_slice(b"{}\0");
+        }
+        out.extend_from_slice(&2u16.to_le_bytes());
+        for (kind, x) in [(1, 5.0), (0, 7.0)] {
+            out.push(0); // name
+            put(&mut out, 1); // bone
+            put(&mut out, kind);
+            put_floats(&mut out, &translation_mat4(x, 0.0, 0.0));
+        }
+        out.push(1); // has_default_pose
+        put_floats(&mut out, &translation_mat4(11.0, 0.0, 0.0));
+        put_floats(&mut out, &translation_mat4(12.0, 0.0, 0.0));
+        let end = out.len() as u32;
+        out[section_end..section_end + 4].copy_from_slice(&end.to_le_bytes());
+
+        out.extend_from_slice(b"MDLA0005\0");
+        let section_end = out.len();
+        put(&mut out, 0);
+        put(&mut out, 2);
+        for id in [21, 22] {
+            put(&mut out, id);
+            put(&mut out, 0);
+            out.extend_from_slice(b"Sway\0loop\0");
+            put_floats(&mut out, &[30.0]);
+            put(&mut out, 0); // frame_count
+            put(&mut out, 0);
+            put(&mut out, 2); // tracks of bones
+            for (excluded, x) in [(1, 11.0), (0, 13.0), (1, 5.0), (0, 8.0)] {
+                put(&mut out, excluded);
+                put(&mut out, 36);
+                put_floats(&mut out, &[x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+            }
+            put(&mut out, 0); // extra_track_count
+            out.extend_from_slice(&[0; 30]);
+        }
+        let end = out.len() as u32;
+        out[section_end..section_end + 4].copy_from_slice(&end.to_le_bytes());
+        out.push(0);
+
+        let parsed = MdlFile::from_bytes(&out).expect("a puppet with a limb");
+        let skeleton = parsed.skeleton.expect("a skeleton");
+        let controllers: Vec<_> = skeleton
+            .controllers
+            .iter()
+            .map(|c| (c.bone, c.kind, c.bind_matrix[12]))
+            .collect();
+        assert_eq!(
+            controllers,
+            [
+                (1, MdlControllerKind::Orientation, 5.0),
+                (1, MdlControllerKind::Target, 7.0),
+            ]
+        );
+        assert_eq!(skeleton.default_local_poses.expect("a pose")[1][12], 12.0);
+        // The second clip is only found if the tracks of the controllers are read too.
+        let ids: Vec<_> = parsed.animations.iter().map(|clip| clip.id).collect();
+        assert_eq!(ids, [21, 22]);
+        let clip = &parsed.animations[1];
+        assert_eq!(clip.bone_tracks.len(), 2);
+        assert_eq!(clip.excluded_bones, [true, false]);
+        let tracks: Vec<_> = clip
+            .controller_tracks
+            .iter()
+            .map(|track| (track.excluded, track.keyframes[0].position[0]))
+            .collect();
+        assert_eq!(tracks, [(true, 5.0), (false, 8.0)]);
+    }
+
+    #[test]
     fn parses_mdla0006_with_bone_alpha_morph_and_extra_tracks() {
         let mut out = build_synthetic_puppet_mdl(
             "materials/test.json",
@@ -1670,7 +1846,7 @@ mod tests {
         let clips: [(u32, &[u16]); 3] = [(5, &[0]), (6, &[1, 2]), (7, &[0])];
         let ids = |bytes: &[u8]| {
             let mut animations = Vec::new();
-            let result = parse_mdla_section(&mut BinReader::new(bytes), &mut animations);
+            let result = parse_mdla_section(&mut BinReader::new(bytes), 0, &mut animations);
             let ids: Vec<u32> = animations.iter().map(|a| a.id).collect();
             (result.is_ok(), ids)
         };
