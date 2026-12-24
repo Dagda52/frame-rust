@@ -1,15 +1,27 @@
 //! RAII wrappers for Win32 handles so OS resources cannot leak.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
+use std::os::windows::io::AsRawHandle;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBRUSH, HDC, HGDIOBJ, ReleaseDC};
 use windows::Win32::System::Power::{HPOWERNOTIFY, UnregisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
-    TIMER_ALL_ACCESS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThreadId,
+    SetWaitableTimer, TIMER_ALL_ACCESS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, UnregisterClassW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, DispatchMessageW, GetMessageW, IsWindow, MSG, MWMO_NONE,
+    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostThreadMessageW,
+    QS_SENDMESSAGE, UnregisterClassW, WM_QUIT,
+};
 use windows::core::PCWSTR;
+
+use crate::error::{DesktopHostError, Result};
 
 /// Owns a high resolution waitable timer (Windows 10 1803 and later).
 #[derive(Debug)]
@@ -93,6 +105,96 @@ impl Drop for OwnedHwnd {
                 if IsWindow(Some(self.0)).as_bool() {
                     let _ = DestroyWindow(self.0);
                 }
+            }
+        }
+    }
+}
+
+/// Owns a window that answers its messages from a thread of its own.
+///
+/// Windows joins the input of Explorer with the one of every window inside the desktop. While the
+/// thread of a wallpaper window is busy, such as loading a scene, the desktop does not get its clicks
+/// either.
+#[derive(Debug)]
+pub(crate) struct WindowThread {
+    hwnd: HWND,
+    thread: Option<JoinHandle<()>>,
+    thread_id: u32,
+}
+
+impl WindowThread {
+    /// Starts the thread. It makes the window with `create` and destroys it when this is dropped.
+    pub(crate) fn spawn(
+        create: impl FnOnce() -> Result<OwnedHwnd> + Send + 'static,
+    ) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let answer = move || {
+            let window = match create() {
+                Ok(window) => window,
+                Err(err) => {
+                    let _ = sender.send(Err(err));
+                    return;
+                }
+            };
+            // SAFETY: Only reads the number of this thread.
+            let thread_id = unsafe { GetCurrentThreadId() };
+            let _ = sender.send(Ok((window.as_isize(), thread_id)));
+            let mut msg = MSG::default();
+            // SAFETY: Standard message loop of the thread that owns `window`.
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let thread = std::thread::Builder::new()
+            .name("wallpaper-window".to_string())
+            .spawn(answer)
+            .map_err(|_| DesktopHostError::InvalidWindowHandle("no thread for the window"))?;
+        let (hwnd, thread_id) = receiver
+            .recv()
+            .map_err(|_| DesktopHostError::InvalidWindowHandle("the window thread ended"))??;
+        Ok(Self {
+            hwnd: HWND(hwnd as *mut _),
+            thread: Some(thread),
+            thread_id,
+        })
+    }
+
+    /// Returns the underlying raw `HWND`.
+    #[must_use]
+    pub(crate) const fn raw(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Returns the raw handle as an `isize` suitable for `raw-window-handle` or FFI.
+    #[must_use]
+    pub(crate) fn as_isize(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+}
+
+impl Drop for WindowThread {
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let thread_handle = HANDLE(thread.as_raw_handle());
+        // SAFETY: The thread has a message queue because it made a window, and its handle stays open
+        // until `thread` is dropped. The parent of the window can be in this thread, so the messages
+        // that it gets while the window goes away are answered.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            let mut msg = MSG::default();
+            while MsgWaitForMultipleObjectsEx(
+                Some(&[thread_handle]),
+                2000,
+                QS_SENDMESSAGE,
+                MWMO_NONE,
+            )
+            .0 == WAIT_OBJECT_0.0 + 1
+            {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
             }
         }
     }
