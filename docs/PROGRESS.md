@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-24)** — `#94` after the owner's test: `Ctrl+Alt+R` was held by another program, so `Ctrl+Alt+Shift+R` replays too; a video shorter than its limit or almost over now ends on its last frame instead of looping and freezing; the option is hidden for pictures and GIFs on Windows. The back-and-forth the owner saw at the stop was not reproduced.
 - **Unreleased (`main`, 2026-12-24)** — `#94`: a video can loop (default), play once, or stop after 5–60 s and hold its last frame; `Ctrl+Alt+R` plays it again (Windows, only held while such a wallpaper exists). Local videos only, not YouTube; no reverse playback.
 - **Unreleased (`main`, 2026-12-24)** — `#151`: the opt-in single video decoder now also serves all-displays wallpapers and YouTube, and falls back to one player per display if Windows refuses. The default stays off; the larger demuxer cache and the automatic scaling downgrade were not taken. Not tried on two monitors.
 - **Unreleased (`main`, 2026-12-24)** — self-update no longer writes and runs a PowerShell script: a copy of the manager (`frame-rust-updater.exe`) waits, runs `msiexec` and starts the program again. CI installs an MSI and updates it that way. Updating *from* 3.1.0 or older still uses the old version's script.

@@ -1378,16 +1378,27 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         for (name, player) in &mut players {
             let _ = player.drain_events();
             let mut should_pause = is_paused(name);
-            if let Some(seconds) = display_ov.stop_after
-                && limits.entry(name.clone()).or_default().update(
+            if let Some(seconds) = display_ov.stop_after {
+                let position = play_limit::Position {
+                    at_end: player.eof_reached(),
+                    secs: player.position_secs(),
+                    length: player.duration_secs(),
+                };
+                match limits.entry(name.clone()).or_default().update(
                     seconds,
                     Instant::now(),
                     should_pause,
-                    player.eof_reached(),
-                )
-            {
-                finished.insert(name.clone());
-                should_pause = true;
+                    position,
+                ) {
+                    play_limit::Step::Play => {}
+                    play_limit::Step::PlayToEnd => {
+                        let _ = player.set_looping(false);
+                    }
+                    play_limit::Step::Stop => {
+                        finished.insert(name.clone());
+                        should_pause = true;
+                    }
+                }
             }
             if let Err(err) = player.set_paused(should_pause) {
                 eprintln!("Pause update warning on {name}: {err}");

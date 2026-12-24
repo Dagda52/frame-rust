@@ -3203,7 +3203,10 @@
         const stopRow = document.getElementById("wp-stop-row");
         const stopSel = document.getElementById("wp-stop-after");
         if (stopRow && stopSel) {
-          stopRow.hidden = wp.wallpaperType !== "Video";
+          // Pictures and GIFs are listed as videos, but on Windows libmpv does not show them.
+          const isPicture = /\.(gif|png|jpe?g|webp|bmp)$/i.test(wp.path || "") &&
+            document.documentElement.dataset.platform !== "linux";
+          stopRow.hidden = wp.wallpaperType !== "Video" || isPicture;
           const limit = Number.isFinite(Number(wp.stopAfter)) ? Number(wp.stopAfter) : -1;
           // A number set by hand in the settings file still shows.
           if (![...stopSel.options].some((o) => Number(o.value) === limit)) {
