@@ -1192,17 +1192,23 @@ fn system_font_path(candidates: &[&str]) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Where Arch, Debian/Ubuntu and Fedora keep the fallback fonts; avoids a fontconfig dependency.
+#[cfg(target_os = "linux")]
+const LINUX_FONT_DIRS: [&str; 8] = [
+    "/usr/share/fonts/TTF",
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts/truetype/liberation2",
+    "/usr/share/fonts/Adwaita",
+    "/usr/share/fonts/noto",
+    "/usr/share/fonts/dejavu-sans-fonts",
+    "/usr/share/fonts/liberation-sans-fonts",
+    "/usr/share/fonts/google-noto",
+];
+
 #[cfg(target_os = "linux")]
 fn system_font_path(candidates: &[&str]) -> Option<PathBuf> {
-    let font_dirs = [
-        "/usr/share/fonts/TTF",
-        "/usr/share/fonts/truetype/dejavu",
-        "/usr/share/fonts/truetype/liberation2",
-        "/usr/share/fonts/Adwaita",
-        "/usr/share/fonts/noto",
-    ];
     candidates.iter().find_map(|name| {
-        font_dirs
+        LINUX_FONT_DIRS
             .iter()
             .map(|dir| Path::new(dir).join(name))
             .find(|path| path.is_file())
@@ -1211,13 +1217,7 @@ fn system_font_path(candidates: &[&str]) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn load_system_font_candidates(candidates: &[&str]) -> Option<Vec<u8>> {
-    let font_dirs = [
-        Path::new("/usr/share/fonts/TTF"),
-        Path::new("/usr/share/fonts/truetype/dejavu"),
-        Path::new("/usr/share/fonts/truetype/liberation2"),
-        Path::new("/usr/share/fonts/Adwaita"),
-        Path::new("/usr/share/fonts/noto"),
-    ];
+    let font_dirs = LINUX_FONT_DIRS.map(Path::new);
     candidates
         .iter()
         .find_map(|name| read_system_font(&font_dirs, name))
@@ -1231,14 +1231,7 @@ fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result
         return Ok(bytes);
     }
 
-    // Common Arch and Debian/Ubuntu font locations; avoid a fontconfig dependency.
-    let font_dirs = [
-        Path::new("/usr/share/fonts/TTF"),
-        Path::new("/usr/share/fonts/truetype/dejavu"),
-        Path::new("/usr/share/fonts/truetype/liberation2"),
-        Path::new("/usr/share/fonts/Adwaita"),
-        Path::new("/usr/share/fonts/noto"),
-    ];
+    let font_dirs = LINUX_FONT_DIRS.map(Path::new);
     if let Some(bytes) = font_path.and_then(|p| read_system_font(&font_dirs, p)) {
         return Ok(bytes);
     }
