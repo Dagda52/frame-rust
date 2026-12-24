@@ -138,6 +138,9 @@ pub struct VideoPlayerConfig {
     pub flip_x: bool,
     /// Mirror video vertically via `vf=vflip` (#93).
     pub flip_y: bool,
+    /// Which part stays in view when the picture is cut to fill the display, from `0.0` (left or
+    /// top edge) to `1.0`; `0.5` is the middle.
+    pub position: (f32, f32),
     /// Loop file seamlessly forever (`true` by default for wallpapers).
     pub loop_file: bool,
     /// Optional explicit D3D11 adapter name (e.g. `"AMD Radeon 780M Graphics"`) to keep
@@ -189,6 +192,7 @@ impl Default for VideoPlayerConfig {
             gamma: 0.0,
             flip_x: false,
             flip_y: false,
+            position: (0.5, 0.5),
             loop_file: true,
             d3d11_adapter: None,
             stream_mode: false,
@@ -519,6 +523,18 @@ impl VideoPlayer {
         let scale_opts = config.scale_mode.mpv_properties();
         handle.set_option_string("keepaspect", scale_opts.keepaspect)?;
         handle.set_option_string("panscan", scale_opts.panscan)?;
+        // mpv counts from -1 (left, top) to 1.
+        for (option, at) in [
+            ("video-align-x", config.position.0),
+            ("video-align-y", config.position.1),
+        ] {
+            let align = (f64::from(at.clamp(0.0, 1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            if align.abs() > 1e-3
+                && let Err(err) = handle.set_option_string(option, &format!("{align:.3}"))
+            {
+                tracing::debug!(option, error = %err, "picture position not applied");
+            }
+        }
         handle.set_option_string("video-unscaled", scale_opts.video_unscaled)?;
 
         handle.initialize()?;

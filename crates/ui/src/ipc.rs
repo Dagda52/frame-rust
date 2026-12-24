@@ -129,6 +129,11 @@ pub enum UiRequest {
         /// Mirror wallpaper vertically (#93).
         #[serde(default)]
         flip_y: Option<bool>,
+        /// Which part `cover` keeps in view, `0.0..=1.0` across and down.
+        #[serde(default)]
+        position_x: Option<f32>,
+        #[serde(default)]
+        position_y: Option<f32>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -154,6 +159,11 @@ pub enum UiRequest {
         /// Currently selected active playlist ID (`None` = All / Favorites).
         #[serde(default)]
         active_playlist_id: Option<String>,
+    },
+    /// Persist the folders the library is sorted into.
+    SaveFolders {
+        /// All user-defined folders.
+        folders: Vec<NamedPlaylist>,
     },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
@@ -681,6 +691,10 @@ pub struct UiWallpaperItem {
     pub flip_x: bool,
     /// Per-wallpaper vertical mirror toggle (#93).
     pub flip_y: bool,
+    /// Which part `cover` keeps in view, `0.0..=1.0` across.
+    pub position_x: f32,
+    /// The same from top to bottom.
+    pub position_y: f32,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -833,6 +847,8 @@ pub struct UiSettingsDto {
     pub app_rules: Vec<AppRule>,
     /// User-defined named playlists.
     pub playlists: Vec<NamedPlaylist>,
+    /// Folders the library is sorted into.
+    pub library_folders: Vec<NamedPlaylist>,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
     /// Optional per-display playlist and interval overrides (#78).
@@ -901,6 +917,7 @@ impl From<&AppSettings> for UiSettingsDto {
             global_hotkeys_enabled: s.global_hotkeys_enabled,
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
+            library_folders: s.library_folders.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
             monitor_playlists: s.monitor_playlists.clone(),
             hidden_count: s.hidden_wallpapers.len(),
@@ -1179,6 +1196,8 @@ fn imported_path_to_ui(
             gamma: disp.gamma,
             flip_x: disp.flip_x,
             flip_y: disp.flip_y,
+            position_x: disp.position_x,
+            position_y: disp.position_y,
         });
     }
 
@@ -1267,6 +1286,8 @@ fn imported_path_to_ui(
         gamma: disp.gamma,
         flip_x: disp.flip_x,
         flip_y: disp.flip_y,
+        position_x: disp.position_x,
+        position_y: disp.position_y,
     })
 }
 
@@ -1339,6 +1360,8 @@ fn wallpaper_entry_to_ui(
         gamma: disp.gamma,
         flip_x: disp.flip_x,
         flip_y: disp.flip_y,
+        position_x: disp.position_x,
+        position_y: disp.position_y,
     }
 }
 

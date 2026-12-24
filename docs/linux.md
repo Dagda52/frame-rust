@@ -38,7 +38,7 @@ display that has its own wallpaper.
 | Global shortcuts | Through the desktop portal; GNOME 48 or newer |
 | Media information for visualisers | Through MPRIS, without album art |
 | Volume slider of web wallpapers | No effect (the same as on Windows) |
-| Packages | `.deb` on Releases; Arch `PKGBUILD` for local builds |
+| Packages | `.deb`, Arch `.pkg.tar.zst` from the Arch release workflow, Arch `PKGBUILD` for local builds |
 | Tested desktops | GNOME 50 mainly; GNOME 51 in a virtual machine; Hyprland basics only |
 
 ## Ubuntu dependencies
@@ -258,12 +258,14 @@ Video textures in scenes, including embedded MP4, need `libmpv2`.
 
 ## Packaging
 
-For Arch Linux, the [development package recipe](../linux/packaging/arch/README.md)
-builds both programs for installation with `pacman`.
+For Arch Linux, the [package recipe](../linux/packaging/arch/README.md) builds
+both programs for installation with `pacman`. The container builder packages
+the checked-out commit in a disposable Arch environment.
 
 ```sh
-linux/packaging/build-deb.sh          # dist/frame-rust_<version>_amd64.deb
-linux/packaging/build-appimage.sh     # AppDir, plus an AppImage if appimagetool is installed
+linux/packaging/build-arch-in-container.sh  # dist/frame-rust-git-*.pkg.tar.zst
+linux/packaging/build-deb.sh                # dist/frame-rust_<version>_amd64.deb
+linux/packaging/build-appimage.sh           # AppDir, plus an AppImage if appimagetool is installed
 ```
 
 `--profile dev` builds a quick unoptimized package for testing. The `.deb`
@@ -292,24 +294,31 @@ On every push and pull request to `main`, `.github/workflows/ci.yml` runs:
 | Windows fmt + clippy + test | unchanged |
 | Linux fmt + clippy + test | `cargo xtask ci`, `shellcheck` on the Linux scripts, the D-Bus tests against mock services |
 | Linux .deb build + install test | builds the `.deb` on Ubuntu 24.04, then in clean 24.04 and 26.04 containers installs it without recommended packages, checks it and removes it |
+| Arch Linux package build + install test | builds the `.pkg.tar.zst` in an Arch container, then checks installation, wallpaper rendering and removal in a clean Arch container |
 
-The last job keeps the `.deb` as the workflow artifact `frame-rust-deb` for seven days, so a pull
-request can be tried without building it. To run its checks locally with podman:
+The packaging jobs keep the Debian package as the `frame-rust-deb` workflow
+artifact and the Arch package as `frame-rust-arch` for seven days, so reviewers
+can try a pull request without building it. To run the packaging checks locally
+with Podman, use the following commands with an empty `dist` directory. If it
+contains older packages, pass the exact new archive path to each test.
 
 ```sh
 linux/packaging/build-deb.sh
 CONTAINER_ENGINE=podman linux/packaging/test-deb-in-containers.sh dist/*.deb
+CONTAINER_ENGINE=podman linux/packaging/build-arch-in-container.sh
+CONTAINER_ENGINE=podman linux/packaging/test-arch-in-container.sh dist/frame-rust-git-*.pkg.tar.zst
 ```
 
 A locally built package depends on the libraries of the machine that built it, so the 24.04 check
 only passes for a package built on 24.04.
 
 To release, set the version in `Cargo.toml`, commit, and push the tag `v<version>`.
-`.github/workflows/release.yml` builds the Windows files and creates the release. Only after that
-succeeds, a second job checks that the tag matches the version, builds and tests the `.deb`,
-attests it and adds it to the release with its own `SHA256SUMS-linux.txt`. `SHA256SUMS.txt` stays
-as the Windows job wrote it, because the Windows updater reads it. If the Linux job fails, the
-Windows release is already complete; rerun only the failed job.
+`.github/workflows/release.yml` builds the Windows files and creates the release. When that
+succeeds, the Debian and Arch jobs check that the tag matches the workspace version, build and
+test their respective packages, attest them and attach them to the release. Each has its own
+checksum file, `SHA256SUMS-linux.txt` for Debian and `SHA256SUMS-arch.txt` for Arch.
+`SHA256SUMS.txt` stays as the Windows job wrote it, because the Windows updater reads it.
+If either Linux job fails, rerun the failed job.
 
 No AppImage is released: `build-appimage.sh` does not bundle WebKitGTK or libmpv, so the image
 does not start on a system without them.

@@ -167,3 +167,47 @@ jobs:
             dist/SHA256SUMS-linux.txt
           fail_on_unmatched_files: true
           prerelease: ${{ github.ref_name == 'v3.1.0' }}
+
+  build-arch-release:
+    name: Build Arch Linux package
+    needs: build-windows-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # add files to the release
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the VCS package version includes the revision count
+          persist-credentials: false
+
+      - name: Check that the tag matches the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: linux/packaging/check-release-tag.sh "$TAG"
+
+      - name: Build Arch package
+        run: ARCH_PACMAN_CACHE="$RUNNER_TEMP/frame-rust-arch-cache" linux/packaging/build-arch-in-container.sh --out dist
+
+      - name: Install, check and remove the Arch package
+        run: ARCH_PACMAN_CACHE="$RUNNER_TEMP/frame-rust-arch-cache" linux/packaging/test-arch-in-container.sh dist/frame-rust-git-*.pkg.tar.zst
+
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum -- frame-rust-git-*.pkg.tar.zst > SHA256SUMS-arch.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/frame-rust-git-*.pkg.tar.zst
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/frame-rust-git-*.pkg.tar.zst
+            dist/SHA256SUMS-arch.txt
+          fail_on_unmatched_files: true
+          prerelease: ${{ github.ref_name == 'v3.1.0' }}

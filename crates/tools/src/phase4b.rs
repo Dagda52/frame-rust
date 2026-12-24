@@ -238,6 +238,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         let disp =
             saved_settings.display_override_for_path(preset_dir.as_deref().unwrap_or(&scene_path));
         quality.alignment = SceneAlignment::parse(&disp.alignment);
+        quality.position = [disp.position_x, disp.position_y];
         quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
     }
     let t0 = Instant::now();
@@ -552,6 +553,7 @@ impl SceneRenderBundle {
             quality = SceneQualityConfig::from_settings(&settings);
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
+            quality.position = [disp.position_x, disp.position_y];
             quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
             merged_overrides.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {

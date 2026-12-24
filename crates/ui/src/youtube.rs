@@ -55,6 +55,8 @@ pub struct YouTubeToolStatus {
     pub ytdlp_installed: bool,
     /// Reported `yt-dlp --version` string (if installed and runnable).
     pub ytdlp_version: Option<String>,
+    /// `true` when that version is old enough that YouTube is likely to refuse it.
+    pub ytdlp_outdated: bool,
     /// Resolved path to the external `yt-dlp` binary.
     pub ytdlp_path: Option<String>,
     /// `true` when an external `ffmpeg` binary is available for merging high-res video+audio.
@@ -160,6 +162,7 @@ pub fn check_ytdlp_status() -> YouTubeToolStatus {
         return YouTubeToolStatus {
             ytdlp_installed: false,
             ytdlp_version: None,
+            ytdlp_outdated: false,
             ytdlp_path: None,
             ffmpeg_installed,
             libmpv_available,
@@ -181,11 +184,44 @@ pub fn check_ytdlp_status() -> YouTubeToolStatus {
 
     YouTubeToolStatus {
         ytdlp_installed: true,
+        ytdlp_outdated: version
+            .as_deref()
+            .is_some_and(|v| is_outdated_ytdlp(v, today())),
         ytdlp_version: version,
         ytdlp_path: Some(ytdlp_path.to_string_lossy().into_owned()),
         ffmpeg_installed,
         libmpv_available,
     }
+}
+
+/// yt-dlp itself warns that a release this many days old is out of date: YouTube changes often.
+const YTDLP_STALE_DAYS: i64 = 90;
+
+/// Days since 1970-01-01.
+fn today() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs() / 86_400).unwrap_or(0))
+}
+
+/// Whether the release date in a version like `2026.07.04` or `2026.07.04.232829` is long past.
+fn is_outdated_ytdlp(version: &str, today: i64) -> bool {
+    let mut parts = version
+        .split('.')
+        .map(|part| part.trim().parse::<i64>().ok());
+    let (Some(Some(year)), Some(Some(month)), Some(Some(day))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(2000..3000).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    // Civil date to day number (proleptic Gregorian, years starting in March).
+    let y = if month <= 2 { year - 1 } else { year };
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let released = 365 * y + y / 4 - y / 100 + y / 400 + of_year - 719_468;
+    today - released > YTDLP_STALE_DAYS
 }
 
 /// Checks `libmpv-2.dll` availability via `frame-tools probe-libmpv` so `frame-ui` never
@@ -980,6 +1016,9 @@ fn summarize_ytdlp_error(stderr: &str) -> String {
         return "YouTube requested bot verification. Try again later or update your external yt-dlp."
             .to_string();
     }
+    if low.contains("403") {
+        return "YouTube refused the download (403). Update yt-dlp, then try again.".to_string();
+    }
     if last_err.is_empty() {
         return "yt-dlp failed. Make sure yt-dlp is up to date and the URL is accessible."
             .to_string();
@@ -1004,6 +1043,18 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tells_an_old_ytdlp_by_its_date() {
+        // 2026-12-24 is day 20811 since 1970.
+        let today = 20_811;
+        assert!(super::is_outdated_ytdlp("2026.07.04", today));
+        assert!(!super::is_outdated_ytdlp("2026.12.12", today));
+        assert!(!super::is_outdated_ytdlp("2026.09.25", today));
+        assert!(super::is_outdated_ytdlp("2026.09.24.123456", today));
+        assert!(!super::is_outdated_ytdlp("nightly", today));
+        assert!(!super::is_outdated_ytdlp("2026.13.01", today));
+    }
+
     use super::*;
 
     #[test]
@@ -1051,6 +1102,12 @@ mod tests {
 
     #[test]
     fn summarizes_common_ytdlp_errors() {
+        assert!(
+            summarize_ytdlp_error(
+                "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+            )
+            .contains("Update yt-dlp")
+        );
         assert!(summarize_ytdlp_error("ERROR: Private video").contains("private"));
         assert!(
             summarize_ytdlp_error("ERROR: Sign in to confirm you're not a bot")

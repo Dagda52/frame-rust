@@ -176,6 +176,8 @@ pub struct SceneQualityConfig {
     pub ssao_enabled: bool,
     /// Aspect-ratio alignment mode (`Cover`, `Contain`, `Stretch`, `Center`).
     pub alignment: SceneAlignment,
+    /// Which part stays in view when `Cover` cuts the scene, from `0.0` (left or top edge) to `1.0`.
+    pub position: [f32; 2],
     /// Omit `SceneNode::Text` layers during rendering (used for static desktop/lock-screen stills
     /// so clocks, dates, and live readouts do not freeze at capture time).
     pub skip_text: bool,
@@ -193,6 +195,7 @@ impl Default for SceneQualityConfig {
             reflections_enabled: true,
             ssao_enabled: true,
             alignment: SceneAlignment::Cover,
+            position: [0.5; 2],
             skip_text: false,
             color: ColorAdjustments::default(),
         }
@@ -216,6 +219,7 @@ impl SceneQualityConfig {
             reflections_enabled: s.reflections_enabled,
             ssao_enabled: s.ssao_enabled,
             alignment: SceneAlignment::Cover,
+            position: [0.5; 2],
             skip_text: false,
             color: ColorAdjustments::default(),
         }
@@ -1247,6 +1251,21 @@ fn normalize_vec3(v: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 1.0, 0.0]
     }
+}
+
+/// Projection and eye of an orthographic scene that shows `visible` units around `center`.
+fn ortho_view(center: [f32; 2], visible: [f32; 2]) -> (Mat4, [f32; 3]) {
+    let [cx, cy] = center;
+    let [width, height] = visible;
+    let projection = Mat4::ortho_wgpu(
+        cx - width * 0.5,
+        cx + width * 0.5,
+        cy - height * 0.5,
+        cy + height * 0.5,
+        -10000.0,
+        10000.0,
+    );
+    (projection, [cx, cy, 1000.0])
 }
 
 /// Converts a Wallpaper Engine 3D camera object's `origin` + Euler `angles` (`[pitch, yaw, roll]`
@@ -2670,6 +2689,8 @@ struct SceneTransformEntry {
     parallax_depth: [f32; 2],
     static_local: Mat4,
     static_visible: bool,
+    /// Applied to the children of a composition layer that holds them; see [`content_warp`].
+    content_warp: Option<Mat4>,
 }
 
 struct TransformEvalScratch {
@@ -2683,12 +2704,16 @@ pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
     alignment: SceneAlignment,
+    position: [f32; 2],
+    /// How far `position` moves the view from the middle, in scene units.
+    position_shift: Cell<[f32; 2]>,
     skip_text: bool,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
     zoom: Cell<f32>,
     zoom_timeline: Option<(BoundTimeline, f32)>,
     zoom_script: Option<ScriptedF32>,
+    camera_origin_script: Option<ScriptedVec3>,
     /// Layers that listen to the cursor or stop clicks, from bottom to top.
     cursor_targets: Vec<CursorTarget>,
     cursor: RefCell<CursorState>,
@@ -3497,7 +3522,7 @@ impl SceneRenderer {
                 let scale = obj
                     .scale
                     .as_ref()
-                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .and_then(|d| dynamic_to_scale(d, &user_props))
                     .unwrap_or([1.0, 1.0, 1.0]);
                 let angles = obj
                     .angles
@@ -3506,7 +3531,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = parallax_depth_of(obj);
+                let parallax_depth = parallax_depth_of(obj, &user_props);
                 let color = obj
                     .color
                     .as_ref()
@@ -3760,7 +3785,7 @@ impl SceneRenderer {
                 let scale = obj
                     .scale
                     .as_ref()
-                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .and_then(|d| dynamic_to_scale(d, &user_props))
                     .unwrap_or([1.0, 1.0, 1.0]);
                 let angles = obj
                     .angles
@@ -3769,7 +3794,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = parallax_depth_of(obj);
+                let parallax_depth = parallax_depth_of(obj, &user_props);
                 let color = obj
                     .color
                     .as_ref()
@@ -3888,7 +3913,7 @@ impl SceneRenderer {
                 let scale = obj
                     .scale
                     .as_ref()
-                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .and_then(|d| dynamic_to_scale(d, &user_props))
                     .unwrap_or([1.0, 1.0, 1.0]);
                 let angles = obj
                     .angles
@@ -3897,7 +3922,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = parallax_depth_of(obj);
+                let parallax_depth = parallax_depth_of(obj, &user_props);
                 let color = obj
                     .color
                     .as_ref()
@@ -4641,7 +4666,7 @@ impl SceneRenderer {
             let scale = obj
                 .scale
                 .as_ref()
-                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .and_then(|d| dynamic_to_scale(d, &user_props))
                 .unwrap_or([1.0, 1.0, 1.0]);
             let angles = obj
                 .angles
@@ -4649,7 +4674,7 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
             let parent_transform = compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-            let parallax_depth = parallax_depth_of(obj);
+            let parallax_depth = parallax_depth_of(obj, &user_props);
             let color = obj
                 .color
                 .as_ref()
@@ -5542,7 +5567,7 @@ impl SceneRenderer {
             let s = obj
                 .scale
                 .as_ref()
-                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .and_then(|d| dynamic_to_scale(d, &user_props))
                 .unwrap_or([1.0; 3]);
             let a = obj
                 .angles
@@ -5561,9 +5586,10 @@ impl SceneRenderer {
                 parent_id: obj.parent,
                 attachment: obj.attachment.clone(),
                 node_index: node_index_by_doc_idx.get(&doc_idx).copied(),
-                parallax_depth: parallax_depth_of(obj),
+                parallax_depth: parallax_depth_of(obj, &user_props),
                 static_local,
                 static_visible: obj_is_visible(obj, &user_props),
+                content_warp: content_warp(obj),
             });
             transform_by_id.insert(id, entry_idx);
         }
@@ -5650,6 +5676,44 @@ impl SceneRenderer {
                         }
                     }
                 });
+
+        // The stored origin of a scripted camera object is only where the editor left it.
+        let camera_origin_script = active_cam_obj
+            .and_then(|o| o.origin.as_ref())
+            .and_then(DynamicValue::script_binding)
+            .and_then(|(source, properties)| {
+                let engine = ensure_script_engine(
+                    &mut script_engine,
+                    (ortho_w, ortho_h),
+                    &user_props,
+                    &doc.objects,
+                )?;
+                let compiled = engine.compile_property(
+                    "camera.origin",
+                    source,
+                    properties,
+                    &user_props,
+                    &ScriptValue::Vec3(camera_origin),
+                    &ScriptLayerInfo::default(),
+                );
+                match compiled {
+                    Ok((handle, initial)) => {
+                        stats.scripts_loaded += 1;
+                        let initial = match initial {
+                            ScriptValue::Vec3(v) => v,
+                            _ => camera_origin,
+                        };
+                        Some(ScriptedVec3 {
+                            handle,
+                            current: Cell::new(initial),
+                        })
+                    }
+                    Err(err) => {
+                        tracing::warn!("{err}");
+                        None
+                    }
+                }
+            });
 
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
@@ -5852,6 +5916,8 @@ impl SceneRenderer {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
             alignment: quality.alignment,
+            position: quality.position,
+            position_shift: Cell::new([0.0; 2]),
             skip_text: quality.skip_text,
             camera_mode,
             camera_path,
@@ -5866,7 +5932,14 @@ impl SceneRenderer {
             has_camera_layer: active_cam_obj.is_some(),
             zoom_timeline: zoom_timeline.map(|t| (t, zoom)),
             zoom_script,
-            camera_offset: Cell::new([camera_origin[0], camera_origin[1]]),
+            camera_offset: Cell::new(camera_origin_script.as_ref().map_or(
+                [camera_origin[0], camera_origin[1]],
+                |script| {
+                    let [x, y, _] = script.current.get();
+                    [x, y]
+                },
+            )),
+            camera_origin_script,
             camera_origin_timeline,
             visible_size: Cell::new([ortho_w as f32, ortho_h as f32]),
             pixels_per_unit,
@@ -6240,9 +6313,10 @@ impl SceneRenderer {
     fn view_center(&self) -> [f32; 2] {
         let [x, y] = self.camera_offset.get();
         let [eye_x, eye_y, _] = self.static_camera.get().eye;
+        let [shift_x, shift_y] = self.position_shift.get();
         [
-            self.ortho_width * 0.5 + x + eye_x,
-            self.ortho_height * 0.5 + y + eye_y,
+            self.ortho_width * 0.5 + x + eye_x + shift_x,
+            self.ortho_height * 0.5 + y + eye_y + shift_y,
         ]
     }
 
@@ -6854,6 +6928,9 @@ impl SceneRenderer {
                     time_sec,
                     &mut sc.blend_overrides,
                 );
+                let pw = entries[pidx]
+                    .content_warp
+                    .map_or(pw, |warp| Mat4::mul(pw, warp));
                 Mat4::mul(Mat4::mul(pw, att), local)
             } else {
                 local
@@ -6887,6 +6964,9 @@ impl SceneRenderer {
                 time_sec,
                 &mut sc.blend_overrides,
             );
+            let pw = self.transform_entries[pidx]
+                .content_warp
+                .map_or(pw, |warp| Mat4::mul(pw, warp));
             let pt = Mat4::mul(pw, att);
             match &self.nodes[ni] {
                 SceneNode::Image(l) => l.parent_transform.set(pt),
@@ -6904,6 +6984,11 @@ impl SceneRenderer {
             if zoom.is_finite() {
                 self.zoom.set(zoom.max(MIN_ZOOM));
             }
+        }
+        if let Some(script) = &self.camera_origin_script {
+            let value = se.update_vec3(script.handle, script.current.get());
+            script.current.set(value);
+            self.camera_offset.set([value[0], value[1]]);
         }
         for (name, script) in &self.sound_volume_scripts {
             let previous = script.current.get();
@@ -7223,6 +7308,17 @@ impl SceneRenderer {
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
             SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
+        // Only what `Cover` cuts off can be brought into view. The scene's Y points up.
+        let [at_x, at_y] = self.position;
+        self.position_shift
+            .set(if self.alignment == SceneAlignment::Cover {
+                [
+                    (at_x - 0.5) * (self.ortho_width - vis_w).max(0.0),
+                    (0.5 - at_y) * (self.ortho_height - vis_h).max(0.0),
+                ]
+            } else {
+                [0.0; 2]
+            });
         vis_w /= self.zoom.get();
         vis_h /= self.zoom.get();
         self.visible_size.set([vis_w, vis_h]);
@@ -7264,17 +7360,7 @@ impl SceneRenderer {
 
         let mut persp_cam_frame = None;
         let (vp, eye_position) = match self.camera_mode {
-            SceneCameraMode::Ortho => (
-                Mat4::ortho_wgpu(
-                    cx - vis_w * 0.5,
-                    cx + vis_w * 0.5,
-                    cy - vis_h * 0.5,
-                    cy + vis_h * 0.5,
-                    -10000.0,
-                    10000.0,
-                ),
-                [cx, cy, 1000.0],
-            ),
+            SceneCameraMode::Ortho => ortho_view([cx, cy], [vis_w, vis_h]),
             SceneCameraMode::Perspective {
                 fov_deg,
                 near_z,
@@ -7783,6 +7869,12 @@ impl SceneRenderer {
             self.step_layer_scripts(gpu, &mut se, time_sec);
         }
         self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
+        // A script of this frame may have moved the camera of an orthographic scene.
+        let (vp, eye_position) = if matches!(self.camera_mode, SceneCameraMode::Ortho) {
+            ortho_view(self.view_center(), [vis_w, vis_h])
+        } else {
+            (vp, eye_position)
+        };
         let timeline_frames = self.timeline_frames.borrow();
 
         // Ensure on-demand `Depth32Float` attachment matches `(scene_w, scene_h)` for 3D scenes only.
@@ -10097,7 +10189,7 @@ fn ensure_script_engine<'a>(
                     let scale = obj
                         .scale
                         .as_ref()
-                        .and_then(|d| dynamic_to_vec3(d, user_props))
+                        .and_then(|d| dynamic_to_scale(d, user_props))
                         .unwrap_or([1.0, 1.0, 1.0]);
                     let angles = obj
                         .angles
@@ -10211,7 +10303,11 @@ fn build_script_controller(
         }
         origin => vector(origin, 0.0),
     };
-    let scale = vector(&obj.scale, 1.0);
+    let scale = obj
+        .scale
+        .as_ref()
+        .and_then(|d| dynamic_to_scale(d, user_props))
+        .unwrap_or([1.0; 3]);
     let angles = vector(&obj.angles, 0.0);
     let color = vector(&obj.color, 1.0);
     let alpha = obj
@@ -10249,7 +10345,7 @@ fn build_script_controller(
     SceneNode::ScriptController(Box::new(PreparedScriptController {
         name: obj.name.clone(),
         parent_transform: Cell::new(Mat4::identity()),
-        parallax_depth: parallax_depth_of(obj),
+        parallax_depth: parallax_depth_of(obj, user_props),
         visible: Visibility::new(initial_visible),
         origin: Cell::new(origin),
         scale: Cell::new(scale),
@@ -13272,7 +13368,7 @@ fn shown_size(
         };
         if value.has_script() || value.has_animation() {
             scale = f32::INFINITY;
-        } else if let Some([x, y, _]) = dynamic_to_vec3(value, user_props) {
+        } else if let Some([x, y, _]) = dynamic_to_scale(value, user_props) {
             scale *= x.abs().max(y.abs());
         }
     }
@@ -13406,6 +13502,56 @@ fn is_compose_object(obj: &SceneObject) -> bool {
             || low.contains("fullscreenlayer")
             || low.contains("projectlayer")
     })
+}
+
+/// A composition layer that does not copy the scene below it holds its children: Wallpaper Engine
+/// draws them into it and applies its effects to the result. There is no such buffer here, but a
+/// `perspective` effect, the usual one, can be given to the children's places instead: this is the
+/// linear map, in the layer's own units, that comes closest to where it puts them.
+fn content_warp(obj: &SceneObject) -> Option<Mat4> {
+    if !is_compose_object(obj) || copies_background(obj) {
+        return None;
+    }
+    let [width, height] = obj.size.as_deref().and_then(parse_vec2_str)?;
+    let mut effects = obj.effects.iter();
+    let effect = effects.next()?;
+    if effects.next().is_some() || !effect.file.contains("effects/perspective/") {
+        return None;
+    }
+    let values = &effect.passes.first()?.constantshadervalues;
+    let point = |name: &str| values.get(name)?.as_str().and_then(parse_vec2_str);
+    // Where the top left, top right, bottom right and bottom left corners go, `0..1` downwards.
+    let [a, b, c, d] = [
+        point("point0")?,
+        point("point1")?,
+        point("point2")?,
+        point("point3")?,
+    ];
+    let centre: [f32; 2] = std::array::from_fn(|i| (a[i] + b[i] + c[i] + d[i]) * 0.25);
+    let across: [f32; 2] = std::array::from_fn(|i| (b[i] - a[i] + c[i] - d[i]) * 0.5);
+    let down: [f32; 2] = std::array::from_fn(|i| (d[i] - a[i] + c[i] - b[i]) * 0.5);
+    if !(width > 0.0 && height > 0.0) || across.iter().chain(&down).all(|v| v.abs() < 1e-4) {
+        return None;
+    }
+    // From layer units (Y up) to `0..1` (Y down), through the corners, and back.
+    Some(Mat4([
+        across[0],
+        -across[1] * height / width,
+        0.0,
+        0.0,
+        -down[0] * width / height,
+        down[1],
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        (centre[0] - 0.5) * width,
+        (0.5 - centre[1]) * height,
+        0.0,
+        1.0,
+    ]))
 }
 
 /// Whether a composition layer starts as a copy of the scene below it. That is the default; older
@@ -14590,12 +14736,17 @@ fn find_layers(nodes: &[SceneNode], names: &[String]) -> Vec<usize> {
 }
 
 /// How much the parallax moves a layer. One that is attached to another only moves with it.
-fn parallax_depth_of(obj: &SceneObject) -> [f32; 2] {
-    let depth = obj.parallax_depth_camel.as_deref();
+fn parallax_depth_of(obj: &SceneObject, user_props: &BTreeMap<String, Value>) -> [f32; 2] {
+    let depth = obj.parallax_depth_camel.as_ref();
     depth
-        .or(obj.parallax_depth.as_deref())
+        .or(obj.parallax_depth.as_ref())
         .filter(|_| obj.parent.is_none())
-        .and_then(parse_vec2_str)
+        .and_then(|depth| match depth.resolve_value(user_props)? {
+            Value::String(text) => parse_vec2_str(&text),
+            // A slider moves both directions together.
+            Value::Number(n) => n.as_f64().map(|n| [n as f32; 2]),
+            _ => None,
+        })
         .unwrap_or_default()
 }
 
@@ -14637,7 +14788,7 @@ fn compute_parent_transform(
         let o = p
             .origin
             .as_ref()
-            .and_then(|d| dynamic_to_vec3(d, user_props))
+            .and_then(|d| dynamic_to_scale(d, user_props))
             .unwrap_or([0.0; 3]);
         let s = p
             .scale
@@ -14720,6 +14871,15 @@ fn dynamic_to_f32(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Op
     }
 }
 
+/// Like [`dynamic_to_vec3`], but a slider bound to a scale gives one number for all axes.
+fn dynamic_to_scale(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<[f32; 3]> {
+    match dv.resolve_value(user_props)? {
+        Value::String(s) => parse_vec3_str(&s),
+        Value::Number(n) => n.as_f64().map(|n| [n as f32; 3]),
+        _ => None,
+    }
+}
+
 fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<[f32; 3]> {
     match dv.resolve_value(user_props)? {
         Value::String(s) => parse_vec3_str(&s),
@@ -14730,6 +14890,56 @@ fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_bound_to_sliders_keeps_its_place() {
+        // A user-bound `parallaxDepth` used to fail to parse, which dropped the whole layer.
+        let object: SceneObject = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "parallaxDepth": { "user": "depth", "value": "-0.3 -0.3" },
+            "scale": { "user": "size", "value": "0.4 0.4 0.4" },
+        }))
+        .unwrap();
+        let sliders = BTreeMap::from([
+            ("depth".to_string(), Value::from(0.5)),
+            ("size".to_string(), Value::from(2.0)),
+        ]);
+        assert_eq!(parallax_depth_of(&object, &sliders), [0.5, 0.5]);
+        assert_eq!(parallax_depth_of(&object, &BTreeMap::new()), [-0.3, -0.3]);
+        let scale = object.scale.as_ref().unwrap();
+        assert_eq!(dynamic_to_scale(scale, &sliders), Some([2.0; 3]));
+    }
+
+    #[test]
+    fn a_holding_layer_passes_its_perspective_to_its_children() {
+        let layer = |copy: bool, points: [&str; 4]| -> SceneObject {
+            serde_json::from_value(serde_json::json!({
+                "image": "models/util/composelayer.json",
+                "copybackground": copy,
+                "size": "200 100",
+                "effects": [{ "file": "effects/perspective/effect.json", "passes": [{
+                    "constantshadervalues": {
+                        "point0": points[0], "point1": points[1],
+                        "point2": points[2], "point3": points[3],
+                    },
+                }] }],
+            }))
+            .unwrap()
+        };
+        let place = |warp: Mat4, x: f32, y: f32| {
+            let m = Mat4::mul(warp, Mat4::translate(x, y, 0.0)).0;
+            [m[12], m[13]]
+        };
+        // Half the size, moved to the bottom right quarter.
+        let quarter = ["0.5 0.5", "1 0.5", "1 1", "0.5 1"];
+        let warp = content_warp(&layer(false, quarter)).unwrap();
+        assert_eq!(place(warp, 0.0, 0.0), [50.0, -25.0]);
+        assert_eq!(place(warp, -100.0, 50.0), [0.0, 0.0]);
+        assert_eq!(place(warp, 100.0, -50.0), [100.0, -50.0]);
+        // A layer that copies what is below holds nothing.
+        assert!(content_warp(&layer(true, quarter)).is_none());
+        assert!(content_warp(&layer(false, ["0 0"; 4])).is_none());
+    }
     use crate::compare::compare_rgba_images;
     use crate::context::GpuContextConfig;
     use frame_pkg::{PkgArchive, build_synthetic_pkg, build_synthetic_tex_v3};

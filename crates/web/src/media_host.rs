@@ -62,6 +62,8 @@ pub struct MediaWallpaperConfig {
     pub height: u32,
     /// CSS `object-fit` mode (`"cover"`, `"contain"`, `"fill"`, `"none"`).
     pub object_fit: String,
+    /// Which part stays in view when the picture is cut, from `0.0` (left or top edge) to `1.0`.
+    pub position: (f32, f32),
     /// Start muted (`true` suppresses audio output).
     pub muted: bool,
     /// Audio volume (`0.0..=1.0`).
@@ -152,6 +154,11 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
     };
     let vol = cfg.volume.clamp(0.0, 1.0);
     let speed = cfg.speed.clamp(0.1, 4.0);
+    let position = format!(
+        "{:.1}% {:.1}%",
+        cfg.position.0.clamp(0.0, 1.0) * 100.0,
+        cfg.position.1.clamp(0.0, 1.0) * 100.0
+    );
     let muted_attr = if cfg.muted || vol <= 0.001 {
         " muted"
     } else {
@@ -234,7 +241,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none;{filter_css}{transform_css} }}
+  #m {{ width: 100%; height: 100%; object-fit: {fit}; object-position: {position}; display: block; user-select: none; -webkit-user-drag: none;{filter_css}{transform_css} }}
 </style>
 </head>
 <body>
@@ -250,7 +257,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000;{filter_css}{transform_css} }}
+  #v {{ width: 100%; height: 100%; object-fit: {fit}; object-position: {position}; display: block; background: #000;{filter_css}{transform_css} }}
 </style>
 </head>
 <body>
@@ -610,6 +617,7 @@ mod tests {
             width: 1920,
             height: 1080,
             object_fit: "cover".to_string(),
+            position: (0.5, 0.5),
             muted: true,
             volume: 0.0,
             speed: 1.0,

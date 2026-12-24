@@ -83,6 +83,57 @@ jobs:
           sudo apt-get install -y python3-gi gir1.2-glib-2.0
           env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- linux/scripts/run-dbus-tests.sh
 
+  fedora-check-and-test:
+    name: Fedora fmt + clippy + test (Vulkan)
+    # GitHub has no Fedora runner, so the job runs in a container, as root.
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install what checkout and rustup need
+        run: dnf install -y git tar gzip zstd findutils which curl
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux dependencies
+        run: |
+          dnf install -y gcc gcc-c++ make pkgconf-pkg-config \
+            alsa-lib-devel wayland-devel vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts \
+            webkit2gtk4.1-devel gtk3-devel dbus-daemon ShellCheck python3 python3-gobject
+          install -d -m 700 "$RUNNER_TEMP/frame-rust-runtime"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/frame-rust-runtime" >> "$GITHUB_ENV"
+          # Mesa's ICD filename varies between distribution releases.
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          printf 'pcm.!default { type null }\n' > "$RUNNER_TEMP/frame-rust-alsa.conf"
+          echo "ALSA_CONFIG_PATH=$RUNNER_TEMP/frame-rust-alsa.conf" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Linux checks and tests
+        env:
+          # frame-render tests segfault intermittently in parallel on the runner's lavapipe.
+          RUST_TEST_THREADS: "1"
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          cargo run --locked --package xtask -- ci
+
+      - name: Check the shell scripts
+        run: shellcheck -x -P SCRIPTDIR linux/scripts/*.sh linux/packaging/*.sh
+
+      - name: Run the D-Bus tests against mock services
+        run: env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- linux/scripts/run-dbus-tests.sh
+
   linux-package:
     name: Linux .deb build + install test
     # Built on the oldest supported release, so the .deb also installs on newer ones.
@@ -111,5 +162,30 @@ jobs:
         with:
           name: frame-rust-deb
           path: dist/*.deb
+          retention-days: 7
+          if-no-files-found: error
+
+  arch-package:
+    name: Arch Linux package build + install test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the VCS package version includes the revision count
+          persist-credentials: false
+
+      - name: Build Arch package
+        run: ARCH_PACMAN_CACHE="$RUNNER_TEMP/frame-rust-arch-cache" linux/packaging/build-arch-in-container.sh --out dist
+
+      - name: Install, check and remove the Arch package
+        run: ARCH_PACMAN_CACHE="$RUNNER_TEMP/frame-rust-arch-cache" linux/packaging/test-arch-in-container.sh dist/frame-rust-git-*.pkg.tar.zst
+
+      - name: Upload the Arch package for reviewers
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-arch
+          path: dist/frame-rust-git-*.pkg.tar.zst
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error

@@ -235,6 +235,8 @@
   "inspector.noPreview": "SIN VISTA PREVIA",
   "inspector.noProperties": "Este fondo no tiene propiedades configurables.",
   "inspector.openFolderTitle": "Abrir en el Explorador de archivos",
+  "inspector.positionX": "Posición horizontal",
+  "inspector.positionY": "Posición vertical",
   "inspector.playbackSpeed": "Velocidad de reproducción",
   "inspector.playlist": "Lista de reproducción",
   "inspector.properties": "Propiedades",
@@ -698,6 +700,8 @@
   "yt.toast.taskInProgress": "Ya hay una tarea de YouTube en curso. Cancélala primero.",
   "yt.toolDetected": "Se detectó yt-dlp externo{version}",
   "yt.toolMissingDetail": "Instala yt-dlp externamente (mediante WinGet, Scoop, Chocolatey o GitHub Releases), colócalo en PATH o junto a bin/ o configura FRAME_YTDLP_PATH. Luego vuelve a comprobar las herramientas. frame-rust no incluye yt-dlp.",
+  "yt.toolOutdatedTitle": "yt-dlp está desactualizado{version}",
+  "yt.toolOutdatedDetail": "YouTube cambia a menudo y un yt-dlp antiguo deja de funcionar. Actualízalo (winget upgrade yt-dlp.yt-dlp o yt-dlp -U) y vuelve a comprobar las herramientas.",
   "yt.toolMissingTitle": "yt-dlp no está instalado",
   "yt.upToRes": "Hasta {height}p",
   "yt.urlLabel": "URL de vídeo de YouTube",
@@ -833,5 +837,14 @@
   "settings.hideIcons10": "Tras 10 minutos",
   "settings.hideIcons30": "Tras 30 minutos",
   "settings.singleDecode": "Clonar: decodificar el vídeo una vez (experimental)",
-  "settings.singleDecodeDesc": "En modo clonar, el vídeo se reproduce una vez y se muestra en todas las pantallas. Desactívalo si una pantalla se queda en negro."
+  "settings.singleDecodeDesc": "En modo clonar, el vídeo se reproduce una vez y se muestra en todas las pantallas. Desactívalo si una pantalla se queda en negro.",
+  "folders.all": "Todo",
+  "folders.new": "Nueva carpeta",
+  "folders.name": "Nombre de la carpeta",
+  "folders.rename": "Cambiar nombre",
+  "folders.delete": "Eliminar carpeta",
+  "folders.deleteConfirm": "¿Eliminar la carpeta \"{name}\"? Sus fondos siguen en tu biblioteca.",
+  "ctx.folders": "Carpetas",
+  "library.emptyFolderTitle": "No hay nada que mostrar en esta carpeta",
+  "library.emptyFolderSub": "Haz clic derecho en un fondo para añadirlo aquí."
 }

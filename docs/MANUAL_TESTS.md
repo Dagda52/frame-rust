@@ -429,3 +429,12 @@ Needs two displays of the same aspect ratio.
 - [ ] Clocks and dates in scenes show every character, also CJK ones and symbols such as a moon, and keep doing so when the day changes.
 - [ ] Scenes with the same effect on many layers look as before.
 - [ ] Sounds in scenes play, loop and change tracks as before.
+
+## YouTube, picture position and folders
+
+- [ ] With an old yt-dlp the YouTube tab warns, and a stream that cannot play ends with a message; the previous wallpaper stays.
+- [ ] With a current yt-dlp a stream starts, and keeps playing past ten minutes.
+- [ ] Cover on a display of another shape: the position sliders move video, picture and scene wallpapers; the middle looks as before.
+- [ ] Folders: create from a card's menu and from the bar, rename, delete; they are still there after a restart.
+- [ ] `2370927443`: the track card sits on the chalkboard, the window panes are clear with fine drops.
+- [ ] `3414858021` and `3410266156`: the whole picture shows, with the clock in the bottom right corner.

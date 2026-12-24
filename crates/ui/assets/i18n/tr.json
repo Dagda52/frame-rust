@@ -242,6 +242,8 @@
   "inspector.noProperties": "Bu duvar kağıdının kullanıcı tarafından yapılandırılabilir özelliği yok.",
   "inspector.openFolderTitle": "Dosya Gezgini'nde Aç",
   "inspector.deleteTitle": "Duvar kağıdını sil veya kaldır",
+  "inspector.positionX": "Yatay konum",
+  "inspector.positionY": "Dikey konum",
   "inspector.playbackSpeed": "Oynatma Hızı",
   "inspector.flip": "Çevir / Aynala",
   "inspector.flipHorizontal": "Yatay",
@@ -684,6 +686,8 @@
   "yt.toast.taskInProgress": "Devam eden bir YouTube görevi var. Önce iptal edin.",
   "yt.toolDetected": "Harici yt-dlp algılandı{version}",
   "yt.toolMissingDetail": "yt-dlp'yi harici olarak yükleyin (WinGet, Scoop, Chocolatey veya GitHub Releases üzerinden), PATH üzerine veya bin\\ klasörünün yanına koyun ya da FRAME_YTDLP_PATH ayarlayın, ardından Araçları Yeniden Kontrol Et'e tıklayın. frame-rust, yt-dlp içermez.",
+  "yt.toolOutdatedTitle": "yt-dlp güncel değil{version}",
+  "yt.toolOutdatedDetail": "YouTube sık sık değişir ve eski bir yt-dlp çalışmaz olur. Güncelleyin (winget upgrade yt-dlp.yt-dlp ya da yt-dlp -U), ardından Araçları Yeniden Kontrol Et'e tıklayın.",
   "yt.toolMissingTitle": "yt-dlp yüklü değil",
   "yt.upToRes": "En fazla {height}p",
   "yt.urlLabel": "YouTube Video Bağlantısı",
@@ -831,5 +835,14 @@
   "settings.hideIcons10": "10 dakika sonra",
   "settings.hideIcons30": "30 dakika sonra",
   "settings.singleDecode": "Klon: videoyu bir kez çöz (deneysel)",
-  "settings.singleDecodeDesc": "Klon modunda video bir kez oynatılıp her ekranda gösterilir. Bir ekran siyah kalırsa kapatın."
+  "settings.singleDecodeDesc": "Klon modunda video bir kez oynatılıp her ekranda gösterilir. Bir ekran siyah kalırsa kapatın.",
+  "folders.all": "Tümü",
+  "folders.new": "Yeni klasör",
+  "folders.name": "Klasör adı",
+  "folders.rename": "Klasörü yeniden adlandır",
+  "folders.delete": "Klasörü sil",
+  "folders.deleteConfirm": "\"{name}\" klasörü silinsin mi? İçindeki duvar kağıtları kütüphanende kalır.",
+  "ctx.folders": "Klasörler",
+  "library.emptyFolderTitle": "Bu klasörde gösterilecek bir şey yok",
+  "library.emptyFolderSub": "Buraya eklemek için bir duvar kağıdına sağ tıkla."
 }

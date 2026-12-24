@@ -219,6 +219,8 @@
   "inspector.noProperties": "لا توجد خصائص قابلة للضبط لهذه الخلفية.",
   "inspector.openFolderTitle": "فتح في مستكشف الملفات",
   "inspector.deleteTitle": "حذف الخلفية أو إزالتها",
+  "inspector.positionX": "الموضع الأفقي",
+  "inspector.positionY": "الموضع الرأسي",
   "inspector.playbackSpeed": "سرعة التشغيل",
   "inspector.flip": "قلب / عكس",
   "inspector.flipHorizontal": "أفقي",
@@ -634,6 +636,8 @@
   "yt.toast.taskInProgress": "توجد مهمة YouTube قيد التنفيذ. ألغها أولاً.",
   "yt.toolDetected": "تم اكتشاف yt-dlp{version}",
   "yt.toolMissingDetail": "ثبّت yt-dlp (عبر WinGet أو Scoop أو Chocolatey أو GitHub)، وضعه في PATH أو بجانب البرنامج أو اضبط FRAME_YTDLP_PATH، ثم اضغط إعادة فحص الأدوات.",
+  "yt.toolOutdatedTitle": "إصدار yt-dlp قديم{version}",
+  "yt.toolOutdatedDetail": "يتغير YouTube كثيرًا ويتوقف الإصدار القديم من yt-dlp عن العمل. حدّثه (winget upgrade yt-dlp.yt-dlp أو yt-dlp -U) ثم اضغط إعادة فحص الأدوات.",
   "yt.toolMissingTitle": "‏yt-dlp غير مثبّت",
   "yt.upToRes": "حتى {height}p",
   "yt.urlLabel": "رابط فيديو YouTube",
@@ -833,5 +837,14 @@
   "settings.hideIcons10": "بعد 10 دقائق",
   "settings.hideIcons30": "بعد 30 دقيقة",
   "settings.singleDecode": "النسخ المتطابق: فك ترميز الفيديو مرة واحدة (تجريبي)",
-  "settings.singleDecodeDesc": "في وضع النسخ المتطابق يُشغَّل الفيديو مرة واحدة ويُعرض على كل الشاشات. أوقفه إذا بقيت شاشة سوداء."
+  "settings.singleDecodeDesc": "في وضع النسخ المتطابق يُشغَّل الفيديو مرة واحدة ويُعرض على كل الشاشات. أوقفه إذا بقيت شاشة سوداء.",
+  "folders.all": "الكل",
+  "folders.new": "مجلد جديد",
+  "folders.name": "اسم المجلد",
+  "folders.rename": "إعادة تسمية المجلد",
+  "folders.delete": "حذف المجلد",
+  "folders.deleteConfirm": "هل تريد حذف المجلد \"{name}\"؟ تبقى خلفياته في مكتبتك.",
+  "ctx.folders": "المجلدات",
+  "library.emptyFolderTitle": "لا يوجد ما يُعرض في هذا المجلد",
+  "library.emptyFolderSub": "انقر بزر الفأرة الأيمن على خلفية لإضافتها هنا."
 }
