@@ -35,6 +35,8 @@ pub mod static_wallpaper;
 pub mod supervisor;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod trial;
+#[cfg(windows)]
+pub mod update_helper;
 pub mod updater;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "linux/window.rs")]

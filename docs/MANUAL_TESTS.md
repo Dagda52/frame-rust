@@ -438,3 +438,4 @@ Needs two displays of the same aspect ratio.
 - [ ] Folders: create from a card's menu and from the bar, rename, delete; they are still there after a restart.
 - [ ] `2370927443`: the track card sits on the chalkboard, the window panes are clear with fine drops.
 - [ ] `3414858021` and `3410266156`: the whole picture shows, with the clock in the bottom right corner.
+- [ ] Update from the first release with the new updater to the next one: the app closes, the installer shows its progress bar and the app comes back.
