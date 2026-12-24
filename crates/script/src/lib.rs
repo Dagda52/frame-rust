@@ -76,6 +76,8 @@ pub const LAYER_KEY_SEPARATOR: char = '\u{1}';
 pub struct ScriptTimeline {
     /// Object it belongs to: the unique name of a layer, or the key of one of its effects.
     pub owner: String,
+    /// Unique name of the layer it is in.
+    pub layer: String,
     /// Property it animates.
     pub property: String,
     /// Name given in the editor, if any.
@@ -90,6 +92,8 @@ pub struct ScriptTimeline {
     pub starts_paused: bool,
     /// Number of the timeline it is linked to, or its own.
     pub leader: usize,
+    /// Frame and name of each event that scripts are told of (`animationEvent()`).
+    pub events: Vec<(f32, String)>,
 }
 
 /// What a script is attached to. Decides its `thisObject`, and which timeline `getAnimation()`
@@ -142,10 +146,23 @@ pub struct ScriptLayerInfo {
 pub struct ScriptPuppet {
     /// Unique name of the layer.
     pub layer: String,
+    /// Name and parent of each bone.
+    pub bones: Vec<(String, i32)>,
     /// Animations that the puppet has.
     pub clips: Vec<ScriptClip>,
     /// Animation layers of the scene that play them.
     pub animations: Vec<ScriptAnimationLayer>,
+}
+
+/// Where the bones of a puppet are in a frame, for `thisLayer.getBoneTransform()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPose<'a> {
+    /// Unique name of the layer.
+    pub layer: &'a str,
+    /// Column-major transform of the layer in the scene.
+    pub place: [f32; 16],
+    /// Transform of each bone from its parent.
+    pub bones: Vec<[f32; 16]>,
 }
 
 /// An animation of a puppet.
@@ -357,6 +374,9 @@ pub struct SceneScriptOps {
     pub camera: Option<ScriptCamera>,
     /// The parallax of the scene, if a script changed it.
     pub parallax: Option<ScriptParallax>,
+    /// Every layer whose bones scripts have read, if there are new ones. [`ScriptPose`] says where
+    /// the bones are.
+    pub read_puppets: Option<Vec<String>>,
 }
 
 /// What the cursor does to a layer.
@@ -687,6 +707,7 @@ impl SceneScriptEngine {
             .map(|puppet| {
                 serde_json::json!({
                     "name": puppet.layer,
+                    "bones": puppet.bones,
                     "clips": puppet.clips.iter().map(clip).collect::<Vec<_>>(),
                     "layers": puppet.animations.iter().map(animation).collect::<Vec<_>>(),
                 })
@@ -694,6 +715,16 @@ impl SceneScriptEngine {
             .collect();
         let json = JsonValue::Array(puppets).to_string();
         self.call_global("__weSetPuppets", (json,));
+    }
+
+    /// Tells scripts where the bones of some puppets are.
+    pub fn set_poses(&mut self, poses: &[ScriptPose<'_>]) {
+        let poses: Vec<_> = poses
+            .iter()
+            .map(|pose| serde_json::json!([pose.layer, pose.place, pose.bones]))
+            .collect();
+        let json = JsonValue::Array(poses).to_string();
+        self.call_global("__weSetPoses", (json,));
     }
 
     /// Sends a cursor event to the scripts of the layers that it is for.
@@ -905,6 +936,11 @@ impl SceneScriptEngine {
         }
         ops.camera = val.get("camera").and_then(ScriptCamera::from_json);
         ops.parallax = val.get("settings").and_then(ScriptParallax::from_json);
+        let read_puppets = val.get("readPuppets").and_then(JsonValue::as_array);
+        ops.read_puppets = read_puppets.map(|names| {
+            let names = names.iter().filter_map(JsonValue::as_str);
+            names.map(str::to_string).collect()
+        });
         ops
     }
 
@@ -957,8 +993,10 @@ impl SceneScriptEngine {
     /// are compiled. Their numbers follow the order of `timelines`.
     pub fn add_timelines(&mut self, timelines: &[ScriptTimeline]) {
         for timeline in timelines {
+            let event = |(frame, name)| serde_json::json!({ "frame": frame, "name": name });
             let json = serde_json::json!({
                 "owner": timeline.owner,
+                "layer": timeline.layer,
                 "property": timeline.property,
                 "name": timeline.name,
                 "fps": timeline.fps,
@@ -966,6 +1004,7 @@ impl SceneScriptEngine {
                 "mode": timeline.mode,
                 "startPaused": timeline.starts_paused,
                 "leader": timeline.leader,
+                "events": timeline.events.iter().cloned().map(event).collect::<Vec<_>>(),
             });
             let _ = self.with_timeout(|ctx| {
                 ctx.eval::<(), _>(format!("globalThis.__weAddTimeline({json});"))
@@ -2542,6 +2581,7 @@ export function update() {
         let mut engine = engine();
         let timeline = |owner: &str, property: &str, name: &str, leader| ScriptTimeline {
             owner: owner.to_string(),
+            layer: String::new(),
             property: property.to_string(),
             name: name.to_string(),
             fps: 10.0,
@@ -2549,6 +2589,7 @@ export function update() {
             mode: "single",
             starts_paused: true,
             leader,
+            events: Vec::new(),
         };
         engine.add_timelines(&[
             timeline("Cover/effect", "multiply", "Blend Cover", 0),
@@ -2598,6 +2639,117 @@ export function update() {
         assert_eq!(frames_at(&mut engine, 10.0), [10.0, 5.0, 5.0]);
         assert_eq!(engine.update_f32(control, 2.0), 3.0);
         assert_eq!(engine.update_f32(control, 3.0), 0.0);
+    }
+
+    #[test]
+    fn scripts_are_told_when_a_timeline_reaches_an_event() {
+        let timeline = |name: &str, mode, starts_paused, leader| ScriptTimeline {
+            owner: format!("Cover/{name}"),
+            layer: "Cover".to_string(),
+            property: "point".to_string(),
+            name: name.to_string(),
+            fps: 10.0,
+            length: 10.0,
+            mode,
+            starts_paused,
+            leader,
+            events: [0.0, 4.0, 10.0]
+                .map(|frame| (frame, format!("{name}{frame}")))
+                .to_vec(),
+        };
+        let told = |mode, times: &[f32]| {
+            let mut engine = engine();
+            engine.add_timelines(&[
+                timeline("a", mode, false, 0),
+                timeline("b", "loop", true, 1),
+            ]);
+            let source = "shared.told = '';
+                export function animationEvent(event, value) {
+                    shared.told += event.name + ' ';
+                    if (event.frame === 4) return value / 2; }";
+            let target = ScriptTarget {
+                owner: "Cover",
+                property: "alpha",
+                effect: None,
+            };
+            compile(&mut engine, target, source, &ScriptValue::Float(1.0));
+            for time in times {
+                engine.begin_frame(0.1, *time, &AudioSpectrumSnapshot::SILENT, [0.0; 3]);
+            }
+            let alpha = engine.take_layer_mutations().remove("Cover");
+            let told = engine.shared_values()["told"].clone();
+            (
+                told.as_str().unwrap_or_default().trim().to_string(),
+                alpha.and_then(|changes| changes.alpha),
+            )
+        };
+        // Each one once, and the last frame counts. The paused one says nothing.
+        let (names, alpha) = told("single", &[0.1, 0.3, 0.5, 0.6, 1.5, 3.0]);
+        assert_eq!(names, "a0 a4 a10");
+        assert_eq!(alpha, Some(0.5));
+        // The last frame of a loop is the first one of the next.
+        let (names, _) = told("loop", &[0.1, 0.5, 0.9, 1.1, 1.5]);
+        assert_eq!(names, "a0 a4 a0 a10 a4");
+        // Back and forth: the frame 4 comes again at 16.
+        let (names, _) = told("mirror", &[0.5, 1.2, 1.5, 1.7]);
+        assert_eq!(names, "a0 a4 a10 a4");
+    }
+
+    #[test]
+    fn scripts_read_the_bones_of_a_puppet() {
+        let mut engine = engine();
+        let source = "const about = () => [thisLayer.getBoneCount(), thisLayer.getBoneIndex('head'),
+                thisLayer.getBoneIndex('tail'), thisLayer.getBoneParentIndex('head')].join();
+            export function update(value) {
+                shared.bones = about();
+                if (value === 0) return value;
+                const at = thisLayer.getBoneTransform('head').translation();
+                const angle = thisLayer.getLocalBoneAngles(0).z;
+                shared.head = [at.x, at.y, thisLayer.getLocalBoneOrigin(1).x, angle].map(Math.round);
+                shared.angle = angle;
+                return value; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        engine.set_puppets(&[ScriptPuppet {
+            layer: "Cover".to_string(),
+            bones: vec![("hip".to_string(), -1), ("head".to_string(), 0)],
+            clips: Vec::new(),
+            animations: Vec::new(),
+        }]);
+        engine.update_f32(script, 0.0);
+        assert_eq!(engine.shared_values()["bones"], "2,1,-1,0");
+        assert_eq!(engine.take_scene_ops().read_puppets, None);
+
+        // The layer is at (100, 50) and twice as big, and the hip turns the head to its left.
+        let place = [
+            2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 50.0, 0.0, 1.0,
+        ];
+        let hip = [
+            0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0,
+        ];
+        let head = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0,
+        ];
+        engine.set_poses(&[ScriptPose {
+            layer: "Cover",
+            place,
+            bones: vec![hip, head],
+        }]);
+        engine.update_f32(script, 1.0);
+        let shared = engine.shared_values();
+        assert_eq!(shared["head"], serde_json::json!([120, 60, 5, 2]));
+        assert_eq!(
+            shared["angle"].as_f64().unwrap() as f32,
+            std::f32::consts::FRAC_PI_2
+        );
+        let read = Some(vec!["Cover".to_string()]);
+        assert_eq!(engine.take_scene_ops().read_puppets, read);
+        engine.update_f32(script, 1.0);
+        assert_eq!(engine.take_scene_ops().read_puppets, None);
     }
 
     #[test]
@@ -2685,6 +2837,7 @@ export function update() {
         let mut engine = engine();
         engine.add_timelines(&[ScriptTimeline {
             owner: "Title".to_string(),
+            layer: String::new(),
             property: "alpha".to_string(),
             name: "fade".to_string(),
             fps: 30.0,
@@ -2692,6 +2845,7 @@ export function update() {
             mode: "single",
             starts_paused: true,
             leader: 0,
+            events: Vec::new(),
         }]);
         let (_, found) = engine
             .compile_property(
@@ -2815,6 +2969,7 @@ export function update() {
         };
         engine.set_puppets(&[ScriptPuppet {
             layer: "Cover".to_string(),
+            bones: Vec::new(),
             clips: vec![
                 clip(1, "Breath", 16.0, "loop"),
                 clip(2, "Turn", 10.0, "single"),

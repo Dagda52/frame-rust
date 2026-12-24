@@ -212,6 +212,7 @@ pub struct TimelineTrack {
     relative: bool,
     starts_paused: bool,
     linked_to: Option<String>,
+    events: Vec<(f32, String)>,
     channels: [TimelineChannel; 4],
 }
 
@@ -294,11 +295,22 @@ impl TimelineTrack {
             .and_then(|o| o.get("parent"))
             .and_then(|parent| parent.get("key"))
             .and_then(Value::as_str);
+        let events = opts
+            .and_then(|o| o.get("events"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|event| {
+                let frame = event.get("frame")?.as_f64()? as f32;
+                Some((frame, event.get("name")?.as_str()?.to_string()))
+            })
+            .collect();
 
         Some(Self {
             name: name.to_string(),
             starts_paused,
             linked_to: linked_to.map(str::to_string),
+            events,
             fps: if fps > 0.0 { fps } else { 30.0 },
             length: length.max(0.0),
             mode,
@@ -312,6 +324,12 @@ impl TimelineTrack {
     #[must_use]
     pub const fn mode(&self) -> TimelineMode {
         self.mode
+    }
+
+    /// Frame and name of the events that scripts are told of when the timeline reaches them.
+    #[must_use]
+    pub fn events(&self) -> &[(f32, String)] {
+        &self.events
     }
 
     /// Name given in the editor, or an empty string.

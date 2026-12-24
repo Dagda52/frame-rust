@@ -472,7 +472,19 @@ class Mat4 {
         }
         return out;
     }
-    translation() { return new Vec3(this.m[12], this.m[13], this.m[14]); }
+    // Only this one changes the matrix, if it is given a position.
+    translation(position) {
+        if (position === undefined) return new Vec3(this.m[12], this.m[13], this.m[14]);
+        this.m.splice(12, 3, position.x, position.y, position.z || 0);
+        return this;
+    }
+    // The angles in radians that `compose()` would need.
+    __angles() {
+        const m = this.m;
+        const [x, y, z] = [0, 4, 8].map(i => Math.hypot(m[i], m[i + 1], m[i + 2]) || 1);
+        const tilt = Math.asin(Math.min(Math.max(-m[2] / x, -1), 1));
+        return new Vec3(Math.atan2(m[6] / y, m[10] / z), tilt, Math.atan2(m[1], m[0]));
+    }
 }
 
 globalThis.Vec2 = Vec2;
@@ -788,7 +800,21 @@ globalThis.__weAnimationLayerDefaults = {
     resetBlendParameters() { return false; },
 };
 
+// Layers whose bones some script has read. The scene tells where they are in every frame.
+globalThis.__weReadPuppets = [];
+globalThis.__weReadPuppetsChanged = false;
+
 globalThis.__weLayerDefaults = {
+    __bones: [],
+    __place: new Mat4(),
+    __readBone(nameOrIdx) {
+        if (!this.__isRead) {
+            this.__isRead = true;
+            globalThis.__weReadPuppets.push(this.__key);
+            globalThis.__weReadPuppetsChanged = true;
+        }
+        return globalThis.__wePick(this.__bones, nameOrIdx);
+    },
     rotateObjectSpace(angles) { this.angles = this.__angles.add(new Vec3(angles)); },
     setParent(parent) {
         const layer = globalThis.__weScene.getLayer(parent);
@@ -798,16 +824,25 @@ globalThis.__weLayerDefaults = {
     getAttachmentMatrix() { return this.getTransformMatrix(); },
     getAttachmentOrigin() { return this.getTransformMatrix().translation(); },
     getAttachmentAngles() { return this.angles; },
-    getBoneCount() { return 0; },
-    getBoneIndex() { return -1; },
-    getBoneParentIndex() { return -1; },
-    getBoneTransform() { return new Mat4(); },
+    getBoneCount() { return this.__bones.length; },
+    getBoneIndex(name) { return this.__bones.findIndex((bone) => bone.name === name); },
+    getBoneParentIndex(child) { return (globalThis.__wePick(this.__bones, child) || { parent: -1 }).parent; },
+    getBoneTransform(nameOrIdx) {
+        let bone = this.__readBone(nameOrIdx);
+        if (!bone) return new Mat4();
+        let transform = bone.transform;
+        while ((bone = this.__bones[bone.parent])) transform = bone.transform.multiply(transform);
+        return this.__place.multiply(transform);
+    },
     setBoneTransform() {},
-    getLocalBoneTransform() { return new Mat4(); },
+    getLocalBoneTransform(nameOrIdx) {
+        const bone = this.__readBone(nameOrIdx);
+        return new Mat4(bone && bone.transform);
+    },
     setLocalBoneTransform() {},
-    getLocalBoneAngles() { return new Vec3(0, 0, 0); },
+    getLocalBoneAngles(nameOrIdx) { return this.getLocalBoneTransform(nameOrIdx).__angles(); },
     setLocalBoneAngles() {},
-    getLocalBoneOrigin() { return new Vec3(0, 0, 0); },
+    getLocalBoneOrigin(nameOrIdx) { return this.getLocalBoneTransform(nameOrIdx).translation(); },
     setLocalBoneOrigin() {},
     applyBonePhysicsImpulse() {},
     resetBonePhysicsSimulation() {},
@@ -1096,12 +1131,16 @@ globalThis.__weClock = function(d) {
     let rate = 1;
     let playing = !d.startPaused;
     let held = false;
+    // Where its events were last looked for, and whether it has just been moved there.
+    let seen = 0;
+    let isMoved = true;
     const advances = () => playing && !held;
     // Frames played so far, before wrapping them to the length.
     const played = () => advances()
         ? position + (globalThis.engine.runtime - since) * d.fps * rate
         : position;
     const moveTo = (frame) => { position = frame; since = globalThis.engine.runtime; };
+    const jumpTo = (frame) => { moveTo(frame); seen = frame; isMoved = true; };
     const isOver = () => single && (rate < 0 ? played() <= 0 : played() >= d.length);
     return {
         fps: d.fps,
@@ -1110,11 +1149,12 @@ globalThis.__weClock = function(d) {
         get rate() { return rate; },
         set rate(v) { moveTo(played()); rate = Number(v) || 0; },
         play() {
-            moveTo(isOver() ? (rate < 0 ? d.length : 0) : played());
+            if (isOver()) jumpTo(rate < 0 ? d.length : 0);
+            else moveTo(played());
             playing = true;
         },
         pause() { moveTo(played()); playing = false; },
-        stop() { moveTo(0); playing = false; },
+        stop() { jumpTo(0); playing = false; },
         isPlaying() { return playing && !isOver(); },
         getFrame() {
             if (!(period > 0)) return 0;
@@ -1122,7 +1162,22 @@ globalThis.__weClock = function(d) {
             const frame = ((played() % period) + period) % period;
             return frame > d.length ? period - frame : frame;
         },
-        setFrame(frame) { moveTo(Number(frame) || 0); },
+        setFrame(frame) { jumpTo(Number(frame) || 0); },
+        // The events that it has reached since the last call.
+        __reached() {
+            const from = seen;
+            const now = single ? this.getFrame() : played();
+            if (now === from || !(period > 0)) return [];
+            const [low, high] = [Math.min(from, now), Math.max(from, now)];
+            const passes = (frame) => (single
+                ? low < frame && frame <= high
+                : Math.floor((high - frame) / period) > Math.floor((low - frame) / period));
+            const reached = d.events.filter(({ frame }) => (isMoved && frame === from)
+                || passes(frame) || (d.mode === 'mirror' && passes(period - frame)));
+            seen = now;
+            isMoved = false;
+            return reached;
+        },
         __hold(v) { moveTo(played()); held = v; },
         // How many times it has reached the end.
         __ends() { return single ? Number(isOver()) : Math.floor(Math.abs(played()) / period); },
@@ -1131,16 +1186,36 @@ globalThis.__weClock = function(d) {
     };
 };
 
+// Timelines with events, and the layers they are in.
+globalThis.__weEventSources = [];
+
 // Adds a timeline animation that scripts can reach with `getAnimation()`.
 globalThis.__weAddTimeline = function(d) {
     const animation = globalThis.__weClock(d);
     animation.name = d.name;
+    const isLinked = d.leader !== globalThis.__weTimelines.length;
+    if (d.events.length > 0 && !isLinked) {
+        globalThis.__weEventSources.push({ layer: d.layer, animation });
+    }
     globalThis.__weTimelines.push({
         owner: d.owner,
         property: d.property,
         leader: d.leader,
         animation,
     });
+};
+
+// Calls `animationEvent()` in the scripts of a layer. What they return goes to their property.
+globalThis.__weSendAnimationEvent = function(layerName, { name, frame }) {
+    for (const rec of globalThis.__weScripts) {
+        if (!rec || !rec.animationEvent || !rec.layer || rec.layer.__key !== layerName) continue;
+        const layer = globalThis.__weLayers[rec.__layer];
+        const value = layer && layer[rec.__property];
+        try {
+            const result = rec.animationEvent({ name, frame }, value);
+            if (layer && result !== undefined) layer[rec.__property] = result;
+        } catch (_) {}
+    }
 };
 
 // Animation layers to look at in every frame: something happens when they end.
@@ -1223,14 +1298,25 @@ globalThis.__weAnimationLayer = function(layer, clip, config, source) {
 
 // The clips that the puppets have, and the animation layers of the scene that play them.
 globalThis.__weSetPuppets = function(json) {
-    for (const { name, clips, layers } of JSON.parse(json)) {
+    for (const { name, bones, clips, layers } of JSON.parse(json)) {
         const layer = globalThis.__weLayers[name];
         if (!layer) continue;
+        layer.__bones = bones.map(([name, parent]) => ({ name, parent, transform: new Mat4() }));
         layer.__clips = clips;
         layer.__animationList = layers.map((config) => {
             const clip = clips.find((c) => c.id === config.clip);
             return globalThis.__weAnimationLayer(layer, clip, config, config.source);
         });
+    }
+};
+
+// Where some puppets are in the scene, and each of their bones from its parent.
+globalThis.__weSetPoses = function(json) {
+    for (const [name, place, bones] of JSON.parse(json)) {
+        const layer = globalThis.__weLayers[name];
+        if (!layer) continue;
+        layer.__place = new Mat4(place);
+        layer.__bones.forEach((bone, index) => { bone.transform = new Mat4(bones[index]); });
     }
 };
 
@@ -1329,7 +1415,8 @@ globalThis.__weSetLayerValues = function(name, json) {
 
 globalThis.__weTakeSceneOps = function() {
     if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundOps.length === 0
-        && !globalThis.__weCameraChanged && !globalThis.__weSettingsChanged) {
+        && !globalThis.__weCameraChanged && !globalThis.__weSettingsChanged
+        && !globalThis.__weReadPuppetsChanged) {
         return null;
     }
     const payload = {
@@ -1337,9 +1424,11 @@ globalThis.__weTakeSceneOps = function() {
         soundOps: globalThis.__weSoundOps,
         camera: globalThis.__weCameraChanged ? globalThis.__weCamera : null,
         settings: globalThis.__weSettingsChanged ? globalThis.__weSettings : null,
+        readPuppets: globalThis.__weReadPuppetsChanged ? globalThis.__weReadPuppets : null,
     };
     globalThis.__weCameraChanged = false;
     globalThis.__weSettingsChanged = false;
+    globalThis.__weReadPuppetsChanged = false;
     globalThis.__weLayerOps = [];
     globalThis.__weSoundOps = [];
     return JSON.stringify(payload);
@@ -1449,6 +1538,9 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
     }
 
     for (const animation of globalThis.__weWatchedAnimations) animation.__watch();
+    for (const { layer, animation } of globalThis.__weEventSources) {
+        for (const event of animation.__reached()) globalThis.__weSendAnimationEvent(layer, event);
+    }
 
     const timers = globalThis.__weTimers;
     if (timers.length > 0) {
@@ -1659,6 +1751,7 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,\n\
              mediaStatusChanged: typeof mediaStatusChanged === 'function' ? mediaStatusChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\
+             animationEvent: typeof animationEvent === 'function' ? animationEvent : null,\n\
          }};\n\
          }})"
     )

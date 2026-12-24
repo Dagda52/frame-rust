@@ -27,7 +27,7 @@ use frame_scene::{
 };
 use frame_script::{
     CursorEvent, CursorHit, LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle,
-    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptParallax, ScriptSoundOp,
+    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptParallax, ScriptPose, ScriptSoundOp,
     ScriptTarget, ScriptTimeline, ScriptValue, ScriptedEffect, is_obfuscated,
 };
 use serde_json::Value;
@@ -2017,10 +2017,13 @@ fn effect_owner(layer: &str, effect: &SceneEffect, pass: usize) -> String {
 /// Every timeline of the scene, for scripts to play. Empty if no script asks for one.
 fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
     let mut out: Vec<ScriptTimeline> = Vec::new();
-    if !any_script(objects, |source| script_mentions(source, "getAnimation")) {
+    let asks = |source: &str| {
+        script_mentions(source, "getAnimation") || script_mentions(source, "animationEvent")
+    };
+    if !any_script(objects, asks) {
         return out;
     }
-    let mut add = |owner: &str, animations: Vec<(&str, &Value)>| {
+    let mut add = |layer: &str, owner: &str, animations: Vec<(&str, &Value)>| {
         let first = out.len();
         let mut links = Vec::new();
         for (property, animation) in animations {
@@ -2030,6 +2033,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
             links.push(track.linked_to().map(str::to_string));
             out.push(ScriptTimeline {
                 owner: owner.to_string(),
+                layer: layer.to_string(),
                 property: property.to_string(),
                 name: track.name().to_string(),
                 fps: track.fps(),
@@ -2041,6 +2045,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
                 },
                 starts_paused: track.starts_paused(),
                 leader: out.len(),
+                events: track.events().to_vec(),
             });
         }
         for (index, link) in links.into_iter().enumerate() {
@@ -2055,7 +2060,7 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
             .into_iter()
             .filter_map(|(property, value)| Some((property, value?.animation_json()?)))
             .collect();
-        add(&obj.name, layer);
+        add(&obj.name, &obj.name, layer);
         for effect in &obj.effects {
             for (index, pass) in effect.passes.iter().enumerate() {
                 let constants = pass
@@ -2063,7 +2068,11 @@ fn collect_script_timelines(objects: &[SceneObject]) -> Vec<ScriptTimeline> {
                     .iter()
                     .filter_map(|(key, value)| Some((key.as_str(), value.get("animation")?)))
                     .collect();
-                add(&effect_owner(&obj.name, effect, index), constants);
+                add(
+                    &obj.name,
+                    &effect_owner(&obj.name, effect, index),
+                    constants,
+                );
             }
         }
     }
@@ -2687,6 +2696,8 @@ pub struct SceneRenderer {
     parallax_shift: Cell<[f32; 2]>,
     /// Layers with timelines, and the values of them that scripts already know.
     animated_values: RefCell<Vec<(usize, ScriptLayerChanges)>>,
+    /// Layers with a puppet whose bones scripts read.
+    read_puppets: RefCell<Vec<usize>>,
     /// Texts, and the sizes of them that scripts already know. Empty if no script asks for sizes.
     text_sizes: RefCell<Vec<(usize, [f32; 2])>>,
     /// The view while there is no camera layer, which scripts can change. If there is one, its view.
@@ -5645,6 +5656,7 @@ impl SceneRenderer {
         let mut initial_layer_ops = Vec::new();
         let mut initial_sound_ops = Vec::new();
         let mut initial_layer_changes = HashMap::new();
+        let mut read_puppets = Vec::new();
         let mut cursor_targets = Vec::new();
         if let Some(ref mut se) = script_engine {
             let bounds: Vec<Option<[f32; 4]>> = std::iter::zip(&nodes, &node_obj_indices)
@@ -5662,6 +5674,12 @@ impl SceneRenderer {
                 .filter_map(|node| Some(node.puppet_rig()?.describe(node.common().name)))
                 .collect();
             se.set_puppets(&puppets);
+            // From then on, only the ones that they do read.
+            if any_script(&doc.objects, |source| script_mentions(source, "Bone")) {
+                let pose = |node| script_pose(node, node_matrix(node, [0.0; 2]), 0.0);
+                let poses: Vec<_> = nodes.iter().filter_map(pose).collect();
+                se.set_poses(&poses);
+            }
             se.set_parallax(&parallax);
             let listening = se.cursor_layers();
             for (index, bounds) in bounds.into_iter().enumerate() {
@@ -5692,6 +5710,7 @@ impl SceneRenderer {
                 static_camera = camera;
             }
             parallax = ops.parallax.unwrap_or(parallax);
+            read_puppets = find_layers(&nodes, &ops.read_puppets.unwrap_or_default());
             for (layer, newer) in se.take_layer_mutations() {
                 changes.entry(layer).or_default().update(newer);
             }
@@ -5841,6 +5860,7 @@ impl SceneRenderer {
             cursor: RefCell::default(),
             parallax_shift: Cell::default(),
             animated_values: RefCell::new(animated_values),
+            read_puppets: RefCell::new(read_puppets),
             text_sizes: RefCell::new(text_sizes),
             static_camera: Cell::new(static_camera),
             has_camera_layer: active_cam_obj.is_some(),
@@ -6097,6 +6117,9 @@ impl SceneRenderer {
         self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
         self.change_view(ops.camera, ops.parallax);
+        if let Some(names) = ops.read_puppets {
+            self.read_puppets.replace(find_layers(&self.nodes, &names));
+        }
         let changes = se.take_layer_mutations();
         apply_layer_mutations(
             &self.nodes,
@@ -6475,32 +6498,7 @@ impl SceneRenderer {
             let [x, y] = self.view_center();
             return Mat4::translate(x, y, 0.0);
         }
-        let layer = node.common();
-        let (parent, depth, shift) = match node {
-            SceneNode::Image(l) => (
-                l.parent_transform.get(),
-                l.parallax_depth,
-                l.alignment_shift.get(),
-            ),
-            SceneNode::Text(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
-            SceneNode::Model3D(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
-            SceneNode::Particle(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
-            SceneNode::ScriptController(l) => {
-                (l.parent_transform.get(), l.parallax_depth, [0.0; 2])
-            }
-        };
-        let [parallax_x, parallax_y] = self.parallax_shift.get();
-        let ([x, y, z], [ax, ay, az]) = (layer.origin.get(), layer.angles.get());
-        // Flat layers can have no depth, which would leave nothing to invert.
-        let [sx, sy, sz] = layer.scale.get();
-        let sz = if sz == 0.0 { 1.0 } else { sz };
-        let steps = [
-            Mat4::translate(x + parallax_x * depth[0], y + parallax_y * depth[1], z),
-            Mat4::rotate_euler_xyz(ax, ay, az),
-            Mat4::scale(sx, sy, sz),
-            Mat4::translate(shift[0], shift[1], 0.0),
-        ];
-        steps.into_iter().fold(parent, Mat4::mul)
+        node_matrix(node, self.parallax_shift.get())
     }
 
     fn apply_layer_ops(&self, gpu: &GpuContext, ops: Vec<ScriptLayerOp>, time_sec: f32) {
@@ -6620,6 +6618,18 @@ impl SceneRenderer {
         }
         if !changed.is_empty() {
             se.set_layer_sizes(&changed);
+        }
+    }
+
+    /// Tells the scripts where the bones that they read are in this frame.
+    fn share_poses(&self, se: &mut SceneScriptEngine, time_sec: f32) {
+        let nodes = self.read_puppets.borrow();
+        let nodes = nodes.iter().map(|&index| &self.nodes[index]);
+        let poses: Vec<_> = nodes
+            .filter_map(|node| script_pose(node, self.layer_matrix(node), time_sec))
+            .collect();
+        if !poses.is_empty() {
+            se.set_poses(&poses);
         }
     }
 
@@ -7131,6 +7141,9 @@ impl SceneRenderer {
         all_ops.extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
         self.change_view(ops.camera, ops.parallax);
+        if let Some(names) = ops.read_puppets {
+            self.read_puppets.replace(find_layers(&self.nodes, &names));
+        }
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let mut changes = std::mem::take(&mut *self.pending_layer_changes.borrow_mut());
         for (layer, newer) in se.take_layer_mutations() {
@@ -7758,6 +7771,7 @@ impl SceneRenderer {
             if self.static_camera.replace(camera) != camera {
                 se.set_camera(&camera);
             }
+            self.share_poses(&mut se, time_sec);
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
             let frames = se.timeline_frames();
             if !frames.is_empty() {
@@ -14524,6 +14538,57 @@ fn obj_can_be_shown(
         .all(|obj| obj_is_visible(obj, user_props) || obj_can_become_visible(obj))
 }
 
+/// Where a layer is drawn in the scene, unless it covers the screen. `parallax` is how far it moves
+/// layers of depth 1.
+fn node_matrix(node: &SceneNode, [parallax_x, parallax_y]: [f32; 2]) -> Mat4 {
+    let layer = node.common();
+    let (parent, depth, shift) = match node {
+        SceneNode::Image(l) => (
+            l.parent_transform.get(),
+            l.parallax_depth,
+            l.alignment_shift.get(),
+        ),
+        SceneNode::Text(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
+        SceneNode::Model3D(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+        SceneNode::Particle(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+        SceneNode::ScriptController(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
+    };
+    let ([x, y, z], [ax, ay, az]) = (layer.origin.get(), layer.angles.get());
+    // Flat layers can have no depth, which would leave nothing to invert.
+    let [sx, sy, sz] = layer.scale.get();
+    let sz = if sz == 0.0 { 1.0 } else { sz };
+    let steps = [
+        Mat4::translate(x + parallax_x * depth[0], y + parallax_y * depth[1], z),
+        Mat4::rotate_euler_xyz(ax, ay, az),
+        Mat4::scale(sx, sy, sz),
+        Mat4::translate(shift[0], shift[1], 0.0),
+    ];
+    steps.into_iter().fold(parent, Mat4::mul)
+}
+
+/// Where the bones of a layer with a puppet are at `time_sec`. `place` is where the layer is.
+fn script_pose(node: &SceneNode, place: Mat4, time_sec: f32) -> Option<ScriptPose<'_>> {
+    let rig = node.puppet_rig()?;
+    let layer = node.common();
+    let mut blends = vec![None; rig.layer_source_indices().len()];
+    for (index, blend) in &layer.scripts.puppet_blends {
+        if let Some(slot) = blends.get_mut(*index) {
+            *slot = Some(blend.current.get());
+        }
+    }
+    Some(ScriptPose {
+        layer: layer.name,
+        place: place.0,
+        bones: rig.bone_transforms(time_sec, &blends),
+    })
+}
+
+/// Numbers of the layers with the given unique names.
+fn find_layers(nodes: &[SceneNode], names: &[String]) -> Vec<usize> {
+    let find = |name: &String| nodes.iter().position(|node| node.common().name == name);
+    names.iter().filter_map(find).collect()
+}
+
 /// How much the parallax moves a layer. One that is attached to another only moves with it.
 fn parallax_depth_of(obj: &SceneObject) -> [f32; 2] {
     let depth = obj.parallax_depth_camel.as_deref();
@@ -15473,6 +15538,100 @@ void main() {
             "expected right side empty at t=1, got R={}",
             frame_t1[px_right_t0]
         );
+    }
+
+    #[test]
+    fn a_layer_follows_a_bone_until_a_timeline_reaches_an_event() {
+        // Workshop 3230719120: the images on a helmet follow the head, and the first ones give way to
+        // the next when their timeline ends.
+        let gpu = headless_gpu();
+        let place = |x: f32| frame_pkg::MdlBoneKeyframe {
+            position: [x, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        };
+        let corner = frame_pkg::MdlVertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [0.0; 2],
+            tex_coord_extra: [0.0; 2],
+            blend_indices: [0; 4],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let rest = Mat4::translate(12.0, 0.0, 0.0).0;
+        let puppet = frame_pkg::build_synthetic_puppet_mdl(
+            "materials/head.json",
+            &[corner; 3],
+            &[0, 1, 2],
+            &[(-1, rest, rest)],
+            &[frame_pkg::SyntheticMdlAnimation {
+                id: 77,
+                name: "Slide",
+                mode: "single",
+                fps: 1.0,
+                frame_count: 1,
+                bone_tracks: vec![vec![place(12.0), place(-12.0)]],
+            }],
+        );
+        let follow = "let offset;
+            export function update(value) {
+                const bone = thisScene.getLayer('Head').getBoneTransform(0).translation();
+                offset = offset || value.subtract(bone);
+                return offset.add(bone); }";
+        let vanish = "export function animationEvent(event) {
+                if (event.name === 'end') thisLayer.visible = false; }";
+        let scene = serde_json::json!({
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0",
+            },
+            "objects": [
+                {
+                    "id": 1, "name": "Head", "image": "models/head.json", "origin": "32 32 0",
+                    "size": "64 64", "animationlayers": [{ "animation": 77 }],
+                },
+                {
+                    "id": 2, "name": "Mask", "image": "models/mask.json", "size": "4 4",
+                    "origin": { "script": follow, "value": "44 40 0" },
+                    "angles": {
+                        "script": vanish, "value": "0 0 0",
+                        "animation": {
+                            "c0": [{ "frame": 0, "value": 0 }, { "frame": 10, "value": 0 }],
+                            "options": {
+                                "events": [{ "frame": 10, "name": "end" }],
+                                "fps": 10, "length": 10, "mode": "single",
+                            },
+                        },
+                    },
+                },
+            ],
+        })
+        .to_string();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene.as_bytes()),
+                (
+                    "models/head.json",
+                    br#"{"material":"materials/head.json","puppet":"models/head_puppet.mdl"}"#,
+                ),
+                ("models/head_puppet.mdl", &puppet),
+                ("models/mask.json", br#"{"material":"materials/head.json"}"#),
+                (
+                    "materials/head.json",
+                    br#"{"passes":[{"shader":"genericimage2","textures":["head"]}]}"#,
+                ),
+                ("materials/head.tex", &white),
+            ],
+        );
+        let mask_at = |time: f32| {
+            renderer.render_to_rgba(&gpu, 64, 64, time, None).unwrap();
+            renderer.layer_places().remove(1)
+        };
+        assert_eq!(mask_at(0.0), ("Mask".to_string(), true, [44.0, 40.0, 0.0]));
+        assert_eq!(mask_at(0.5), ("Mask".to_string(), true, [32.0, 40.0, 0.0]));
+        assert_eq!(mask_at(1.0), ("Mask".to_string(), false, [20.0, 40.0, 0.0]));
     }
 
     #[test]

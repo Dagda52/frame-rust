@@ -157,6 +157,7 @@ struct PuppetScratch {
 /// Runtime skeletal rig evaluator for a skinned `.mdl` puppet layer.
 #[derive(Debug, Clone)]
 pub struct PuppetRig {
+    names: Vec<String>,
     parents: Vec<i32>,
     inv_bind_world: Vec<[f32; 16]>,
     default_local_trs: Vec<BoneTrs>,
@@ -279,6 +280,7 @@ impl PuppetRig {
         }
 
         Some(Self {
+            names: skel.bones.iter().map(|b| b.name.clone()).collect(),
             parents,
             inv_bind_world,
             default_local_trs,
@@ -337,6 +339,9 @@ impl PuppetRig {
         let animations = self.layers.iter().filter(playable);
         ScriptPuppet {
             layer: layer.to_string(),
+            bones: std::iter::zip(&self.names, &self.parents)
+                .map(|(name, parent)| (name.clone(), *parent))
+                .collect(),
             clips: clips.collect(),
             animations: animations
                 .map(|layer| ScriptAnimationLayer {
@@ -1301,6 +1306,7 @@ mod tests {
             },
         );
         let rig = PuppetRig {
+            names: Vec::new(),
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
@@ -1364,6 +1370,7 @@ mod tests {
             },
         );
         let rig = PuppetRig {
+            names: Vec::new(),
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
@@ -1412,6 +1419,7 @@ mod tests {
         layers: Vec<PuppetAnimLayer>,
     ) -> PuppetRig {
         PuppetRig {
+            names: Vec::new(),
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
@@ -1755,6 +1763,7 @@ mod tests {
         att_mat[12] = -30.0;
         att_mat[13] = 115.0;
         let rig = PuppetRig {
+            names: Vec::new(),
             parents: vec![-1, 0],
             inv_bind_world: vec![identity_mat4(); 2],
             default_local_trs: vec![
