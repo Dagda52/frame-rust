@@ -437,3 +437,4 @@ Needs two displays of the same aspect ratio.
 - [ ] Cover on a display of another shape: the position sliders move video, picture and scene wallpapers; the middle looks as before.
 - [ ] Folders: create from a card's menu and from the bar, rename, delete; they are still there after a restart.
 - [ ] `2370927443`: the track card sits on the chalkboard, the window panes are clear with fine drops.
+- [ ] `3414858021` and `3410266156`: the whole picture shows, with the clock in the bottom right corner.
