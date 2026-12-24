@@ -1,6 +1,8 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-24)** — `#94`: a video can loop (default), play once, or stop after 5–60 s and hold its last frame; `Ctrl+Alt+R` plays it again (Windows, only held while such a wallpaper exists). Local videos only, not YouTube; no reverse playback.
+- **Unreleased (`main`, 2026-12-24)** — `#151`: the opt-in single video decoder now also serves all-displays wallpapers and YouTube, and falls back to one player per display if Windows refuses. The default stays off; the larger demuxer cache and the automatic scaling downgrade were not taken. Not tried on two monitors.
 - **Unreleased (`main`, 2026-12-24)** — self-update no longer writes and runs a PowerShell script: a copy of the manager (`frame-rust-updater.exe`) waits, runs `msiexec` and starts the program again. CI installs an MSI and updates it that way. Updating *from* 3.1.0 or older still uses the old version's script.
 - **Unreleased (`main`, 2026-12-24)** — `#148` (Defender `Wacatac.B!ml` on the 3.1.0 portable zip, 0 detections on VirusTotal): both programs now carry version details; `frame-tools.exe` had none. The builds are still unsigned.
 - **Unreleased (`main`, 2026-12-24)** — `#145`: layers whose parallax depth is bound to an option are no longer dropped, scales bound to a slider apply, and a scripted camera object is placed by its script before the frame is drawn.

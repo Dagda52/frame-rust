@@ -316,7 +316,45 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
     let mut pending_audio: HashMap<String, bool> = HashMap::new();
-    for win in host.windows() {
+    // Single-decoder sharing across compatible displays (#85) so multi-monitor 4K streams
+    // download and decode only once.
+    #[cfg(windows)]
+    let use_single_decode = !has_flag(flag_args, "--no-single-decode")
+        && (has_flag(flag_args, "--single-decode") || saved_settings.single_decode_clone);
+    #[cfg(windows)]
+    let mut clone_show = (use_single_decode
+        && !span_all
+        && crate::clone_show::can_share(
+            &crate::clone_show::display_sizes(&host),
+            scale_mode == VideoScaleMode::Center,
+        ))
+    .then(|| crate::clone_show::CloneShow::new(&host));
+    #[cfg(windows)]
+    let mut single_decode = clone_show.is_some();
+    #[cfg(not(windows))]
+    let single_decode = false;
+    #[cfg(windows)]
+    if let (Some(show), Some(win)) = (&clone_show, host.windows().first()) {
+        let dev = win.monitor().device_name.clone();
+        let player = show
+            .compose_player(&mpv_lib, &player_cfg)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref ua) = resolved.user_agent {
+            let _ = player.set_user_agent(ua);
+        }
+        player
+            .load_stream(&resolved.video_url, &load_opts)
+            .map_err(|e| e.to_string())?;
+        if resolved.audio_url.is_some() && effective_include_audio {
+            pending_audio.insert(dev.clone(), true);
+        }
+        players.insert(dev, player);
+        println!(
+            "Clone mode: one decoder for {} displays.",
+            host.windows().len()
+        );
+    }
+    for win in host.windows().iter().filter(|_| !single_decode) {
         let dev = win.monitor().device_name.clone();
         let player = VideoPlayer::attach_to_window(
             &mpv_lib,
@@ -330,7 +368,9 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
             let _ = player.set_user_agent(ua);
         }
         #[cfg(windows)]
-        player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
+        {
+            player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
+        }
         player
             .load_stream(&resolved.video_url, &load_opts)
             .map_err(|e| e.to_string())?;
@@ -393,14 +433,29 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         }
 
         #[cfg(windows)]
-        for win in host.windows() {
-            let monitor = win.monitor();
-            if let Some(player) = players.get(&monitor.device_name) {
-                player.fit_to_display(monitor.bounds.width(), monitor.bounds.height());
+        crate::fit_players(
+            &host,
+            &players,
+            clone_show.as_ref().map(crate::clone_show::CloneShow::size),
+        );
+
+        #[cfg(windows)]
+        if let Some(show) = clone_show.as_mut()
+            && !events.topology_diff.is_empty()
+        {
+            show.reset();
+            if let Some(first) = host.windows().first()
+                && let Some(key) = players.keys().next().cloned()
+                && let Some(player) = players.remove(&key)
+            {
+                let next_key = first.monitor().device_name.clone();
+                if let Some(pending) = pending_audio.remove(&key) {
+                    pending_audio.insert(next_key.clone(), pending);
+                }
+                players.insert(next_key, player);
             }
         }
-
-        if !events.topology_diff.is_empty() {
+        if !events.topology_diff.is_empty() && !single_decode {
             for removed in &events.topology_diff.removed {
                 players.remove(removed);
                 pending_audio.remove(removed);
@@ -433,10 +488,12 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                         let _ = player.set_user_agent(ua);
                     }
                     #[cfg(windows)]
-                    player.fit_to_display(
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                    );
+                    {
+                        player.fit_to_display(
+                            win.monitor().bounds.width(),
+                            win.monitor().bounds.height(),
+                        );
+                    }
                     player
                         .load_stream(&resolved.video_url, &load_opts)
                         .map_err(|e| e.to_string())?;
@@ -475,13 +532,20 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         }
 
         // Poll mpv lifecycle events on every monitor.
+        let is_paused = |name: &str| {
+            if single_decode {
+                events.all_monitors_paused()
+            } else {
+                events.pause_states.get(name).is_some_and(|r| r.is_paused())
+            }
+        };
         let audible = audio_owner.update(
             host.windows(),
             |name| players.contains_key(name),
-            |name| events.pause_states.get(name).is_some_and(|r| r.is_paused()),
+            |name| is_paused(name),
         );
         for (name, player) in &mut players {
-            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            let should_pause = is_paused(name);
             let _ = player.set_paused(should_pause);
             let _ = player.set_muted(eff_muted || audible != Some(name.as_str()));
 
@@ -609,6 +673,47 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                 frame_desktop_host::signal_named_event(ev_name);
             }
             frame_desktop_host::lower_process_priority_below_normal();
+        }
+
+        #[cfg(windows)]
+        {
+            let mut refused = false;
+            if let (Some(show), Some(player)) = (clone_show.as_mut(), players.values().next()) {
+                let _ = show.update(&host, player);
+                refused = show.is_refused();
+            }
+            if refused {
+                eprintln!("single-decode swapchain refused; falling back to per-monitor players");
+                players.clear();
+                pending_audio.clear();
+                clone_show = None;
+                single_decode = false;
+                for win in host.windows() {
+                    let dev = win.monitor().device_name.clone();
+                    let player = VideoPlayer::attach_to_window(
+                        &mpv_lib,
+                        win,
+                        win.monitor().bounds.width(),
+                        win.monitor().bounds.height(),
+                        player_cfg.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(ref ua) = resolved.user_agent {
+                        let _ = player.set_user_agent(ua);
+                    }
+                    player.fit_to_display(
+                        win.monitor().bounds.width(),
+                        win.monitor().bounds.height(),
+                    );
+                    player
+                        .load_stream(&resolved.video_url, &load_opts)
+                        .map_err(|e| e.to_string())?;
+                    if resolved.audio_url.is_some() && effective_include_audio {
+                        pending_audio.insert(dev.clone(), true);
+                    }
+                    players.insert(dev, player);
+                }
+            }
         }
 
         if !logged_hwdec && revealed && start.elapsed() >= Duration::from_secs(3) {

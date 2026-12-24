@@ -3200,6 +3200,20 @@
           out.textContent = `${inp.value}%`;
           updateSliderFill(inp);
         }
+        const stopRow = document.getElementById("wp-stop-row");
+        const stopSel = document.getElementById("wp-stop-after");
+        if (stopRow && stopSel) {
+          stopRow.hidden = wp.wallpaperType !== "Video";
+          const limit = Number.isFinite(Number(wp.stopAfter)) ? Number(wp.stopAfter) : -1;
+          // A number set by hand in the settings file still shows.
+          if (![...stopSel.options].some((o) => Number(o.value) === limit)) {
+            stopSel.add(new Option(`${limit} s`, String(limit)));
+          }
+          stopSel.value = String(limit);
+          // Linux has no shortcut for playing again yet.
+          document.getElementById("wp-stop-hint").hidden =
+            limit < 0 || document.documentElement.dataset.platform === "linux";
+        }
         if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
         if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }
@@ -4755,6 +4769,7 @@
         flip_y: Boolean(wpFlipYInp && wpFlipYInp.checked),
         position_x: Number(document.getElementById("wp-position-x").value) / 100,
         position_y: Number(document.getElementById("wp-position-y").value) / 100,
+        stop_after: Number(document.getElementById("wp-stop-after").value),
         apply_now: true,
       });
     }
@@ -4766,6 +4781,11 @@
       updateSliderFill(wpSpeedInp);
     });
     wpSpeedInp.addEventListener("change", pushWallpaperDisplay);
+    document.getElementById("wp-stop-after").addEventListener("change", (event) => {
+      document.getElementById("wp-stop-hint").hidden =
+        Number(event.target.value) < 0 || document.documentElement.dataset.platform === "linux";
+      pushWallpaperDisplay();
+    });
     for (const axis of ["x", "y"]) {
       const inp = document.getElementById(`wp-position-${axis}`);
       inp.addEventListener("input", () => {
