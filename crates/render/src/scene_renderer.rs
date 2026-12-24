@@ -2674,6 +2674,8 @@ struct SceneTransformEntry {
     parallax_depth: [f32; 2],
     static_local: Mat4,
     static_visible: bool,
+    /// Applied to the children of a composition layer that holds them; see [`content_warp`].
+    content_warp: Option<Mat4>,
 }
 
 struct TransformEvalScratch {
@@ -5571,6 +5573,7 @@ impl SceneRenderer {
                 parallax_depth: parallax_depth_of(obj),
                 static_local,
                 static_visible: obj_is_visible(obj, &user_props),
+                content_warp: content_warp(obj),
             });
             transform_by_id.insert(id, entry_idx);
         }
@@ -6864,6 +6867,9 @@ impl SceneRenderer {
                     time_sec,
                     &mut sc.blend_overrides,
                 );
+                let pw = entries[pidx]
+                    .content_warp
+                    .map_or(pw, |warp| Mat4::mul(pw, warp));
                 Mat4::mul(Mat4::mul(pw, att), local)
             } else {
                 local
@@ -6897,6 +6903,9 @@ impl SceneRenderer {
                 time_sec,
                 &mut sc.blend_overrides,
             );
+            let pw = self.transform_entries[pidx]
+                .content_warp
+                .map_or(pw, |warp| Mat4::mul(pw, warp));
             let pt = Mat4::mul(pw, att);
             match &self.nodes[ni] {
                 SceneNode::Image(l) => l.parent_transform.set(pt),
@@ -13429,6 +13438,56 @@ fn is_compose_object(obj: &SceneObject) -> bool {
     })
 }
 
+/// A composition layer that does not copy the scene below it holds its children: Wallpaper Engine
+/// draws them into it and applies its effects to the result. There is no such buffer here, but a
+/// `perspective` effect, the usual one, can be given to the children's places instead: this is the
+/// linear map, in the layer's own units, that comes closest to where it puts them.
+fn content_warp(obj: &SceneObject) -> Option<Mat4> {
+    if !is_compose_object(obj) || copies_background(obj) {
+        return None;
+    }
+    let [width, height] = obj.size.as_deref().and_then(parse_vec2_str)?;
+    let mut effects = obj.effects.iter();
+    let effect = effects.next()?;
+    if effects.next().is_some() || !effect.file.contains("effects/perspective/") {
+        return None;
+    }
+    let values = &effect.passes.first()?.constantshadervalues;
+    let point = |name: &str| values.get(name)?.as_str().and_then(parse_vec2_str);
+    // Where the top left, top right, bottom right and bottom left corners go, `0..1` downwards.
+    let [a, b, c, d] = [
+        point("point0")?,
+        point("point1")?,
+        point("point2")?,
+        point("point3")?,
+    ];
+    let centre: [f32; 2] = std::array::from_fn(|i| (a[i] + b[i] + c[i] + d[i]) * 0.25);
+    let across: [f32; 2] = std::array::from_fn(|i| (b[i] - a[i] + c[i] - d[i]) * 0.5);
+    let down: [f32; 2] = std::array::from_fn(|i| (d[i] - a[i] + c[i] - b[i]) * 0.5);
+    if !(width > 0.0 && height > 0.0) || across.iter().chain(&down).all(|v| v.abs() < 1e-4) {
+        return None;
+    }
+    // From layer units (Y up) to `0..1` (Y down), through the corners, and back.
+    Some(Mat4([
+        across[0],
+        -across[1] * height / width,
+        0.0,
+        0.0,
+        -down[0] * width / height,
+        down[1],
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        (centre[0] - 0.5) * width,
+        (0.5 - centre[1]) * height,
+        0.0,
+        1.0,
+    ]))
+}
+
 /// Whether a composition layer starts as a copy of the scene below it. That is the default; older
 /// versions of the editor wrote it in every layer.
 fn copies_background(obj: &SceneObject) -> bool {
@@ -14751,6 +14810,37 @@ fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holding_layer_passes_its_perspective_to_its_children() {
+        let layer = |copy: bool, points: [&str; 4]| -> SceneObject {
+            serde_json::from_value(serde_json::json!({
+                "image": "models/util/composelayer.json",
+                "copybackground": copy,
+                "size": "200 100",
+                "effects": [{ "file": "effects/perspective/effect.json", "passes": [{
+                    "constantshadervalues": {
+                        "point0": points[0], "point1": points[1],
+                        "point2": points[2], "point3": points[3],
+                    },
+                }] }],
+            }))
+            .unwrap()
+        };
+        let place = |warp: Mat4, x: f32, y: f32| {
+            let m = Mat4::mul(warp, Mat4::translate(x, y, 0.0)).0;
+            [m[12], m[13]]
+        };
+        // Half the size, moved to the bottom right quarter.
+        let quarter = ["0.5 0.5", "1 0.5", "1 1", "0.5 1"];
+        let warp = content_warp(&layer(false, quarter)).unwrap();
+        assert_eq!(place(warp, 0.0, 0.0), [50.0, -25.0]);
+        assert_eq!(place(warp, -100.0, 50.0), [0.0, 0.0]);
+        assert_eq!(place(warp, 100.0, -50.0), [100.0, -50.0]);
+        // A layer that copies what is below holds nothing.
+        assert!(content_warp(&layer(true, quarter)).is_none());
+        assert!(content_warp(&layer(false, ["0 0"; 4])).is_none());
+    }
     use crate::compare::compare_rgba_images;
     use crate::context::GpuContextConfig;
     use frame_pkg::{PkgArchive, build_synthetic_pkg, build_synthetic_tex_v3};
