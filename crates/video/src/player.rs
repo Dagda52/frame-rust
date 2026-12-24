@@ -258,6 +258,26 @@ pub struct VideoPlayer {
     /// The factor of the scaler now in the filter chain.
     #[cfg(windows)]
     shrunk_by: Cell<Option<f64>>,
+    /// Configured GPU scaling quality tier.
+    #[cfg(windows)]
+    scaling_quality: VideoScalingQuality,
+    /// Allow automatically switching `High` scaling down to `Fast` on 4K/high-FPS/`d3d11vpp`
+    /// downscaled videos unless explicitly pinned (`--hq-scaling`).
+    #[cfg(windows)]
+    auto_fast_scaling: Cell<bool>,
+}
+
+/// Returns `true` when `Fast` (`bilinear` + `dither-depth=no`) scaling should replace `High`
+/// (`spline36`/`mitchell` + dithering) to avoid redundant GPU shader load on 4K, >60 fps, or
+/// `d3d11vpp`-downscaled video streams.
+#[must_use]
+pub fn should_prefer_fast_scaling(
+    width: u32,
+    height: u32,
+    fps: Option<f64>,
+    downscaled_by_vpp: bool,
+) -> bool {
+    downscaled_by_vpp || width >= 3840 || height >= 2160 || fps.is_some_and(|f| f > 60.0)
 }
 
 /// A video is shrunk only if it is at least this much larger than the display needs.
@@ -433,11 +453,11 @@ impl VideoPlayer {
             // video wallpapers never block Windows display sleep (credit: @Nullzedz / PR #73).
             ("stop-screensaver", "no"),
             ("interpolation", "no"),
-            // Small demuxer cache keeps local looping wallpaper RAM footprint tiny; stream mode
-            // overrides these immediately below with bounded network buffering.
+            // Bounded demuxer cache avoids starving high-bitrate 4K looping wallpapers while
+            // keeping memory modest; stream mode overrides these below with network buffering.
             ("cache", "no"),
-            ("demuxer-max-bytes", "8MiB"),
-            ("demuxer-max-back-bytes", "2MiB"),
+            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-back-bytes", "8MiB"),
             ("hr-seek", "no"),
             ("sub", "no"),
             ("audio-display", "no"),
@@ -568,7 +588,16 @@ impl VideoPlayer {
             flipped: config.flip_x || config.flip_y,
             display: Cell::new(None),
             shrunk_by: Cell::new(None),
+            scaling_quality: config.scaling_quality,
+            auto_fast_scaling: Cell::new(true),
         })
+    }
+
+    /// Pins the configured [`VideoScalingQuality`], preventing automatic downgrade to `Fast`
+    /// scaling on 4K, >60 fps, or `d3d11vpp`-downscaled video.
+    #[cfg(windows)]
+    pub fn pin_scaling_quality(&self) {
+        self.auto_fast_scaling.set(false);
     }
 
     /// Shrinks a video far larger than its display on the video processor, before the renderer
@@ -628,6 +657,51 @@ impl VideoPlayer {
         if factor != self.shrunk_by.get() {
             self.set_shrink(factor);
         }
+        if self.auto_fast_scaling.get() && self.scaling_quality == VideoScalingQuality::High {
+            let (width, height, fps) = self.video_track_dims_and_fps();
+            if should_prefer_fast_scaling(width, height, fps, self.shrunk_by.get().is_some()) {
+                for &(opt, val) in VideoScalingQuality::Fast.mpv_scaling_options() {
+                    if let Err(err) = self.handle.set_property_string(opt, val) {
+                        tracing::debug!(option = opt, value = val, error = %err, "auto fast scaling option skipped");
+                    }
+                }
+                eprintln!(
+                    "auto fast scaling: bilinear/no-dither (source={}x{}, fps={:?}, vpp={})",
+                    width,
+                    height,
+                    fps,
+                    self.shrunk_by.get().is_some()
+                );
+            }
+        }
+    }
+
+    /// Returns `(demux-w, demux-h, demux-fps)` for the first non-albumart video track, if present.
+    #[cfg(windows)]
+    fn video_track_dims_and_fps(&self) -> (u32, u32, Option<f64>) {
+        let Some(count) = self.handle.get_property_i64("track-list/count") else {
+            return (0, 0, None);
+        };
+        for n in 0..count {
+            let text = |field: &str| {
+                self.handle
+                    .get_property_string(&format!("track-list/{n}/{field}"))
+            };
+            if text("type").as_deref() != Some("video")
+                || text("albumart").as_deref() == Some("yes")
+            {
+                continue;
+            }
+            let width = text("demux-w")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let height = text("demux-h")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let fps = text("demux-fps").and_then(|v| v.parse::<f64>().ok());
+            return (width, height, fps);
+        }
+        (0, 0, None)
     }
 
     /// The size of the file's video, if the scaler is worth putting in: a codec the GPU
@@ -1035,5 +1109,14 @@ mod tests {
         assert_eq!(mpv_flip_vf(true, false), Some("hflip"));
         assert_eq!(mpv_flip_vf(false, true), Some("vflip"));
         assert_eq!(mpv_flip_vf(true, true), Some("hflip,vflip"));
+    }
+
+    #[test]
+    fn auto_fast_scaling_triggers_for_4k_high_fps_and_vpp() {
+        assert!(!should_prefer_fast_scaling(1920, 1080, Some(30.0), false));
+        assert!(!should_prefer_fast_scaling(1920, 1080, Some(60.0), false));
+        assert!(should_prefer_fast_scaling(3840, 2160, Some(24.0), false));
+        assert!(should_prefer_fast_scaling(1920, 1080, Some(100.0), false));
+        assert!(should_prefer_fast_scaling(2560, 1440, Some(30.0), true));
     }
 }

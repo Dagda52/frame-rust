@@ -63,12 +63,17 @@ impl CloneShow {
         self.size
     }
 
-    /// A player for these windows, with `media` loaded.
-    pub(crate) fn player(
+    /// Whether Windows refused the current swapchain, so callers can fall back to per-monitor
+    /// players instead of leaving displays black.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    /// Creates a composing player sized to `self.size` without loading media yet.
+    pub(crate) fn compose_player(
         &self,
         lib: &Arc<MpvLibrary>,
         config: &VideoPlayerConfig,
-        media: &std::path::Path,
     ) -> frame_video::Result<VideoPlayer> {
         let config = VideoPlayerConfig {
             composition_size: Some(self.size),
@@ -76,7 +81,6 @@ impl CloneShow {
         };
         let player = VideoPlayer::compose(lib, config)?;
         player.fit_to_display(self.size.0, self.size.1);
-        player.load_file(media)?;
         Ok(player)
     }
 
