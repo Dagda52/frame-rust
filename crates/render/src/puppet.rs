@@ -9,7 +9,8 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
 use frame_pkg::{
-    MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlFile, MdlMorphs,
+    MdlAnimation, MdlAnimationMode, MdlAttachment, MdlBoneKeyframe, MdlControllerKind, MdlFile,
+    MdlMorphs, MdlSkeleton,
 };
 use frame_script::{ScriptAnimation, ScriptAnimationLayer, ScriptClip, ScriptPuppet};
 use serde_json::Value;
@@ -87,6 +88,24 @@ impl BlendCurve {
     }
 }
 
+impl BoneTrs {
+    /// Goes to where `track` has it in the frame of `layer`, or adds what it changes from `rest`.
+    fn follow(&mut self, track: &[MdlBoneKeyframe], rest: &Self, layer: &ActiveLayer<'_>) {
+        let Some(keyframe) = sample_track(track, layer.frame) else {
+            return;
+        };
+        let mix = |value: &mut [f32; 3], keyframe: [f32; 3], rest: [f32; 3]| {
+            for axis in 0..3 {
+                let from = if layer.additive { rest } else { *value };
+                value[axis] += (keyframe[axis] - from[axis]) * layer.weight;
+            }
+        };
+        mix(&mut self.pos, keyframe.position, rest.pos);
+        mix(&mut self.rot, keyframe.rotation, rest.rot);
+        mix(&mut self.scale, keyframe.scale, rest.scale);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PuppetAnimLayer {
     source_index: usize,
@@ -97,6 +116,20 @@ struct PuppetAnimLayer {
     visible: bool,
     rate: f32,
     blend: BlendCurve,
+}
+
+/// A limb of three bones, such as thigh, shin and foot, that inverse kinematics bends to keep the last
+/// one on a target.
+#[derive(Debug, Clone)]
+struct Limb {
+    bones: [usize; 3],
+    /// Controller that the last bone stays on.
+    target: usize,
+    /// Controller on the side towards which the limb bends.
+    orientation: Option<usize>,
+    /// "Rotate when overstretched": how far past its reach a target has to be for the last bone to
+    /// point at it.
+    stretch: Option<f32>,
 }
 
 /// A clip that moves the puppet at some moment.
@@ -111,6 +144,7 @@ struct ActiveLayer<'a> {
 #[derive(Debug, Clone)]
 struct PuppetScratch {
     cur_trs: Vec<BoneTrs>,
+    cur_controllers: Vec<BoneTrs>,
     local_mats: Vec<[f32; 16]>,
     world_pose: Vec<[f32; 16]>,
     visit_state: Vec<u8>,
@@ -126,6 +160,9 @@ pub struct PuppetRig {
     parents: Vec<i32>,
     inv_bind_world: Vec<[f32; 16]>,
     default_local_trs: Vec<BoneTrs>,
+    limbs: Vec<Limb>,
+    /// The controllers of the limbs at rest, in model space.
+    default_controllers: Vec<BoneTrs>,
     attachments: Vec<MdlAttachment>,
     animations: HashMap<u32, MdlAnimation>,
     layers: Vec<PuppetAnimLayer>,
@@ -170,6 +207,31 @@ impl PuppetRig {
             .unwrap_or(&bind_locals);
         let default_local_trs: Vec<BoneTrs> =
             default_locals.iter().map(decompose_mat4_trs).collect();
+
+        let default_world = compute_world_matrices(&parents, default_locals);
+        let default_controllers = skel.controllers.iter().enumerate();
+        let default_controllers: Vec<BoneTrs> = default_controllers
+            .map(|(index, controller)| {
+                let mut tracks = mdl
+                    .animations
+                    .iter()
+                    .filter_map(|clip| clip.controller_tracks.get(index));
+                // A clip that leaves it alone holds its place in the assembled pose.
+                let at_rest = tracks.find(|track| track.excluded);
+                let end = default_world.get(controller.bone as usize);
+                match (at_rest.and_then(|track| track.keyframes.first()), end) {
+                    (Some(keyframe), _) => BoneTrs {
+                        pos: keyframe.position,
+                        rot: keyframe.rotation,
+                        scale: keyframe.scale,
+                    },
+                    (None, Some(end)) if controller.kind == MdlControllerKind::Target => {
+                        decompose_mat4_trs(end)
+                    }
+                    _ => decompose_mat4_trs(&controller.bind_matrix),
+                }
+            })
+            .collect();
 
         let mut animations = HashMap::with_capacity(mdl.animations.len());
         for anim in &mdl.animations {
@@ -220,11 +282,14 @@ impl PuppetRig {
             parents,
             inv_bind_world,
             default_local_trs,
+            limbs: find_limbs(skel),
+            default_controllers,
             attachments: mdl.attachments.clone(),
             animations,
             layers,
             scratch: RefCell::new(PuppetScratch {
                 cur_trs: vec![BoneTrs::default(); bone_count],
+                cur_controllers: Vec::new(),
                 local_mats: vec![identity_mat4(); bone_count],
                 world_pose: vec![identity_mat4(); bone_count],
                 visit_state: vec![0u8; bone_count],
@@ -413,6 +478,18 @@ impl PuppetRig {
         self.parents.len()
     }
 
+    /// Transform of each bone from its parent at `time_sec`.
+    #[must_use]
+    pub fn bone_transforms(
+        &self,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Vec<[f32; 16]> {
+        let mut sc = self.scratch.borrow_mut();
+        self.ensure_world_pose(&mut sc, time_sec, blend_overrides);
+        sc.local_mats.clone()
+    }
+
     /// Returns `true` if this rig carries any named `MDAT` attachment points.
     #[must_use]
     pub fn has_attachments(&self) -> bool {
@@ -461,34 +538,20 @@ impl PuppetRig {
 
         let bone_count = self.parents.len();
         sc.cur_trs.copy_from_slice(&self.default_local_trs);
+        sc.cur_controllers.clone_from(&self.default_controllers);
 
         for layer in self.active_layers(time_sec, blend_overrides) {
-            let ActiveLayer {
-                clip,
-                weight,
-                frame,
-                ..
-            } = layer;
-            let track_limit = bone_count.min(clip.bone_tracks.len());
-            for bi in 0..track_limit {
-                let track = &clip.bone_tracks[bi];
-                let Some(kf) = sample_track(track, frame) else {
-                    continue;
-                };
-                let base = self.default_local_trs[bi];
-                let dst = &mut sc.cur_trs[bi];
-                if layer.additive {
-                    for k in 0..3 {
-                        dst.pos[k] += (kf.position[k] - base.pos[k]) * weight;
-                        dst.rot[k] += (kf.rotation[k] - base.rot[k]) * weight;
-                        dst.scale[k] += (kf.scale[k] - base.scale[k]) * weight;
-                    }
-                } else {
-                    for k in 0..3 {
-                        dst.pos[k] = dst.pos[k] + (kf.position[k] - dst.pos[k]) * weight;
-                        dst.rot[k] = dst.rot[k] + (kf.rotation[k] - dst.rot[k]) * weight;
-                        dst.scale[k] = dst.scale[k] + (kf.scale[k] - dst.scale[k]) * weight;
-                    }
+            let clip = layer.clip;
+            let moved = std::iter::zip(&mut sc.cur_trs, &self.default_local_trs);
+            for (index, ((bone, rest), track)) in moved.zip(&clip.bone_tracks).enumerate() {
+                if clip.excluded_bones.get(index) != Some(&true) {
+                    bone.follow(track, rest, &layer);
+                }
+            }
+            let moved = std::iter::zip(&mut sc.cur_controllers, &self.default_controllers);
+            for ((controller, rest), track) in moved.zip(&clip.controller_tracks) {
+                if !track.excluded {
+                    controller.follow(&track.keyframes, rest, &layer);
                 }
             }
         }
@@ -503,7 +566,85 @@ impl PuppetRig {
             ..
         } = &mut *sc;
         compute_world_matrices_into(&self.parents, local_mats, world_pose, visit_state);
+        for limb in &self.limbs {
+            self.bend_limb(limb, sc);
+        }
         sc.cached_pose_time_bits = if has_overrides { None } else { Some(time_bits) };
+    }
+
+    /// Turns the bones of a limb so that the last one is on its target, as far as the limb reaches.
+    fn bend_limb(&self, limb: &Limb, sc: &mut PuppetScratch) {
+        let vector = |from: [f32; 2], to: [f32; 2]| [to[0] - from[0], to[1] - from[1]];
+        let length = |v: [f32; 2]| v[0].hypot(v[1]);
+        let angle = |v: [f32; 2]| v[1].atan2(v[0]);
+
+        let [start, joint, end] = limb
+            .bones
+            .map(|bone| [sc.world_pose[bone][12], sc.world_pose[bone][13]]);
+        let target = &sc.cur_controllers[limb.target];
+        let goal = [target.pos[0], target.pos[1]];
+        let line = vector(start, goal);
+        let [upper, lower, distance] = [vector(start, joint), vector(joint, end), line].map(length);
+        if upper.min(lower).min(distance) < 1e-3 {
+            return;
+        }
+
+        // The start, the joint and the end make a triangle whose three sides are known.
+        let reached = distance.clamp((upper - lower).abs(), upper + lower);
+        let along = (upper * upper - lower * lower + reached * reached) / (2.0 * reached);
+        let aside = (upper * upper - along * along).max(0.0).sqrt();
+        let [x, y] = line.map(|v| v / distance);
+        let side = limb.orientation.map_or(joint, |orientation| {
+            let place = sc.cur_controllers[orientation].pos;
+            [place[0], place[1]]
+        });
+        let side = vector(start, side);
+        let aside = aside.copysign(x * side[1] - y * side[0]);
+        let new_joint = [
+            start[0] + x * along - y * aside,
+            start[1] + y * along + x * aside,
+        ];
+        let new_end = [start[0] + x * reached, start[1] + y * reached];
+
+        let mut end_angle = target.rot[2];
+        if let Some(stretch) = limb.stretch {
+            let pulled = ((distance - reached) / stretch).clamp(0.0, 1.0);
+            let turn = angle(line) - end_angle;
+            end_angle += turn.sin().atan2(turn.cos()) * pulled;
+        }
+        let end_axis = [
+            sc.world_pose[limb.bones[2]][0],
+            sc.world_pose[limb.bones[2]][1],
+        ];
+        let turns = [
+            angle(vector(start, new_joint)) - angle(vector(start, joint)),
+            angle(vector(new_joint, new_end)) - angle(vector(joint, end)),
+            end_angle - angle(end_axis),
+        ];
+        let places = [start, new_joint, new_end];
+        for ((bone, turn), place) in limb.bones.into_iter().zip(turns).zip(places) {
+            let (sin, cos) = turn.sin_cos();
+            let world = &mut sc.world_pose[bone];
+            for column in 0..3 {
+                let [x, y] = [world[column * 4], world[column * 4 + 1]];
+                world[column * 4] = cos * x - sin * y;
+                world[column * 4 + 1] = sin * x + cos * y;
+            }
+            [world[12], world[13]] = place;
+            let world = *world;
+            sc.local_mats[bone] = match usize::try_from(self.parents[bone]) {
+                Ok(parent) => mul_mat4(&invert_mat4(&sc.world_pose[parent]), &world),
+                Err(_) => world,
+            };
+        }
+        // What hangs from the limb moves with it.
+        let PuppetScratch {
+            local_mats,
+            world_pose,
+            visit_state,
+            ..
+        } = sc;
+        compute_world_matrices_into(&self.parents, local_mats, world_pose, visit_state);
     }
 
     /// Returns `true` if any loaded animation clip drives per-bone alpha (`MDLA0006` `bone_alpha_tracks`)
@@ -725,6 +866,37 @@ impl PuppetRig {
         });
         out
     }
+}
+
+/// The limbs of a skeleton that inverse kinematics moves. Only the depth that the editor gives to arms
+/// and legs is known: a limb of any other moves as its clips say.
+fn find_limbs(skeleton: &MdlSkeleton) -> Vec<Limb> {
+    let parent = |bone: usize| {
+        let parent = usize::try_from(skeleton.bones.get(bone)?.parent).ok()?;
+        (parent < skeleton.bones.len()).then_some(parent)
+    };
+    let controllers = skeleton.controllers.iter().enumerate();
+    controllers
+        .filter(|(_, controller)| controller.kind == MdlControllerKind::Target)
+        .filter_map(|(target, controller)| {
+            let end = controller.bone as usize;
+            let constraints = &skeleton.bones.get(end)?.constraints_json;
+            let constraints: Value = serde_json::from_str(constraints).ok()?;
+            if constraints["ik"] != true || constraints["ikd"] != 2 {
+                return None;
+            }
+            let joint = parent(end)?;
+            Some(Limb {
+                bones: [parent(joint)?, joint, end],
+                target,
+                orientation: skeleton.controllers.iter().position(|other| {
+                    other.bone == controller.bone && other.kind == MdlControllerKind::Orientation
+                }),
+                stretch: (constraints["ikr"] == true)
+                    .then(|| constraints["ikrd"].as_f64().unwrap_or_default().max(1e-3) as f32),
+            })
+        })
+        .collect()
 }
 
 fn write_vec3_pad(dst: &mut [u8], v: [f32; 3]) {
@@ -1082,7 +1254,7 @@ pub(crate) fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
 
 #[cfg(test)]
 mod tests {
-    use frame_pkg::{MdlMorphTarget, MdlMorphTrack};
+    use frame_pkg::{MdlBone, MdlController, MdlControllerTrack, MdlMorphTarget, MdlMorphTrack};
 
     use super::*;
 
@@ -1121,6 +1293,8 @@ mod tests {
                 fps: 10.0,
                 frame_count: 2,
                 bone_tracks: Vec::new(),
+                excluded_bones: Vec::new(),
+                controller_tracks: Vec::new(),
                 extra_tracks: vec![vec![1.0, 0.5, 0.0]],
                 bone_alpha_tracks: Vec::new(),
                 morph_tracks: Vec::new(),
@@ -1130,6 +1304,8 @@ mod tests {
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
+            limbs: Vec::new(),
+            default_controllers: Vec::new(),
             attachments: Vec::new(),
             animations: anims,
             layers: vec![PuppetAnimLayer {
@@ -1143,6 +1319,7 @@ mod tests {
             }],
             scratch: RefCell::new(PuppetScratch {
                 cur_trs: vec![BoneTrs::default()],
+                cur_controllers: Vec::new(),
                 local_mats: vec![identity_mat4()],
                 world_pose: vec![identity_mat4()],
                 visit_state: vec![0],
@@ -1179,6 +1356,8 @@ mod tests {
                 fps: 10.0,
                 frame_count: 2,
                 bone_tracks: Vec::new(),
+                excluded_bones: Vec::new(),
+                controller_tracks: Vec::new(),
                 extra_tracks: Vec::new(),
                 bone_alpha_tracks: vec![vec![1.0, 0.6, 0.2]],
                 morph_tracks: Vec::new(),
@@ -1188,6 +1367,8 @@ mod tests {
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
+            limbs: Vec::new(),
+            default_controllers: Vec::new(),
             attachments: Vec::new(),
             animations: anims,
             layers: vec![PuppetAnimLayer {
@@ -1201,6 +1382,7 @@ mod tests {
             }],
             scratch: RefCell::new(PuppetScratch {
                 cur_trs: vec![BoneTrs::default()],
+                cur_controllers: Vec::new(),
                 local_mats: vec![identity_mat4()],
                 world_pose: vec![identity_mat4()],
                 visit_state: vec![0],
@@ -1233,11 +1415,14 @@ mod tests {
             parents: vec![-1],
             inv_bind_world: vec![identity_mat4()],
             default_local_trs: vec![BoneTrs::default()],
+            limbs: Vec::new(),
+            default_controllers: Vec::new(),
             attachments: Vec::new(),
             animations: clips.map(|clip| (clip.id, clip)).into(),
             layers,
             scratch: RefCell::new(PuppetScratch {
                 cur_trs: vec![BoneTrs::default()],
+                cur_controllers: Vec::new(),
                 local_mats: vec![identity_mat4()],
                 world_pose: vec![identity_mat4()],
                 visit_state: vec![0],
@@ -1249,6 +1434,143 @@ mod tests {
             morphs: None,
             fades_bones: OnceCell::new(),
         }
+    }
+
+    #[test]
+    fn a_clip_moves_only_its_own_bones() {
+        let at = |x: f32| MdlBoneKeyframe {
+            position: [x, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        };
+        // The second clip holds the bone at rest, but leaves it to the first one.
+        let clip = |id, x, excluded| MdlAnimation {
+            id,
+            name: String::new(),
+            mode: MdlAnimationMode::Loop,
+            fps: 1.0,
+            frame_count: 1,
+            bone_tracks: vec![vec![at(x); 2]],
+            excluded_bones: vec![excluded],
+            controller_tracks: Vec::new(),
+            extra_tracks: Vec::new(),
+            bone_alpha_tracks: Vec::new(),
+            morph_tracks: Vec::new(),
+        };
+        let layer = |animation_id| PuppetAnimLayer {
+            source_index: 0,
+            name: String::new(),
+            animation_id,
+            additive: false,
+            visible: true,
+            rate: 1.0,
+            blend: BlendCurve::Constant(1.0),
+        };
+        let place = |excluded| {
+            let clips = [clip(1, 20.0, false), clip(2, 0.0, excluded)];
+            let rig = one_bone(clips, vec![layer(1), layer(2)]);
+            rig.bone_transforms(0.0, &[])[0][12]
+        };
+        assert_eq!(place(true), 20.0);
+        assert_eq!(place(false), 0.0);
+    }
+
+    /// A leg that hangs from a hip at `hip`, which is at the origin while the leg rests: the knee is at
+    /// `(-3, -4)` and the foot at `(0, -8)`, where its target is. Returns where the three are, and the
+    /// angle of the foot.
+    fn bent_leg(hip: [f32; 2], target: [f32; 2], bends_to: f32) -> ([[f32; 2]; 3], f32) {
+        let bone = |parent, x: f32, y: f32, constraints: &str| {
+            let mut bind_local_matrix = identity_mat4();
+            [bind_local_matrix[12], bind_local_matrix[13]] = [x, y];
+            MdlBone {
+                name: String::new(),
+                flags: 1,
+                parent,
+                bind_local_matrix,
+                constraints_json: constraints.to_string(),
+            }
+        };
+        let controller = |kind| MdlController {
+            bone: 3,
+            kind,
+            bind_matrix: identity_mat4(),
+        };
+        let at = |[x, y]: [f32; 2]| {
+            vec![MdlBoneKeyframe {
+                position: [x, y, 0.0],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+            }]
+        };
+        let track = |place| MdlControllerTrack {
+            excluded: false,
+            keyframes: at(place),
+        };
+        let ik = r#"{"ik":true,"ikd":2,"ikr":true,"ikrd":2}"#;
+        let mdl = MdlFile {
+            mdlv_version: 19,
+            model_flags: 0,
+            submeshes: Vec::new(),
+            skeleton: Some(MdlSkeleton {
+                mdls_version: 2,
+                bones: vec![
+                    bone(-1, 0.0, 0.0, ""),
+                    bone(0, 0.0, 0.0, ""),
+                    bone(1, -3.0, -4.0, ""),
+                    bone(2, 3.0, -4.0, ik),
+                ],
+                default_local_poses: None,
+                controllers: vec![
+                    controller(MdlControllerKind::Orientation),
+                    controller(MdlControllerKind::Target),
+                ],
+            }),
+            attachments: Vec::new(),
+            animations: vec![MdlAnimation {
+                id: 7,
+                name: String::new(),
+                mode: MdlAnimationMode::Loop,
+                fps: 1.0,
+                frame_count: 0,
+                bone_tracks: vec![at(hip), at([0.0, 0.0]), at([-3.0, -4.0]), at([3.0, -4.0])],
+                excluded_bones: vec![false, true, true, true],
+                controller_tracks: vec![track([bends_to, -4.0]), track(target)],
+                extra_tracks: Vec::new(),
+                bone_alpha_tracks: Vec::new(),
+                morph_tracks: Vec::new(),
+            }],
+            morphs: None,
+        };
+        let layers = [serde_json::json!({ "animation": 7 })];
+        let rig = PuppetRig::from_mdl(&mdl, &layers, &BTreeMap::new()).expect("a rig");
+        let bones = compute_world_matrices(&rig.parents, &rig.bone_transforms(0.0, &[]));
+        let foot = bones[3][1].atan2(bones[3][0]);
+        ([1, 2, 3].map(|b| [bones[b][12], bones[b][13]]), foot)
+    }
+
+    #[test]
+    fn a_foot_stays_on_its_target_while_the_hip_moves() {
+        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3;
+        let length = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+
+        let ([_, knee, foot], _) = bent_leg([0.0, 0.0], [0.0, -8.0], -10.0);
+        assert!(close(knee, [-3.0, -4.0]) && close(foot, [0.0, -8.0]));
+        // The hip goes down 2: the knee sticks out more, and the bones keep their lengths.
+        let ([hip, knee, foot], angle) = bent_leg([0.0, -2.0], [0.0, -8.0], -10.0);
+        assert!(close(hip, [0.0, -2.0]) && close(foot, [0.0, -8.0]));
+        assert!(close(knee, [-4.0, -5.0]), "{knee:?}");
+        assert!((length(hip, knee) - 5.0).abs() < 1e-3 && (length(knee, foot) - 5.0).abs() < 1e-3);
+        assert!(angle.abs() < 1e-4, "the foot stays flat: {angle}");
+        // The knee goes to the side of the other controller.
+        let ([_, knee, _], _) = bent_leg([0.0, -2.0], [0.0, -8.0], 10.0);
+        assert!(close(knee, [4.0, -5.0]), "{knee:?}");
+        // Out of reach: the leg is straight, and the foot points at the target.
+        let ([_, knee, foot], angle) = bent_leg([0.0, 0.0], [0.0, -20.0], -10.0);
+        assert!(close(knee, [0.0, -5.0]) && close(foot, [0.0, -10.0]));
+        assert!(
+            (angle + std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "{angle}"
+        );
     }
 
     #[test]
@@ -1269,6 +1591,8 @@ mod tests {
                     })
                     .collect(),
             ],
+            excluded_bones: Vec::new(),
+            controller_tracks: Vec::new(),
             extra_tracks: Vec::new(),
             bone_alpha_tracks: Vec::new(),
             morph_tracks: Vec::new(),
@@ -1345,6 +1669,8 @@ mod tests {
             fps: 10.0,
             frame_count: 2,
             bone_tracks: Vec::new(),
+            excluded_bones: Vec::new(),
+            controller_tracks: Vec::new(),
             extra_tracks: Vec::new(),
             bone_alpha_tracks: Vec::new(),
             morph_tracks,
@@ -1418,6 +1744,8 @@ mod tests {
                         },
                     ],
                 ],
+                excluded_bones: Vec::new(),
+                controller_tracks: Vec::new(),
                 extra_tracks: Vec::new(),
                 bone_alpha_tracks: Vec::new(),
                 morph_tracks: Vec::new(),
@@ -1439,6 +1767,8 @@ mod tests {
                     ..BoneTrs::default()
                 },
             ],
+            limbs: Vec::new(),
+            default_controllers: Vec::new(),
             attachments: vec![MdlAttachment {
                 bone_index: 1,
                 name: "head".to_string(),
@@ -1456,6 +1786,7 @@ mod tests {
             }],
             scratch: RefCell::new(PuppetScratch {
                 cur_trs: vec![BoneTrs::default(); 2],
+                cur_controllers: Vec::new(),
                 local_mats: vec![identity_mat4(); 2],
                 world_pose: vec![identity_mat4(); 2],
                 visit_state: vec![0; 2],
