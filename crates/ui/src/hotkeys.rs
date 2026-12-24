@@ -6,6 +6,7 @@
 //! - `Ctrl+Alt+P` — Pause / Resume wallpaper
 //! - `Ctrl+Alt+M` — Mute / Unmute wallpaper audio
 //! - `Ctrl+Alt+N` — Next wallpaper (active playlist / favorites / library)
+//! - `Ctrl+Alt+R` — Play again; only taken while a wallpaper is set to stop (#94)
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -27,10 +28,12 @@ use windows::core::PCWSTR;
 const HOTKEY_ID_TOGGLE_PAUSE: i32 = 1;
 const HOTKEY_ID_TOGGLE_MUTE: i32 = 2;
 const HOTKEY_ID_NEXT_WALLPAPER: i32 = 3;
+const HOTKEY_ID_REPLAY: i32 = 4;
 
 const VK_M: u32 = 0x4D;
 const VK_N: u32 = 0x4E;
 const VK_P: u32 = 0x50;
+const VK_R: u32 = 0x52;
 
 static NEXT_HOTKEY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -43,6 +46,8 @@ pub enum HotkeyAction {
     ToggleMute,
     /// `Ctrl+Alt+N`: Advance to next wallpaper in active playlist or library.
     NextWallpaper,
+    /// `Ctrl+Alt+R`: Start the running wallpaper from the beginning.
+    Replay,
 }
 
 /// RAII manager for global hotkeys owned by a hidden `HWND_MESSAGE` window.
@@ -142,6 +147,27 @@ impl GlobalHotkeys {
         })
     }
 
+    /// Takes or gives back `Ctrl+Alt+R`. It is only held while some wallpaper needs it, so
+    /// other programs keep it otherwise.
+    pub fn set_replay(&mut self, wanted: bool) {
+        let held = self.registered_ids.contains(&HOTKEY_ID_REPLAY);
+        if wanted && !held {
+            let mods: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            // SAFETY: `hwnd` is this thread's window; released here or in `Drop`.
+            if unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID_REPLAY, mods, VK_R) }.is_ok() {
+                self.registered_ids.push(HOTKEY_ID_REPLAY);
+            } else {
+                tracing::debug!("global hotkey Ctrl+Alt+R already in use by another app; skipping");
+            }
+        } else if !wanted && held {
+            // SAFETY: registered on this window above.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID_REPLAY);
+            }
+            self.registered_ids.retain(|&id| id != HOTKEY_ID_REPLAY);
+        }
+    }
+
     /// Pumps pending `WM_HOTKEY` messages (non-blocking) and drains queued [`HotkeyAction`]s.
     pub fn poll_actions(&mut self) -> Vec<HotkeyAction> {
         let mut msg = MSG::default();
@@ -198,6 +224,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 HOTKEY_ID_TOGGLE_PAUSE => Some(HotkeyAction::TogglePause),
                 HOTKEY_ID_TOGGLE_MUTE => Some(HotkeyAction::ToggleMute),
                 HOTKEY_ID_NEXT_WALLPAPER => Some(HotkeyAction::NextWallpaper),
+                HOTKEY_ID_REPLAY => Some(HotkeyAction::Replay),
                 _ => None,
             };
             if let Some(act) = action {

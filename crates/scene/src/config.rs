@@ -100,6 +100,10 @@ pub struct WallpaperDisplayOverride {
     /// The same from the top (`0.0`) to the bottom (`1.0`).
     #[serde(default = "default_middle")]
     pub position_y: f32,
+    /// A video stops on its last picture instead of looping: `Some(0)` after playing once,
+    /// `Some(n)` after `n` seconds. `None` loops for ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_after: Option<u32>,
 }
 
 fn default_middle() -> f32 {
@@ -120,6 +124,7 @@ impl Default for WallpaperDisplayOverride {
             flip_y: false,
             position_x: 0.5,
             position_y: 0.5,
+            stop_after: None,
         }
     }
 }
@@ -136,6 +141,7 @@ impl WallpaperDisplayOverride {
         self.gamma = clamp_finite(self.gamma, 0.25, 2.5, 1.0);
         self.position_x = clamp_finite(self.position_x, 0.0, 1.0, 0.5);
         self.position_y = clamp_finite(self.position_y, 0.0, 1.0, 0.5);
+        self.stop_after = self.stop_after.map(|seconds| seconds.min(3600));
     }
 
     /// Returns `true` when any color or tone adjustment differs from neutral identity.
@@ -872,6 +878,15 @@ impl AppSettings {
         let key = normalize_wallpaper_key(wallpaper_path);
         override_val.sanitize();
         self.wallpaper_display.insert(key, override_val);
+    }
+
+    /// Whether any wallpaper is set to stop on its last picture, which is what the replay
+    /// shortcut is for.
+    #[must_use]
+    pub fn has_play_limits(&self) -> bool {
+        self.wallpaper_display
+            .values()
+            .any(|display| display.stop_after.is_some())
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.

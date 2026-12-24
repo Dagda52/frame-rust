@@ -814,6 +814,7 @@ impl UiApp {
             running: true,
             _com: com,
         };
+        app.sync_global_hotkeys();
         app.sync_tray_playlists();
 
         if auto_check_updates {
@@ -976,6 +977,9 @@ impl UiApp {
                     HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
                     HotkeyAction::ToggleMute => self.handle_tray(TrayCommand::ToggleMute),
                     HotkeyAction::NextWallpaper => self.handle_tray(TrayCommand::NextWallpaper),
+                    // Loading the wallpaper again starts it from the beginning (#94).
+                    #[cfg(windows)]
+                    HotkeyAction::Replay => self.handle_tray(TrayCommand::Reload),
                 }
             }
             // A no to the desktop's shortcut question turns the setting off, which keeps the answer.
@@ -2198,6 +2202,7 @@ impl UiApp {
                 flip_y,
                 position_x,
                 position_y,
+                stop_after,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
@@ -2231,8 +2236,13 @@ impl UiApp {
                 if let Some(v) = position_y {
                     disp.position_y = v;
                 }
+                if let Some(v) = stop_after {
+                    // A negative number stands for looping.
+                    disp.stop_after = u32::try_from(v).ok();
+                }
                 self.settings
                     .set_full_display_override_for_path(&wp_path, disp);
+                self.sync_global_hotkeys();
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
 
@@ -3744,6 +3754,10 @@ impl UiApp {
         } else {
             self.hotkeys = None;
         }
+        #[cfg(windows)]
+        if let Some(hotkeys) = self.hotkeys.as_mut() {
+            hotkeys.set_replay(self.settings.has_play_limits());
+        }
     }
 
     fn sync_library_overrides(&mut self) {
@@ -3770,6 +3784,7 @@ impl UiApp {
             item.flip_y = disp.flip_y;
             item.position_x = disp.position_x;
             item.position_y = disp.position_y;
+            item.stop_after = crate::ipc::stop_after_to_ui(disp.stop_after);
         }
     }
 

@@ -134,6 +134,9 @@ pub enum UiRequest {
         position_x: Option<f32>,
         #[serde(default)]
         position_y: Option<f32>,
+        /// When a video stops: `-1` never, `0` after playing once, else after that many seconds.
+        #[serde(default)]
+        stop_after: Option<i32>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -695,6 +698,13 @@ pub struct UiWallpaperItem {
     pub position_x: f32,
     /// The same from top to bottom.
     pub position_y: f32,
+    /// When a video stops: `-1` never, `0` after playing once, else after that many seconds.
+    pub stop_after: i32,
+}
+
+/// The saved limit as the page knows it, where `-1` stands for looping.
+pub(crate) fn stop_after_to_ui(limit: Option<u32>) -> i32 {
+    limit.map_or(-1, |seconds| i32::try_from(seconds).unwrap_or(i32::MAX))
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -1198,6 +1208,7 @@ fn imported_path_to_ui(
             flip_y: disp.flip_y,
             position_x: disp.position_x,
             position_y: disp.position_y,
+            stop_after: stop_after_to_ui(disp.stop_after),
         });
     }
 
@@ -1288,6 +1299,7 @@ fn imported_path_to_ui(
         flip_y: disp.flip_y,
         position_x: disp.position_x,
         position_y: disp.position_y,
+        stop_after: stop_after_to_ui(disp.stop_after),
     })
 }
 
@@ -1362,6 +1374,7 @@ fn wallpaper_entry_to_ui(
         flip_y: disp.flip_y,
         position_x: disp.position_x,
         position_y: disp.position_y,
+        stop_after: stop_after_to_ui(disp.stop_after),
     }
 }
 

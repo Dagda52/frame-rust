@@ -372,6 +372,18 @@
                     <span class="mono-val" id="wp-position-y-val">50%</span>
                   </div>
                 </div>
+                <div class="prop-row is-stacked" id="wp-stop-row">
+                  <div class="prop-label" data-i18n="inspector.playback">Playback</div>
+                  <select id="wp-stop-after" class="win-select">
+                    <option value="-1" data-i18n="inspector.playLoop">Loop</option>
+                    <option value="0" data-i18n="inspector.playOnce">Play once, then hold the last frame</option>
+                    <option value="5" data-i18n="inspector.play5">Stop after 5 seconds</option>
+                    <option value="10" data-i18n="inspector.play10">Stop after 10 seconds</option>
+                    <option value="30" data-i18n="inspector.play30">Stop after 30 seconds</option>
+                    <option value="60" data-i18n="inspector.play60">Stop after 1 minute</option>
+                  </select>
+                  <div class="setting-desc" id="wp-stop-hint" data-i18n="inspector.playHint">Ctrl+Alt+R plays it again.</div>
+                </div>
                 <div class="prop-row is-stacked" id="wp-speed-row">
                   <div class="prop-label" data-i18n="inspector.playbackSpeed">Playback Speed</div>
                   <div class="prop-slider-wrap">

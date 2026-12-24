@@ -18,6 +18,7 @@ mod phase4a;
 mod phase4b;
 mod phase5;
 #[cfg(any(windows, target_os = "linux"))]
+mod play_limit;
 mod present_stall;
 #[cfg(windows)]
 mod stall_watch;
@@ -1129,7 +1130,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         flip_x: display_ov.flip_x,
         flip_y: display_ov.flip_y,
         position: (display_ov.position_x, display_ov.position_y),
-        loop_file: true,
+        // A video that is to play once must be able to reach its end.
+        loop_file: display_ov.stop_after != Some(0),
         d3d11_adapter,
         ..VideoPlayerConfig::default()
     };
@@ -1283,6 +1285,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut stall_watches: HashMap<String, stall_watch::StallWatch> = HashMap::new();
     #[cfg(windows)]
     let mut trace = stall_watch::Trace::default();
+    let mut limits: HashMap<String, play_limit::PlayLimit> = HashMap::new();
+    let mut finished: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1373,7 +1377,18 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         );
         for (name, player) in &mut players {
             let _ = player.drain_events();
-            let should_pause = is_paused(name);
+            let mut should_pause = is_paused(name);
+            if let Some(seconds) = display_ov.stop_after
+                && limits.entry(name.clone()).or_default().update(
+                    seconds,
+                    Instant::now(),
+                    should_pause,
+                    player.eof_reached(),
+                )
+            {
+                finished.insert(name.clone());
+                should_pause = true;
+            }
             if let Err(err) = player.set_paused(should_pause) {
                 eprintln!("Pause update warning on {name}: {err}");
             }
@@ -1420,8 +1435,10 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             let Some(player) = players.get(name) else {
                 continue;
             };
-            let playing =
-                !is_paused(name) && player.duration_secs().is_some_and(|secs| secs >= 1.0);
+            // A video that has stopped on purpose is not a stuck one.
+            let playing = !is_paused(name)
+                && !finished.contains(name)
+                && player.duration_secs().is_some_and(|secs| secs >= 1.0);
             let position = player.position_secs();
             let watch = stall_watches.entry(name.clone()).or_default();
             if !watch.needs_rebuild(Instant::now(), playing, position) {
