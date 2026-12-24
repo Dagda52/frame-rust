@@ -804,6 +804,12 @@ pub struct SceneEffect {
     /// Per-pass uniform, combo, and texture overrides.
     #[serde(default)]
     pub passes: Vec<EffectPassOverride>,
+    /// Its number among the effects of the layer.
+    #[serde(skip)]
+    pub index: usize,
+    /// Whether scripts of the scene may show and hide it through its layer.
+    #[serde(skip)]
+    pub switched: bool,
     /// Any unmodeled effect fields.
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,

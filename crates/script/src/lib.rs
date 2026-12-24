@@ -133,6 +133,8 @@ pub struct ScriptLayerInfo {
     pub alignment: Option<String>,
     /// Whether it gets the events of the cursor (`thisLayer.solid`).
     pub solid: bool,
+    /// Name of each effect and whether it is shown, if they are known (`thisLayer.getEffect()`).
+    pub effects: Option<Vec<(String, bool)>>,
 }
 
 /// A layer with a puppet, for `thisLayer.getAnimationLayer()`.
@@ -227,6 +229,19 @@ impl ScriptAnimation {
     }
 }
 
+/// How the layers of a scene follow the cursor. Scripts can change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScriptParallax {
+    /// Whether they move at all.
+    pub enabled: bool,
+    /// How much they move.
+    pub amount: f32,
+    /// Seconds that they lag behind.
+    pub delay: f32,
+    /// How much of the movement is due to the cursor.
+    pub mouse_influence: f32,
+}
+
 /// Properties of a layer that scripts have changed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptLayerChanges {
@@ -250,6 +265,8 @@ pub struct ScriptLayerChanges {
     pub alignment: Option<String>,
     /// Whether it gets the events of the cursor from now on.
     pub solid: Option<bool>,
+    /// Whether each effect is shown.
+    pub effects: Option<Vec<bool>>,
     /// The animation layers of its puppet, in the order they are applied.
     pub animations: Option<Vec<ScriptAnimation>>,
 }
@@ -267,6 +284,7 @@ impl ScriptLayerChanges {
         self.tex_frame = newer.tex_frame.or(self.tex_frame);
         self.alignment = newer.alignment.or(self.alignment.take());
         self.solid = newer.solid.or(self.solid);
+        self.effects = newer.effects.or(self.effects.take());
         self.animations = newer.animations.or(self.animations.take());
     }
 }
@@ -285,6 +303,7 @@ impl Default for ScriptLayerInfo {
             tex_frame: None,
             alignment: None,
             solid: true,
+            effects: None,
         }
     }
 }
@@ -336,6 +355,8 @@ pub struct SceneScriptOps {
     pub sound_ops: Vec<ScriptSoundOp>,
     /// The static camera, if a script changed it.
     pub camera: Option<ScriptCamera>,
+    /// The parallax of the scene, if a script changed it.
+    pub parallax: Option<ScriptParallax>,
 }
 
 /// What the cursor does to a layer.
@@ -397,6 +418,18 @@ pub struct ScriptCamera {
     pub up: [f32; 3],
     /// Relative zoom of a 2D scene.
     pub zoom: f32,
+}
+
+impl ScriptParallax {
+    fn from_json(settings: &JsonValue) -> Option<Self> {
+        let number = |member: &str| Some(settings.get(member)?.as_f64()? as f32);
+        Some(Self {
+            enabled: settings.get("cameraparallax")?.as_bool()?,
+            amount: number("cameraparallaxamount")?,
+            delay: number("cameraparallaxdelay")?,
+            mouse_influence: number("cameraparallaxmouseinfluence")?,
+        })
+    }
 }
 
 impl ScriptCamera {
@@ -616,6 +649,17 @@ impl SceneScriptEngine {
         });
     }
 
+    /// Sets the parallax that scripts read and change through `thisScene`.
+    pub fn set_parallax(&mut self, parallax: &ScriptParallax) {
+        let json = serde_json::json!({
+            "cameraparallax": parallax.enabled,
+            "cameraparallaxamount": parallax.amount,
+            "cameraparallaxdelay": parallax.delay,
+            "cameraparallaxmouseinfluence": parallax.mouse_influence,
+        });
+        self.call_global("__weSetSettings", (json.to_string(),));
+    }
+
     /// Tells scripts the animations of the puppets and what plays them.
     pub fn set_puppets(&mut self, puppets: &[ScriptPuppet]) {
         let clip = |clip: &ScriptClip| {
@@ -751,6 +795,7 @@ impl SceneScriptEngine {
             };
             let number = |key: &str| Some(item.get(key)?.as_f64()? as f32);
             let string = |key: &str| Some(item.get(key)?.as_str()?.to_string());
+            let list = |key: &str| item.get(key).and_then(JsonValue::as_array);
             let vec3 = |key: &str| {
                 let v = item.get(key)?.as_array()?;
                 let at = |i: usize| Some(v.get(i)?.as_f64()? as f32);
@@ -769,9 +814,9 @@ impl SceneScriptEngine {
                     tex_frame: number("texFrame").map(|n| n as usize),
                     alignment: string("alignment"),
                     solid: item.get("solid").and_then(JsonValue::as_bool),
-                    animations: item
-                        .get("animations")
-                        .and_then(JsonValue::as_array)
+                    effects: list("effects")
+                        .map(|shown| shown.iter().filter_map(JsonValue::as_bool).collect()),
+                    animations: list("animations")
                         .map(|a| a.iter().filter_map(ScriptAnimation::from_json).collect()),
                 },
             );
@@ -859,6 +904,7 @@ impl SceneScriptEngine {
             }
         }
         ops.camera = val.get("camera").and_then(ScriptCamera::from_json);
+        ops.parallax = val.get("settings").and_then(ScriptParallax::from_json);
         ops
     }
 
@@ -946,14 +992,10 @@ impl SceneScriptEngine {
         .unwrap_or_default()
     }
 
-    /// Registers an effect whose visibility a script controls, for [`ScriptTarget::effect`].
-    pub fn add_effect(&mut self, visible: bool) -> ScriptedEffect {
-        let _ = self.with_timeout(|ctx| {
-            ctx.eval::<(), _>(format!(
-                "globalThis.__weEffects.push({{ visible: {visible} }});"
-            ))
-            .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
-        });
+    /// Registers the effect `index` of a layer, whose visibility a script controls, for
+    /// [`ScriptTarget::effect`].
+    pub fn add_effect(&mut self, layer: &str, index: usize, visible: bool) -> ScriptedEffect {
+        self.call_global("__weAddEffect", (layer, index, visible));
         self.effect_count += 1;
         ScriptedEffect(self.effect_count - 1)
     }
@@ -1571,6 +1613,12 @@ fn json_loosely_equal(a: &JsonValue, b: &JsonValue) -> bool {
 }
 
 fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
+    let effects = info.effects.as_ref().map(|effects| {
+        effects
+            .iter()
+            .map(|(name, visible)| serde_json::json!({ "name": name, "visible": visible }))
+            .collect::<Vec<_>>()
+    });
     serde_json::json!({
         "name": info.name,
         "origin": info.origin,
@@ -1582,6 +1630,7 @@ fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
         "text": info.text,
         "alignment": info.alignment,
         "solid": info.solid,
+        "effects": effects,
         "parent": parent,
     })
     .to_string()
@@ -2565,7 +2614,7 @@ export function update() {
                 }
             }
             export function init() { thisLayer.alpha = thisLayer.visible ? 0.5 : 0; }";
-        let effect = engine.add_effect(false);
+        let effect = engine.add_effect("Cover", 0, false);
         let target = ScriptTarget {
             owner: "Cover/effect",
             property: "visible",
@@ -2833,6 +2882,48 @@ export function update() {
         let (_, animations, shared) = step(5.0, 0.0);
         assert_eq!(animations, Some(vec![paused_at(5.0)]));
         assert_eq!(shared["ended"], 1);
+    }
+
+    #[test]
+    fn scripts_switch_effects_clicks_and_the_parallax() {
+        let mut engine = engine();
+        let layer = ScriptLayerInfo {
+            name: "Cover".to_string(),
+            effects: Some(vec![("Blush".to_string(), false), (String::new(), true)]),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&layer, None);
+        let parallax = ScriptParallax {
+            enabled: true,
+            amount: 0.5,
+            delay: 0.25,
+            mouse_influence: 1.0,
+        };
+        engine.set_parallax(&parallax);
+        let source = "export function update(on) {
+            if (thisLayer.getEffect('Glow') !== null || thisLayer.getEffectCount() !== 2) return -1;
+            thisLayer.getEffect('Blush').visible = on;
+            thisLayer.getEffect(1).visible = !on;
+            if (on) { thisLayer.solid = false; thisScene.cameraparallaxmouseinfluence = 0; }
+            return thisScene.cameraparallaxamount; }";
+        let script = compile(
+            &mut engine,
+            ScriptTarget::default(),
+            source,
+            &ScriptValue::Float(0.0),
+        );
+        assert_eq!(engine.update_f32(script, 0.0), 0.5);
+        assert_eq!(engine.take_layer_mutations(), HashMap::new());
+        assert_eq!(engine.take_scene_ops().parallax, None);
+        engine.update_f32(script, 1.0);
+        let changes = &engine.take_layer_mutations()["Cover"];
+        assert_eq!(changes.effects, Some(vec![true, false]));
+        assert_eq!(changes.solid, Some(false));
+        let still = ScriptParallax {
+            mouse_influence: 0.0,
+            ..parallax
+        };
+        assert_eq!(engine.take_scene_ops().parallax, Some(still));
     }
 
     #[test]

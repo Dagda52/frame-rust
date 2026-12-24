@@ -27,8 +27,8 @@ use frame_scene::{
 };
 use frame_script::{
     CursorEvent, CursorHit, LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle,
-    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptSoundOp, ScriptTarget,
-    ScriptTimeline, ScriptValue, ScriptedEffect, is_obfuscated,
+    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptParallax, ScriptSoundOp,
+    ScriptTarget, ScriptTimeline, ScriptValue, ScriptedEffect, is_obfuscated,
 };
 use serde_json::Value;
 
@@ -1713,10 +1713,11 @@ struct PassSwitch {
     when_shown: bool,
 }
 
-/// Effect that a script shows and hides.
+/// Effect that scripts show and hide: its own, or others through `getEffect()`.
 struct SwitchedEffect {
-    script: ScriptHandle,
-    effect: ScriptedEffect,
+    script: Option<(ScriptHandle, ScriptedEffect)>,
+    /// [`SceneEffect::index`].
+    index: usize,
     shown: Cell<bool>,
 }
 
@@ -1768,6 +1769,28 @@ struct CompiledPass {
     tinted: Option<BoundTextures>,
     /// Draws the image that the passes with `tinted` read. Only needed for them.
     only_tinted: bool,
+    /// Set when only effects that scripts can hide come before the pass.
+    untouched: Option<UntouchedInput>,
+}
+
+/// How a pass does without the effects before its own while all of them are hidden.
+struct UntouchedInput {
+    /// How many there are.
+    effects_before: usize,
+    /// What the pass reads then: the image that they would have changed.
+    bound: Option<BoundTextures>,
+    /// Whether the pass only hands on that image, which the next effect can read by itself.
+    is_copy: bool,
+}
+
+/// What a pass reads instead of its own textures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassInput {
+    Own,
+    /// [`CompiledPass::tinted`]
+    Tinted,
+    /// [`CompiledPass::untouched`]
+    Untouched,
 }
 
 /// Textures of a pass, bound for both shader stages.
@@ -1778,10 +1801,16 @@ struct BoundTextures {
 }
 
 impl CompiledPass {
-    fn bind_groups(&self, tinted: bool, page: usize) -> [&wgpu::BindGroup; 2] {
-        match &self.tinted {
-            Some(bound) if tinted => [&bound.vs_bind_group, &bound.fs_bind_group],
-            _ => {
+    fn bind_groups(&self, input: PassInput, page: usize) -> [&wgpu::BindGroup; 2] {
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let bound = match input {
+            PassInput::Own => None,
+            PassInput::Tinted => self.tinted.as_ref(),
+            PassInput::Untouched => untouched,
+        };
+        match bound {
+            Some(bound) => [&bound.vs_bind_group, &bound.fs_bind_group],
+            None => {
                 let of_page = self.page_fs_bind_groups.get(page);
                 [&self.vs_bind_group, of_page.unwrap_or(&self.fs_bind_group)]
             }
@@ -1842,6 +1871,8 @@ impl CompiledPass {
     ) {
         let bind = |textures: &[_]| self.bind_replacing(device, textures, old, new, fallback_white);
         let tinted = self.tinted.as_ref().and_then(|bound| bind(&bound.textures));
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let untouched = untouched.and_then(|bound| bind(&bound.textures));
         if let Some(bound) = bind(&self.textures) {
             self.textures = bound.textures;
             self.vs_bind_group = bound.vs_bind_group;
@@ -1850,6 +1881,18 @@ impl CompiledPass {
         if tinted.is_some() {
             self.tinted = tinted;
         }
+        if let (Some(input), Some(bound)) = (&mut self.untouched, untouched) {
+            input.bound = Some(bound);
+        }
+    }
+
+    /// Every texture that it can read, once for each slot.
+    fn all_textures(&self) -> impl Iterator<Item = &Arc<GpuTexture>> {
+        let untouched = self.untouched.as_ref().and_then(|u| u.bound.as_ref());
+        let others = self.tinted.iter().chain(untouched);
+        self.textures
+            .iter()
+            .chain(others.flat_map(|bound| &bound.textures))
     }
 }
 
@@ -2272,7 +2315,24 @@ impl PreparedLayer {
         let is_switched_on = pass.switch.is_none_or(|switch| {
             self.switched_effects[switch.effect].shown.get() == switch.when_shown
         });
-        is_switched_on && (tinted || !pass.only_tinted)
+        let is_spare_copy = pass.untouched.as_ref().is_some_and(|input| input.is_copy)
+            && self.input_of(pass, tinted) == PassInput::Untouched;
+        is_switched_on && (tinted || !pass.only_tinted) && !is_spare_copy
+    }
+
+    fn input_of(&self, pass: &CompiledPass, tinted: bool) -> PassInput {
+        let effects_before = pass.untouched.as_ref().map(|input| input.effects_before);
+        let are_hidden = |count| {
+            let effects: &[SwitchedEffect] = &self.switched_effects[..count];
+            effects.iter().all(|effect| !effect.shown.get())
+        };
+        if tinted {
+            PassInput::Tinted
+        } else if effects_before.is_some_and(are_hidden) {
+            PassInput::Untouched
+        } else {
+            PassInput::Own
+        }
     }
 
     fn all_passes_mut(&mut self) -> impl Iterator<Item = &mut CompiledPass> {
@@ -2646,10 +2706,8 @@ pub struct SceneRenderer {
     fog_distance_color: [f32; 3],
     fog_distance_params: [f32; 4],
     lights: Vec<SceneLight>,
-    parallax_enabled: bool,
-    parallax_amount: f32,
-    parallax_delay: f32,
-    parallax_mouse_influence: f32,
+    parallax: Cell<ScriptParallax>,
+    /// Where the cursor has taken the parallax, from the center of the screen and upwards.
     parallax_cursor: Cell<[f32; 2]>,
     target_format: wgpu::TextureFormat,
     has_depth: bool,
@@ -2809,6 +2867,7 @@ impl SceneRenderer {
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
         let user_props = assets.load_user_property_defaults();
         make_layer_names_unique(&mut doc.objects);
+        mark_switched_effects(&mut doc.objects);
         let composite_sources = insert_composite_sources(&mut doc, &user_props);
         let doc = doc;
         let scripts_tint_layers = any_script(&doc.objects, |source| {
@@ -2985,31 +3044,21 @@ impl SceneRenderer {
             a: 1.0,
         };
         let clear_enabled = doc.general.clearenabled.unwrap_or(true);
-        let parallax_enabled = doc
-            .general
-            .cameraparallax
-            .as_ref()
-            .and_then(|d| dynamic_to_bool(d, &user_props))
-            .unwrap_or(false);
-        let parallax_amount = doc
-            .general
-            .cameraparallaxamount
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.5);
-        let parallax_delay = doc
-            .general
-            .cameraparallaxdelay
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.1)
-            .clamp(0.0, 2.0);
-        let parallax_mouse_influence = doc
-            .general
-            .cameraparallaxmouseinfluence
-            .as_ref()
-            .and_then(|d| dynamic_to_f32(d, &user_props))
-            .unwrap_or(0.5);
+        let general = &doc.general;
+        let number = |value: &Option<DynamicValue>, default: f32| {
+            let value = value.as_ref().and_then(|d| dynamic_to_f32(d, &user_props));
+            value.unwrap_or(default)
+        };
+        let mut parallax = ScriptParallax {
+            enabled: general
+                .cameraparallax
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, &user_props))
+                .unwrap_or(false),
+            amount: number(&general.cameraparallaxamount, 0.5),
+            delay: number(&general.cameraparallaxdelay, 0.1).clamp(0.0, 2.0),
+            mouse_influence: number(&general.cameraparallaxmouseinfluence, 0.5),
+        };
 
         let ndc_verts = build_ndc_quad();
         let ndc_quad_vb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
@@ -5613,6 +5662,7 @@ impl SceneRenderer {
                 .filter_map(|node| Some(node.puppet_rig()?.describe(node.common().name)))
                 .collect();
             se.set_puppets(&puppets);
+            se.set_parallax(&parallax);
             let listening = se.cursor_layers();
             for (index, bounds) in bounds.into_iter().enumerate() {
                 let obj = &doc.objects[node_obj_indices[index]];
@@ -5641,6 +5691,7 @@ impl SceneRenderer {
             if let Some(camera) = ops.camera.filter(|_| active_cam_obj.is_none()) {
                 static_camera = camera;
             }
+            parallax = ops.parallax.unwrap_or(parallax);
             for (layer, newer) in se.take_layer_mutations() {
                 changes.entry(layer).or_default().update(newer);
             }
@@ -5806,11 +5857,8 @@ impl SceneRenderer {
             fog_distance_color,
             fog_distance_params,
             lights,
-            parallax_enabled,
-            parallax_amount,
-            parallax_delay,
-            parallax_mouse_influence,
-            parallax_cursor: Cell::new([0.5, 0.5]),
+            parallax: Cell::new(parallax),
+            parallax_cursor: Cell::default(),
             target_format,
             has_depth,
             depth_target: RefCell::new(None),
@@ -5894,7 +5942,7 @@ impl SceneRenderer {
         self.script_engine.is_some()
             || self.uses_pointer_position
             || self.uses_pointer_buttons
-            || (self.parallax_enabled && self.parallax_mouse_influence.abs() > 1e-6)
+            || (self.parallax.get().enabled && self.parallax.get().mouse_influence.abs() > 1e-6)
     }
 
     /// Triggers an immediate QuickJS GC pass if this scene owns a SceneScript engine.
@@ -5916,10 +5964,7 @@ impl SceneRenderer {
             let slots = layer
                 .passes
                 .iter()
-                .flat_map(|pass| {
-                    let tinted = pass.tinted.iter().flat_map(|bound| &bound.textures);
-                    pass.textures.iter().chain(tinted)
-                })
+                .flat_map(CompiledPass::all_textures)
                 .filter(|t| Arc::ptr_eq(t, video))
                 .count();
             if slots == 0 {
@@ -5946,7 +5991,7 @@ impl SceneRenderer {
         if self.script_engine.is_some()
             || !self.video_textures.is_empty()
             || !self.dynamic_nodes.borrow().is_empty()
-            || self.parallax_enabled
+            || self.parallax.get().enabled
             || self.camera_path.is_some()
             || self.zoom_timeline.is_some()
             || self.camera_origin_timeline.is_some()
@@ -6036,12 +6081,13 @@ impl SceneRenderer {
         }
     }
 
-    /// Shows the view that a script chose. It has no effect while a camera layer is active.
-    fn move_camera(&self, camera: Option<ScriptCamera>) {
+    /// Shows the view that a script chose. The camera has no effect while a camera layer is active.
+    fn change_view(&self, camera: Option<ScriptCamera>, parallax: Option<ScriptParallax>) {
         if let Some(camera) = camera.filter(|_| !self.has_camera_layer) {
             self.zoom.set(camera.zoom.max(MIN_ZOOM));
             self.static_camera.set(camera);
         }
+        self.parallax.set(parallax.unwrap_or(self.parallax.get()));
     }
 
     /// Takes what scripts did between frames. The layers they create, and what they set on them,
@@ -6050,7 +6096,7 @@ impl SceneRenderer {
         let ops = se.take_scene_ops();
         self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
-        self.move_camera(ops.camera);
+        self.change_view(ops.camera, ops.parallax);
         let changes = se.take_layer_mutations();
         apply_layer_mutations(
             &self.nodes,
@@ -7019,8 +7065,9 @@ impl SceneRenderer {
                 }
                 SceneNode::Image(layer) => {
                     for switched in &layer.switched_effects {
-                        let shown = se.update_effect(switched.script, switched.effect);
-                        switched.shown.set(shown);
+                        if let Some((script, effect)) = switched.script {
+                            switched.shown.set(se.update_effect(script, effect));
+                        }
                     }
                     if let Some(s) = &layer.scripts.visible {
                         let v = se.update_bool(s.handle, layer.visible.get());
@@ -7083,7 +7130,7 @@ impl SceneRenderer {
         let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
         all_ops.extend(ops.layer_ops);
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
-        self.move_camera(ops.camera);
+        self.change_view(ops.camera, ops.parallax);
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let mut changes = std::mem::take(&mut *self.pending_layer_changes.borrow_mut());
         for (layer, newer) in se.take_layer_mutations() {
@@ -7180,32 +7227,26 @@ impl SceneRenderer {
             self.pointer_state
                 .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
         }
-        let mut parallax_position = [0.5, 0.5];
+        let parallax = self.parallax.get();
         let is_flat = matches!(self.camera_mode, SceneCameraMode::Ortho);
-        let (parallax_dx, parallax_dy) = if self.parallax_enabled && is_flat {
-            let prev_p = self.parallax_cursor.get();
-            let smooth = if self.parallax_delay <= 1e-3 {
+        let [parallax_x, parallax_y] = if parallax.enabled && is_flat {
+            let smooth = if parallax.delay <= 1e-3 {
                 1.0
             } else {
-                (1.0 - (-frametime / self.parallax_delay).exp()).clamp(0.01, 1.0)
+                (1.0 - (-frametime / parallax.delay).exp()).clamp(0.01, 1.0)
             };
-            let sx = prev_p[0] + (mouse_x - prev_p[0]) * smooth;
-            let sy = prev_p[1] + (mouse_y - prev_p[1]) * smooth;
-            self.parallax_cursor.set([sx, sy]);
-            // World space points up, the cursor's Y points down.
-            parallax_position = [
-                0.5 + (sx - 0.5) * self.parallax_mouse_influence,
-                0.5 + (0.5 - sy) * self.parallax_mouse_influence,
-            ];
-            // The layers go the opposite way: what is on the side of the cursor comes into view.
-            let gain = self.parallax_amount * self.parallax_mouse_influence;
-            (
-                (0.5 - sx) * gain * self.ortho_width,
-                (sy - 0.5) * gain * self.ortho_height,
-            )
+            // World space points up, the cursor's Y points down. A new influence also comes slowly.
+            let target = [mouse_x - 0.5, 0.5 - mouse_y].map(|d| d * parallax.mouse_influence);
+            let before = self.parallax_cursor.get();
+            std::array::from_fn(|axis| before[axis] + (target[axis] - before[axis]) * smooth)
         } else {
-            (0.0, 0.0)
+            [0.0; 2]
         };
+        self.parallax_cursor.set([parallax_x, parallax_y]);
+        let parallax_position = [0.5 + parallax_x, 0.5 + parallax_y];
+        // The layers go the opposite way: what is on the side of the cursor comes into view.
+        let parallax_dx = -parallax_x * parallax.amount * self.ortho_width;
+        let parallax_dy = -parallax_y * parallax.amount * self.ortho_height;
         self.parallax_shift.set([parallax_dx, parallax_dy]);
 
         let mut persp_cam_frame = None;
@@ -7785,7 +7826,7 @@ impl SceneRenderer {
             ImagePass {
                 layer: &'a PreparedLayer,
                 pass: &'a CompiledPass,
-                tinted: bool,
+                input: PassInput,
                 fs_page: usize,
             },
             DynamicImage {
@@ -7871,10 +7912,10 @@ impl SceneRenderer {
                     SceneOutputDraw::ImagePass {
                         layer,
                         pass,
-                        tinted,
+                        input,
                         fs_page,
                     } => {
-                        let [vs_bg, fs_bg] = pass.bind_groups(tinted, fs_page);
+                        let [vs_bg, fs_bg] = pass.bind_groups(input, fs_page);
                         rpass.set_pipeline(&pass.pipeline);
                         rpass.set_bind_group(0, vs_bg, &[]);
                         rpass.set_bind_group(1, fs_bg, &[]);
@@ -8754,13 +8795,14 @@ impl SceneRenderer {
                     }
 
                     let active_fs_page = if pass_idx == 0 { ss_page } else { 0 };
-                    let [active_vs_bg, active_fs_bg] = cpass.bind_groups(tinted, active_fs_page);
+                    let input = layer.input_of(cpass, tinted);
+                    let [active_vs_bg, active_fs_bg] = cpass.bind_groups(input, active_fs_page);
                     match &cpass.target {
                         PassTarget::SceneOutput => {
                             pending_draws.push(SceneOutputDraw::ImagePass {
                                 layer,
                                 pass: cpass,
-                                tinted,
+                                input,
                                 fs_page: active_fs_page,
                             });
                         }
@@ -9990,6 +10032,13 @@ fn apply_layer_mutations(
             if let (Some(frame), Some(ss)) = (c.tex_frame, &layer.spritesheet) {
                 ss.frame_override.set(Some(frame));
             }
+            if let Some(effects) = &c.effects {
+                for switched in &layer.switched_effects {
+                    if let Some(shown) = effects.get(switched.index) {
+                        switched.shown.set(*shown);
+                    }
+                }
+            }
         }
         if let (Some(animations), Some(rig)) = (&c.animations, node.puppet_rig()) {
             rig.set_animations(animations.clone());
@@ -10082,6 +10131,15 @@ fn ensure_script_engine<'a>(
                         tex_frame: None,
                         alignment: obj.alignment.clone(),
                         solid: obj.solid.unwrap_or(true),
+                        effects: Some(
+                            obj.effects
+                                .iter()
+                                .map(|effect| {
+                                    let name = effect.name.clone().unwrap_or_default();
+                                    (name, effect_is_shown(effect, user_props))
+                                })
+                                .collect(),
+                        ),
                     };
                     let parent = obj.parent.and_then(|id| names.get(&id).copied());
                     se.register_layer_snapshot(&info, parent);
@@ -10493,8 +10551,9 @@ fn compile_layer_scripts(
 }
 
 impl SwitchedEffect {
-    /// Compiles the script that decides whether `effect` is visible.
-    fn compile(
+    /// Compiles the script that decides whether `effect` is visible, if it has one. `None` if no
+    /// script can change that.
+    fn new(
         se: &mut SceneScriptEngine,
         effect: &SceneEffect,
         layer_name: &str,
@@ -10502,48 +10561,80 @@ impl SwitchedEffect {
         user_props: &BTreeMap<String, Value>,
         stats: &mut LoadStats,
     ) -> Option<Self> {
-        let visible = effect.visible.as_ref()?;
-        let (source, script_properties) = visible.script_binding()?;
-        let shown = dynamic_to_bool(visible, user_props).unwrap_or(true);
-        let scripted = se.add_effect(shown);
-        let owner = effect_owner(&layer_info.name, effect, 0);
-        let target = ScriptTarget {
-            owner: &owner,
-            property: "visible",
-            effect: Some(scripted),
+        let shown = effect_is_shown(effect, user_props);
+        let mut compile = |source, script_properties| {
+            let scripted = se.add_effect(&layer_info.name, effect.index, shown);
+            let owner = effect_owner(&layer_info.name, effect, 0);
+            let target = ScriptTarget {
+                owner: &owner,
+                property: "visible",
+                effect: Some(scripted),
+            };
+            let compiled = se.compile_property_of(
+                target,
+                &format!("{layer_name}.{}.visible", effect.file),
+                source,
+                script_properties,
+                user_props,
+                &ScriptValue::Bool(shown),
+                layer_info,
+            );
+            match compiled {
+                Ok((script, _)) => {
+                    stats.scripts_loaded += 1;
+                    Some((script, scripted))
+                }
+                Err(err) => {
+                    tracing::warn!("{err}");
+                    None
+                }
+            }
         };
-        match se.compile_property_of(
-            target,
-            &format!("{layer_name}.{}.visible", effect.file),
-            source,
-            script_properties,
-            user_props,
-            &ScriptValue::Bool(shown),
-            layer_info,
-        ) {
-            Ok((script, _)) => {
-                stats.scripts_loaded += 1;
-                Some(Self {
-                    script,
-                    effect: scripted,
-                    shown: Cell::new(shown),
-                })
-            }
-            Err(err) => {
-                tracing::warn!("{err}");
-                None
-            }
+        let binding = effect
+            .visible
+            .as_ref()
+            .and_then(DynamicValue::script_binding);
+        let script = binding.and_then(|(source, properties)| compile(source, properties));
+        (script.is_some() || effect.switched).then(|| Self {
+            script,
+            index: effect.index,
+            shown: Cell::new(shown),
+        })
+    }
+}
+
+/// Whether an effect is shown before any script runs.
+fn effect_is_shown(effect: &SceneEffect, user_props: &BTreeMap<String, Value>) -> bool {
+    let visible = effect.visible.as_ref();
+    visible
+        .and_then(|visible| dynamic_to_bool(visible, user_props))
+        .unwrap_or(true)
+}
+
+/// Numbers the effects of every layer and marks the ones that scripts may show and hide. A script
+/// that hides the names it uses is expected to call them by theirs.
+fn mark_switched_effects(objects: &mut [SceneObject]) {
+    let any_effect = any_script(objects, |source| {
+        source.contains("getEffect") && !is_obfuscated(source)
+    });
+    let named_effects = any_effect || any_script(objects, is_obfuscated);
+    for obj in objects {
+        for (index, effect) in obj.effects.iter_mut().enumerate() {
+            let has_name = effect.name.as_ref().is_some_and(|name| !name.is_empty());
+            effect.index = index;
+            effect.switched = any_effect || (named_effects && has_name);
         }
     }
 }
 
 /// Whether an effect is drawn, now or when a script shows it.
 fn effect_is_used(effect: &SceneEffect, user_props: &BTreeMap<String, Value>) -> bool {
+    let is_scripted = effect
+        .visible
+        .as_ref()
+        .is_some_and(DynamicValue::has_script);
     !effect.file.is_empty()
-        && effect
-            .visible
-            .as_ref()
-            .is_none_or(|v| v.has_script() || dynamic_to_bool(v, user_props).unwrap_or(true))
+        && (is_scripted || effect.switched || effect_is_shown(effect, user_props))
 }
 
 /// Draws the image of a layer to `target` as it is. `blending` is that of the layer when the target
@@ -10664,6 +10755,45 @@ impl LoadStats {
     }
 }
 
+/// Lets the passes of an effect read the image of the layer by themselves while the `effects_before`
+/// it, which scripts can hide, are hidden. Nothing has to hand that image on to them then.
+fn read_untouched_image(
+    device: &wgpu::Device,
+    passes_before: &mut [CompiledPass],
+    passes: &mut [CompiledPass],
+    effects_before: usize,
+    input: &Arc<GpuTexture>,
+    untouched: &Arc<GpuTexture>,
+    fallback_white: &Arc<GpuTexture>,
+) {
+    let is = |texture: &Arc<GpuTexture>, other| Arc::ptr_eq(texture, other);
+    // A pass cannot read what it draws to, and copies are always made from the usual input.
+    let needs_input = passes.iter().any(|pass| {
+        matches!(&pass.target, PassTarget::Offscreen(target) if is(target, untouched))
+            || pass.pre_copies.iter().any(|(from, _)| is(from, input))
+    });
+    if needs_input {
+        return;
+    }
+    for pass in passes {
+        let bound = pass.bind_replacing(device, &pass.textures, input, untouched, fallback_white);
+        pass.untouched = Some(UntouchedInput {
+            effects_before,
+            bound,
+            is_copy: false,
+        });
+    }
+    let last = passes_before.last_mut();
+    if let Some(copy) = last.filter(|pass| pass.switch.is_some_and(|switch| !switch.when_shown)) {
+        let input = copy.untouched.get_or_insert(UntouchedInput {
+            effects_before: effects_before - 1,
+            bound: None,
+            is_copy: true,
+        });
+        input.is_copy = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_layer_effect_passes(
     gpu: &GpuContext,
@@ -10726,6 +10856,8 @@ fn build_layer_effect_passes(
     // - Multi-effect fullscreen compose layers (`parsed_effects.len() >= 2`) sample `scene_rt` -> `ping_a`
     //   in effect 0, then switch `prev_rt` to `ping_a` before the final effect writes back to `scene_rt`!
     let mut all_passes: Vec<CompiledPass> = Vec::new();
+    // Whether scripts can hide every effect so far.
+    let mut all_switched = true;
     let (mut prev_rt, mut next_rt, used_direct_input) = if let Some(base_tex) = direct_base_tex {
         (Arc::clone(base_tex), Arc::clone(ping_a), true)
     } else if is_compose
@@ -10737,6 +10869,7 @@ fn build_layer_effect_passes(
         (Arc::clone(ping_a), Arc::clone(ping_b), false)
     };
     let spare_rt = Arc::clone(ping_b);
+    let untouched_image = Arc::clone(&prev_rt);
     let mut first_direct_swap = used_direct_input;
     let total_effects = parsed_effects.len();
 
@@ -11226,15 +11359,17 @@ fn build_layer_effect_passes(
             stats.effects_loaded += 1;
             stats.effect_passes_compiled += effect_compiled_passes.len();
             stats.we_shaders_compiled += effect_compiled_passes.len();
-            if scene_eff
+            let has_script = scene_eff
                 .visible
                 .as_ref()
-                .is_some_and(DynamicValue::has_script)
+                .is_some_and(DynamicValue::has_script);
+            let effects_before = switched_effects.len();
+            let previous_input = Arc::clone(&effect_input);
+            if (has_script || scene_eff.switched)
                 && let Some(se) =
                     ensure_script_engine(script_engine, canvas_size, user_props, all_objects)
-                && let Some(switched) = SwitchedEffect::compile(
-                    se, scene_eff, layer_name, layer_info, user_props, stats,
-                )
+                && let Some(switched) =
+                    SwitchedEffect::new(se, scene_eff, layer_name, layer_info, user_props, stats)
             {
                 let effect = switched_effects.len();
                 switched_effects.push(switched);
@@ -11287,6 +11422,18 @@ fn build_layer_effect_passes(
                     effect_compiled_passes.push(pass);
                 }
             }
+            if all_switched && effects_before > 0 {
+                read_untouched_image(
+                    gpu.device(),
+                    &mut all_passes,
+                    &mut effect_compiled_passes,
+                    effects_before,
+                    &previous_input,
+                    &untouched_image,
+                    fallback_white,
+                );
+            }
+            all_switched &= switched_effects.len() > effects_before;
             all_passes.append(&mut effect_compiled_passes);
             if effect_wrote_ping_pong {
                 if first_direct_swap {
@@ -11927,6 +12074,7 @@ fn build_compiled_pass(
         switch: None,
         tinted: None,
         only_tinted: false,
+        untouched: None,
     })
 }
 
@@ -12777,7 +12925,7 @@ fn insert_composite_sources(
         /// Prepares every layer `obj` samples and rewrites its texture slots.
         fn link(&mut self, obj: &mut SceneObject, own_id: Option<u64>) {
             for effect in &mut obj.effects {
-                if !self.is_active(effect.visible.as_ref()) {
+                if !effect_is_used(effect, self.user_props) {
                     continue;
                 }
                 for texture in effect.passes.iter_mut().flat_map(|p| p.textures.iter_mut()) {
@@ -16685,69 +16833,6 @@ void main() {
     }
 
     #[test]
-    fn layers_move_against_the_cursor_and_take_theirs_with_them() {
-        let gpu = headless_gpu();
-        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
-        // The numbers of the example in the documentation: the image moves up to `amount` times
-        // `cameraparallaxmouseinfluence` times half of the canvas.
-        let scene = |influence: f32| {
-            format!(
-                r#"{{
-                "general": {{
-                    "orthogonalprojection": {{ "width": 64, "height": 64 }}, "clearcolor": "0 0 0",
-                    "cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0,
-                    "cameraparallaxmouseinfluence": {influence}
-                }},
-                "objects": [
-                    {{ "id": 1, "name": "Near", "image": "models/bg.json", "origin": "32 32 0",
-                      "size": "8 8", "parallaxDepth": "1 1" }},
-                    {{ "id": 2, "name": "Attached", "parent": 1, "image": "models/bg.json",
-                      "origin": "0 -16 0", "size": "4 4", "parallaxDepth": "1 1" }},
-                    {{ "id": 3, "name": "Far", "image": "models/bg.json", "origin": "8 8 0",
-                      "size": "4 4", "parallaxDepth": "0 0" }}
-                ]
-            }}"#
-            )
-        };
-        // Shown at 256x256: four pixels for each unit.
-        let shown = |influence: f32, cursor: (f32, f32), points: &[(usize, usize)]| {
-            let scene = scene(influence);
-            let files: [(&str, &[u8]); 4] = [
-                ("scene.json", scene.as_bytes()),
-                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
-                (
-                    "materials/bg.json",
-                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
-                ),
-                ("materials/bg.tex", &white),
-            ];
-            let renderer = load_test_scene(&gpu, &files);
-            let rgba = renderer.render_to_rgba(&gpu, 256, 256, 0.0, Some(cursor));
-            let rgba = rgba.unwrap();
-            let is_white = |&(x, y): &(usize, usize)| {
-                let at = (y * 256 + x) * 4;
-                rgba[at] > 128
-            };
-            points.iter().map(is_white).collect::<Vec<_>>()
-        };
-        // `Near`, the layer attached to it, and `Far`, with the cursor at the bottom left corner:
-        // 8 units to the right and upwards.
-        let moved = [(160, 96), (160, 160), (32, 224), (128, 128), (128, 192)];
-        assert_eq!(
-            shown(0.5, (0.0, 1.0), &moved),
-            [true, true, true, false, false]
-        );
-        // A negative influence makes them follow the cursor.
-        let followed = [(96, 160), (96, 224), (32, 224), (128, 128), (128, 192)];
-        assert_eq!(
-            shown(-0.5, (0.0, 1.0), &followed),
-            [true, true, true, false, false]
-        );
-        let still = [(128, 128), (128, 192), (32, 224)];
-        assert_eq!(shown(0.5, (0.5, 0.5), &still), [true, true, true]);
-    }
-
-    #[test]
     fn flip_x_mirrors_rendered_scene_horizontally_in_gpu_blit() {
         let gpu = headless_gpu();
         // Left half red (x < 32), right half blue (x >= 32) on a 64x64 scene.
@@ -17381,6 +17466,176 @@ void main() {
         let long = width_at(2.1);
         assert!((10.0..60.0).contains(&short), "{short}");
         assert!((2.8..3.2).contains(&(long / short)), "{short} {long}");
+    }
+
+    #[test]
+    fn scripts_show_the_effects_of_other_layers() {
+        // Workshop 2887099508 blushes when the cursor comes near.
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let script = "export function update() {
+            const time = engine.runtime;
+            const face = thisScene.getLayer('Face');
+            face.getEffect('Red').visible = time === 1 || time === 3;
+            face.getEffect('Green').visible = time === 2 || time === 3;
+            face.getEffect(2).visible = time !== 4;
+            return 0; }";
+        let effect = |name: &str, visible: bool| {
+            serde_json::json!({
+                "file": format!("effects/{name}/effect.json"), "name": name, "visible": visible,
+                "passes": [{}],
+            })
+        };
+        let scene = serde_json::json!({
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 }, "clearcolor": "0 0 0",
+            },
+            "objects": [
+                {
+                    "name": "Face", "image": "models/bg.json", "origin": "32 32 0", "size": "20 20",
+                    "effects": [effect("Red", false), effect("Green", false), effect("Blue", true)],
+                },
+                {
+                    "name": "Mouse", "image": "models/bg.json", "origin": "8 8 0", "size": "2 2",
+                    "alpha": { "script": script, "value": 0 },
+                },
+            ],
+        })
+        .to_string();
+        let vert = b"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+";
+        // Each effect takes away half of its color.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, color) in [
+            ("Red", "0.5, 1.0, 1.0"),
+            ("Green", "1.0, 0.5, 1.0"),
+            ("Blue", "1.0, 1.0, 0.5"),
+        ] {
+            let frag = format!(
+                "uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {{
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4({color}, 1.0);
+}}
+"
+            );
+            let effect = format!(r#"{{"passes":[{{"material":"materials/{name}.json"}}]}}"#);
+            let material = format!(r#"{{"passes":[{{"shader":"effects/{name}"}}]}}"#);
+            files.push((format!("effects/{name}/effect.json"), effect.into()));
+            files.push((format!("materials/{name}.json"), material.into()));
+            files.push((format!("shaders/effects/{name}.vert"), vert.to_vec()));
+            files.push((format!("shaders/effects/{name}.frag"), frag.into()));
+        }
+        let mut all_files: Vec<(&str, &[u8])> = vec![
+            ("scene.json", scene.as_bytes()),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"genericimage2","textures":["bg"]}]}"#,
+            ),
+            ("materials/bg.tex", &white),
+        ];
+        all_files.extend(
+            files
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), &bytes[..])),
+        );
+        let renderer = load_test_scene(&gpu, &all_files);
+        assert_eq!(renderer.report().effects_loaded, 3);
+        let passes_drawn = || {
+            let SceneNode::Image(face) = &renderer.nodes[0] else {
+                panic!("an image layer");
+            };
+            face.passes
+                .iter()
+                .filter(|pass| face.runs(pass, false))
+                .count()
+        };
+        // Hidden effects at the start of the chain cost nothing.
+        for (time, face, passes) in [
+            (0.0, [255, 255, 128], 1),
+            (1.0, [128, 255, 128], 3),
+            (2.0, [255, 128, 128], 2),
+            (3.0, [128, 128, 128], 3),
+            (4.0, [255, 255, 255], 1),
+            (5.0, [255, 255, 128], 1),
+        ] {
+            let rgba = renderer.render_to_rgba(&gpu, 64, 64, time, None).unwrap();
+            let shown = color_at(&rgba, 32, 32);
+            assert!(is_near(shown, face), "{shown:?} at {time}");
+            assert_eq!(passes_drawn(), passes, "at {time}");
+        }
+    }
+
+    #[test]
+    fn layers_move_against_the_cursor_and_take_theirs_with_them() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        // The numbers of the example in the documentation: the image moves up to `amount` times
+        // `cameraparallaxmouseinfluence` times half of the canvas.
+        let scene = |influence: f32| {
+            format!(
+                r#"{{
+                "general": {{
+                    "orthogonalprojection": {{ "width": 64, "height": 64 }}, "clearcolor": "0 0 0",
+                    "cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0,
+                    "cameraparallaxmouseinfluence": {influence}
+                }},
+                "objects": [
+                    {{ "id": 1, "name": "Near", "image": "models/bg.json", "origin": "32 32 0",
+                      "size": "8 8", "parallaxDepth": "1 1" }},
+                    {{ "id": 2, "name": "Attached", "parent": 1, "image": "models/bg.json",
+                      "origin": "0 -16 0", "size": "4 4", "parallaxDepth": "1 1" }},
+                    {{ "id": 3, "name": "Far", "image": "models/bg.json", "origin": "8 8 0",
+                      "size": "4 4", "parallaxDepth": "0 0" }}
+                ]
+            }}"#
+            )
+        };
+        // Shown at 256x256: four pixels for each unit.
+        let shown = |influence: f32, cursor: (f32, f32), points: &[(usize, usize)]| {
+            let scene = scene(influence);
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let renderer = load_test_scene(&gpu, &files);
+            let rgba = renderer.render_to_rgba(&gpu, 256, 256, 0.0, Some(cursor));
+            let rgba = rgba.unwrap();
+            let is_white = |&(x, y): &(usize, usize)| {
+                let at = (y * 256 + x) * 4;
+                rgba[at] > 128
+            };
+            points.iter().map(is_white).collect::<Vec<_>>()
+        };
+        // `Near`, the layer attached to it, and `Far`, with the cursor at the bottom left corner:
+        // 8 units to the right and upwards.
+        let moved = [(160, 96), (160, 160), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(0.5, (0.0, 1.0), &moved),
+            [true, true, true, false, false]
+        );
+        // A negative influence makes them follow the cursor.
+        let followed = [(96, 160), (96, 224), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(-0.5, (0.0, 1.0), &followed),
+            [true, true, true, false, false]
+        );
+        let still = [(128, 128), (128, 192), (32, 224)];
+        assert_eq!(shown(0.5, (0.5, 0.5), &still), [true, true, true]);
     }
 
     #[test]

@@ -754,6 +754,26 @@ globalThis.__weScene = {
     },
 };
 
+// Settings of the scene that scripts can change, with the names they have in a scene.
+globalThis.__weSettings = {};
+globalThis.__weSettingsChanged = false;
+
+globalThis.__weSetSettings = function(json) {
+    Object.assign(globalThis.__weSettings, JSON.parse(json));
+    for (const name of Object.keys(globalThis.__weSettings)) {
+        Object.defineProperty(globalThis.__weScene, name, {
+            configurable: true,
+            enumerable: true,
+            get() { return globalThis.__weSettings[name]; },
+            set(value) {
+                const isSwitch = typeof globalThis.__weSettings[name] === 'boolean';
+                globalThis.__weSettings[name] = isSwitch ? Boolean(value) : Number(value) || 0;
+                globalThis.__weSettingsChanged = true;
+            },
+        });
+    }
+};
+
 // Documented parts of the API that Frame does not draw yet. They return neutral values, so that a
 // script that uses one of them still does everything else.
 globalThis.__weAnimationLayerDefaults = {
@@ -805,6 +825,23 @@ globalThis.__wePick = function(list, nameOrIdx) {
     return found || null;
 };
 
+// An effect of a layer. Scripts can turn it on and off, but not change its materials yet.
+globalThis.__weEffect = function({ name, visible }, changed) {
+    return {
+        name,
+        get visible() { return visible; },
+        set visible(v) {
+            if (Boolean(v) === visible) return;
+            visible = Boolean(v);
+            changed();
+        },
+        getMaterial() { return {}; },
+        getMaterialCount() { return 1; },
+        setMaterialProperty() {},
+        executeMaterialFunction() {},
+    };
+};
+
 globalThis.__weRegisterLayer = function(d) {
     const existing = globalThis.__weLayers[d.name];
     if (existing) {
@@ -831,8 +868,13 @@ globalThis.__weRegisterLayer = function(d) {
         __text: d.text,
         __alignment: d.alignment || 'center',
         __solid: d.solid !== false,
+        // `null` if what the layer has is not known.
+        __effectList: d.effects
+            ? d.effects.map((effect) => globalThis.__weEffect(effect, () => markDirty('effects')))
+            : null,
         __clips: [],
         __animationList: null,
+        get __effects() { return this.__effectList.map((effect) => effect.visible); },
         get __animations() { return this.__animationList.map((animation) => animation.__state()); },
         __texFrame: null,
         __texFrameCount: 1,
@@ -880,13 +922,11 @@ globalThis.__weRegisterLayer = function(d) {
         },
         getMaterial() { return {}; },
         getEffect(nameOrIdx) {
-            return {
-                name: String(nameOrIdx == null ? '' : nameOrIdx),
-                visible: true,
-                getMaterial() { return {}; },
-            };
+            if (this.__effectList) return globalThis.__wePick(this.__effectList, nameOrIdx);
+            const name = String(nameOrIdx == null ? '' : nameOrIdx);
+            return globalThis.__weEffect({ name, visible: true }, () => {});
         },
-        getEffectCount() { return 0; },
+        getEffectCount() { return (this.__effectList || []).length; },
         getAnimation(animName) {
             return globalThis.__weFindTimeline(name, animName) || {
                 ...globalThis.__weAnimationLayerDefaults,
@@ -1208,6 +1248,13 @@ globalThis.__weTimelineFrames = function() {
     return list.map(t => list[t.leader].animation.getFrame());
 };
 
+// Registers an effect whose visibility has a script.
+globalThis.__weAddEffect = function(layerName, index, visible) {
+    const { __effectList: list } = globalThis.__weLayers[layerName] || {};
+    const effect = list && list[index];
+    globalThis.__weEffects.push(effect || globalThis.__weEffect({ name: '', visible }, () => {}));
+};
+
 // Object a script sees as `thisObject`: its layer, but `getAnimation()` finds the timeline of the
 // property the script belongs to, and for an effect `visible` is the one of the effect.
 globalThis.__weBindObject = function(layer, owner, property, effectIndex) {
@@ -1282,15 +1329,17 @@ globalThis.__weSetLayerValues = function(name, json) {
 
 globalThis.__weTakeSceneOps = function() {
     if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundOps.length === 0
-        && !globalThis.__weCameraChanged) {
+        && !globalThis.__weCameraChanged && !globalThis.__weSettingsChanged) {
         return null;
     }
     const payload = {
         layerOps: globalThis.__weLayerOps,
         soundOps: globalThis.__weSoundOps,
         camera: globalThis.__weCameraChanged ? globalThis.__weCamera : null,
+        settings: globalThis.__weSettingsChanged ? globalThis.__weSettings : null,
     };
     globalThis.__weCameraChanged = false;
+    globalThis.__weSettingsChanged = false;
     globalThis.__weLayerOps = [];
     globalThis.__weSoundOps = [];
     return JSON.stringify(payload);
