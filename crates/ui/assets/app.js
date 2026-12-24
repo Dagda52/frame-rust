@@ -547,6 +547,12 @@
     externalDownloadProgress: new Map(),
 
     // Installed / Favorites Filter Results drawer state
+    folders: [],
+    activeFolderId: null,
+    /** The folder whose name is being typed: its id, "" for a new one, or null. */
+    editingFolderId: null,
+    /** Wallpaper that goes into the folder being created. */
+    newFolderItem: null,
     libFilters: {
       audioOnly: false,
       mediaOnly: false,
@@ -747,6 +753,13 @@
         items: [...(p.items || [])],
       }));
       state.activePlaylistIdDraft = state.settings.activePlaylistId || null;
+      state.folders = (state.settings.libraryFolders || []).map((f) => ({
+        id: f.id,
+        name: f.name,
+        items: [...(f.items || [])],
+      }));
+      if (!state.folders.some((f) => f.id === state.activeFolderId)) state.activeFolderId = null;
+      renderFolderBar();
       if (!state.settings.onboardingCompleted && !state.onboarding.autoPrompted) {
         state.onboarding.autoPrompted = true;
         openOnboardingFromSettings(state.settings);
@@ -2130,7 +2143,10 @@
     const idQ = extractSearchWorkshopId(rawQ);
     const f = state.libFilters;
     const favoritesOnly = state.view === "favorites";
+    const folder = state.folders.find((entry) => entry.id === state.activeFolderId);
+    const inFolder = folder ? new Set(folder.items) : null;
     const list = state.library.filter((w) => {
+      if (inFolder && !inFolder.has(w.normKey)) return false;
       if (favoritesOnly && !w.isFavorite) return false;
       // Direct Workshop ID / Steam URL search matches by ID or folder path regardless of tag/type filters.
       if (idQ) {
@@ -2496,6 +2512,122 @@
     }
   }
 
+  function saveFolders() {
+    post({ cmd: "saveFolders", folders: state.folders });
+    renderFolderBar();
+    renderGrid();
+  }
+
+  function toggleWallpaperInFolder(folderId, wp) {
+    const folder = state.folders.find((f) => f.id === folderId);
+    if (!folder || !wp) return;
+    const at = folder.items.indexOf(wp.normKey);
+    if (at >= 0) folder.items.splice(at, 1);
+    else folder.items.push(wp.normKey);
+    saveFolders();
+  }
+
+  function startFolderName(folderId, item) {
+    state.editingFolderId = folderId;
+    state.newFolderItem = item || null;
+    renderFolderBar();
+  }
+
+  /** Ends the typing of a folder name; an empty one changes nothing. */
+  function finishFolderName(name) {
+    const id = state.editingFolderId;
+    if (id === null) return;
+    const item = state.newFolderItem;
+    state.editingFolderId = null;
+    state.newFolderItem = null;
+    const trimmed = (name || "").trim().slice(0, 60);
+    if (!trimmed) {
+      renderFolderBar();
+      return;
+    }
+    if (id) {
+      const folder = state.folders.find((f) => f.id === id);
+      if (folder) folder.name = trimmed;
+    } else {
+      const created = { id: `folder-${Date.now().toString(36)}`, name: trimmed, items: item ? [item] : [] };
+      state.folders.push(created);
+      // An empty folder is opened so that it can be seen; one made for a wallpaper stays out of the way.
+      if (!item) state.activeFolderId = created.id;
+    }
+    saveFolders();
+  }
+
+  function renderFolderBar() {
+    const bar = document.getElementById("folder-bar");
+    if (!bar) return;
+    // State arrives while a name is being typed; drawing again would lose what is in the field.
+    const typing = bar.querySelector(".folder-input");
+    if (typing && typing.dataset.folder === state.editingFolderId) return;
+    bar.hidden = state.folders.length === 0 && state.editingFolderId === null;
+    bar.replaceChildren();
+    if (bar.hidden) return;
+
+    const chip = (label, active, onClick) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `folder-chip${active ? " is-active" : ""}`;
+      button.textContent = label;
+      button.addEventListener("click", onClick);
+      bar.appendChild(button);
+      return button;
+    };
+    const show = (id) => {
+      state.activeFolderId = id;
+      renderFolderBar();
+      renderGrid();
+    };
+    const input = (value) => {
+      const field = document.createElement("input");
+      field.type = "text";
+      field.className = "folder-input";
+      field.dataset.folder = state.editingFolderId;
+      field.maxLength = 60;
+      field.value = value;
+      field.placeholder = t("folders.name", "Folder name");
+      field.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") finishFolderName(field.value);
+        else if (e.key === "Escape") finishFolderName("");
+      });
+      field.addEventListener("blur", () => finishFolderName(field.value));
+      bar.appendChild(field);
+      requestAnimationFrame(() => field.focus());
+    };
+
+    chip(t("folders.all", "All"), state.activeFolderId === null, () => show(null));
+    const inLibrary = new Set(state.library.map((w) => w.normKey));
+    for (const folder of state.folders) {
+      if (state.editingFolderId === folder.id) {
+        input(folder.name);
+        continue;
+      }
+      const active = state.activeFolderId === folder.id;
+      const count = folder.items.filter((key) => inLibrary.has(key)).length;
+      chip(`${folder.name}  ${count}`, active, () => show(folder.id));
+      if (!active) continue;
+      const rename = chip("\u270E", false, () => startFolderName(folder.id));
+      rename.classList.add("folder-tool");
+      rename.title = t("folders.rename", "Rename folder");
+      const remove = chip("\u00D7", false, () => {
+        const message = t("folders.deleteConfirm", "Delete the folder \"{name}\"? Its wallpapers stay in your library.", { name: folder.name });
+        confirmDelete(message, () => {
+          state.folders = state.folders.filter((f) => f.id !== folder.id);
+          state.activeFolderId = null;
+          saveFolders();
+        }, t("folders.delete", "Delete folder"));
+      });
+      remove.classList.add("folder-tool");
+      remove.title = t("folders.delete", "Delete folder");
+    }
+    if (state.editingFolderId === "") input("");
+    else chip(`+ ${t("folders.new", "New folder")}`, false, () => startFolderName(""));
+  }
+
   function renderGrid() {
     const grid = document.getElementById("wallpaper-grid");
     const empty = document.getElementById("empty-state");
@@ -2511,6 +2643,9 @@
       if (state.library.length === 0) {
         emptyTitle.textContent = t("library.firstTitle", "Your library is empty");
         emptySub.textContent = t("library.firstSub", "Pick a folder, look through it, and add the wallpapers you like. Your files stay where they are.");
+      } else if (state.activeFolderId) {
+        emptyTitle.textContent = t("library.emptyFolderTitle", "Nothing to show in this folder");
+        emptySub.textContent = t("library.emptyFolderSub", "Right-click a wallpaper to add it here.");
       } else if (state.view === "favorites") {
         emptyTitle.textContent = t("library.noFavoritesTitle", "No favorite wallpapers yet");
         emptySub.textContent = t("library.noFavoritesSub", "Hover any wallpaper tile and click the star icon to pin favorites.");
@@ -2886,6 +3021,27 @@
       } else {
         plWrap.hidden = true;
       }
+    }
+
+    const folderWrap = document.getElementById("ctx-folders-wrap");
+    if (folderWrap) {
+      folderWrap.replaceChildren();
+      const hdr = document.createElement("div");
+      hdr.className = "ctx-playlists-label";
+      hdr.textContent = t("ctx.folders", "Folders");
+      folderWrap.appendChild(hdr);
+      const entry = (label, action, id) => {
+        const itemBtn = document.createElement("button");
+        itemBtn.className = "ctx-item";
+        itemBtn.dataset.action = action;
+        if (id) itemBtn.dataset.folderId = id;
+        itemBtn.textContent = label;
+        folderWrap.appendChild(itemBtn);
+      };
+      for (const folder of state.folders) {
+        entry(`${folder.items.includes(wp.normKey) ? "\u2713 " : "+ "}${folder.name}`, "toggleFolder", folder.id);
+      }
+      entry(`+ ${t("folders.new", "New folder")}\u2026`, "newFolder");
     }
 
     menu.hidden = false;
@@ -3719,7 +3875,7 @@
   }
 
   // WebKitGTK titles `window.confirm` "JavaScript - frameui://…", so Linux draws its own.
-  function confirmDelete(message, onConfirm) {
+  function confirmDelete(message, onConfirm, label) {
     if (document.documentElement.dataset.platform !== "linux") {
       if (window.confirm(message)) onConfirm();
       return;
@@ -3732,7 +3888,7 @@
     form.method = "dialog";
     for (const [value, label] of [
       ["cancel", t("yt.cancel", "Cancel")],
-      ["delete", t("ctx.deleteFromDisk", "Delete from Disk")],
+      ["delete", label || t("ctx.deleteFromDisk", "Delete from Disk")],
     ]) {
       const button = document.createElement("button");
       button.className = value === "delete" ? "win-btn is-danger" : "win-btn";
@@ -4331,6 +4487,10 @@
         post({ cmd: "hideWallpaper", path: wp.path });
       } else if (action === "deleteFromDisk") {
         triggerWallpaperDeleteOrRemove(wp);
+      } else if (action === "toggleFolder") {
+        toggleWallpaperInFolder(btn.dataset.folderId, wp);
+      } else if (action === "newFolder") {
+        startFolderName("", wp.normKey);
       } else if (action === "togglePlaylist") {
         const pid = btn.dataset.playlistId;
         if (pid) toggleWallpaperInPlaylist(pid, wp);

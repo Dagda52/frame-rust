@@ -835,5 +835,14 @@
   "settings.hideIcons10": "10 dakika sonra",
   "settings.hideIcons30": "30 dakika sonra",
   "settings.singleDecode": "Klon: videoyu bir kez çöz (deneysel)",
-  "settings.singleDecodeDesc": "Klon modunda video bir kez oynatılıp her ekranda gösterilir. Bir ekran siyah kalırsa kapatın."
+  "settings.singleDecodeDesc": "Klon modunda video bir kez oynatılıp her ekranda gösterilir. Bir ekran siyah kalırsa kapatın.",
+  "folders.all": "Tümü",
+  "folders.new": "Yeni klasör",
+  "folders.name": "Klasör adı",
+  "folders.rename": "Klasörü yeniden adlandır",
+  "folders.delete": "Klasörü sil",
+  "folders.deleteConfirm": "\"{name}\" klasörü silinsin mi? İçindeki duvar kağıtları kütüphanende kalır.",
+  "ctx.folders": "Klasörler",
+  "library.emptyFolderTitle": "Bu klasörde gösterilecek bir şey yok",
+  "library.emptyFolderSub": "Buraya eklemek için bir duvar kağıdına sağ tıkla."
 }

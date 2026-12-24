@@ -2651,3 +2651,12 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .try-bar-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; }
 .try-bar-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .try-bar-text span { white-space: nowrap; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+
+/* Library folders */
+.folder-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+.folder-chip { padding: 4px 11px; font: inherit; font-size: 12px; color: var(--text-secondary); background: var(--control-bg, transparent); border: 1px solid var(--stroke-card); border-radius: 999px; cursor: pointer; white-space: pre; }
+.folder-chip:hover { background: var(--control-hover); }
+.folder-chip.is-active { color: var(--text-primary, #fff); border-color: var(--accent); }
+.folder-tool { padding: 4px 8px; }
+.folder-input { width: 160px; padding: 3px 11px; font: inherit; font-size: 12px; color: var(--text-primary, #fff); background: var(--card-fill); border: 1px solid var(--accent); border-radius: 999px; outline: none; }
+

@@ -2421,6 +2421,19 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            UiRequest::SaveFolders { folders } => {
+                self.settings.library_folders = folders;
+                self.settings.sanitize();
+                let toast = self
+                    .settings
+                    .save(&self.config_path)
+                    .err()
+                    .map(|message| UiToast {
+                        kind: "error".into(),
+                        message,
+                    });
+                self.push_state_to_ui(toast);
+            }
             UiRequest::NextWallpaper => {
                 self.advance_playlist();
             }

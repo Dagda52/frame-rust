@@ -837,5 +837,14 @@
   "settings.hideIcons10": "Tras 10 minutos",
   "settings.hideIcons30": "Tras 30 minutos",
   "settings.singleDecode": "Clonar: decodificar el vídeo una vez (experimental)",
-  "settings.singleDecodeDesc": "En modo clonar, el vídeo se reproduce una vez y se muestra en todas las pantallas. Desactívalo si una pantalla se queda en negro."
+  "settings.singleDecodeDesc": "En modo clonar, el vídeo se reproduce una vez y se muestra en todas las pantallas. Desactívalo si una pantalla se queda en negro.",
+  "folders.all": "Todo",
+  "folders.new": "Nueva carpeta",
+  "folders.name": "Nombre de la carpeta",
+  "folders.rename": "Cambiar nombre",
+  "folders.delete": "Eliminar carpeta",
+  "folders.deleteConfirm": "¿Eliminar la carpeta \"{name}\"? Sus fondos siguen en tu biblioteca.",
+  "ctx.folders": "Carpetas",
+  "library.emptyFolderTitle": "No hay nada que mostrar en esta carpeta",
+  "library.emptyFolderSub": "Haz clic derecho en un fondo para añadirlo aquí."
 }

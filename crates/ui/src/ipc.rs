@@ -160,6 +160,11 @@ pub enum UiRequest {
         #[serde(default)]
         active_playlist_id: Option<String>,
     },
+    /// Persist the folders the library is sorted into.
+    SaveFolders {
+        /// All user-defined folders.
+        folders: Vec<NamedPlaylist>,
+    },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
     /// Advance only a single display to the next wallpaper from its assigned playlist (#78).
@@ -842,6 +847,8 @@ pub struct UiSettingsDto {
     pub app_rules: Vec<AppRule>,
     /// User-defined named playlists.
     pub playlists: Vec<NamedPlaylist>,
+    /// Folders the library is sorted into.
+    pub library_folders: Vec<NamedPlaylist>,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
     /// Optional per-display playlist and interval overrides (#78).
@@ -910,6 +917,7 @@ impl From<&AppSettings> for UiSettingsDto {
             global_hotkeys_enabled: s.global_hotkeys_enabled,
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
+            library_folders: s.library_folders.clone(),
             active_playlist_id: s.active_playlist_id.clone(),
             monitor_playlists: s.monitor_playlists.clone(),
             hidden_count: s.hidden_wallpapers.len(),

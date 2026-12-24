@@ -835,5 +835,14 @@
   "settings.hideIcons10": "10 分钟后",
   "settings.hideIcons30": "30 分钟后",
   "settings.singleDecode": "复制模式：视频只解码一次（实验性）",
-  "settings.singleDecodeDesc": "在复制模式下，视频只播放一次并显示在所有屏幕上。如果某个屏幕一直是黑的，请关闭。"
+  "settings.singleDecodeDesc": "在复制模式下，视频只播放一次并显示在所有屏幕上。如果某个屏幕一直是黑的，请关闭。",
+  "folders.all": "全部",
+  "folders.new": "新建文件夹",
+  "folders.name": "文件夹名称",
+  "folders.rename": "重命名文件夹",
+  "folders.delete": "删除文件夹",
+  "folders.deleteConfirm": "删除文件夹“{name}”？其中的壁纸仍保留在你的库中。",
+  "ctx.folders": "文件夹",
+  "library.emptyFolderTitle": "此文件夹中没有可显示的内容",
+  "library.emptyFolderSub": "右键单击壁纸即可添加到这里。"
 }
