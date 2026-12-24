@@ -793,6 +793,8 @@
   "yt.toast.taskInProgress": "已有一个 YouTube 任务正在进行。请先取消它。",
   "yt.toolDetected": "检测到外部 yt-dlp{version}",
   "yt.toolMissingDetail": "请通过 WinGet、Scoop、Chocolatey 或 GitHub Releases 单独安装 yt-dlp，将其放在 PATH、bin\\ 目录旁，或设置 FRAME_YTDLP_PATH，然后点击“重新检查工具”。frame-rust 不内置 yt-dlp。",
+  "yt.toolOutdatedTitle": "yt-dlp 版本过旧{version}",
+  "yt.toolOutdatedDetail": "YouTube 经常变动，旧版 yt-dlp 会失效。请更新（winget upgrade yt-dlp.yt-dlp 或 yt-dlp -U），然后点击“重新检查工具”。",
   "yt.toolMissingTitle": "尚未安装 yt-dlp",
   "yt.upToRes": "最高 {height}p",
   "yt.urlLabel": "YouTube 视频 URL",

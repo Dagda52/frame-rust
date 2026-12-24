@@ -139,7 +139,16 @@
     if (!banner || !title || !detail || !missingActions) return;
 
     banner.classList.remove("is-checking", "is-ok", "is-warn");
-    if (ytState.tools.ytdlpInstalled) {
+    if (ytState.tools.ytdlpInstalled && ytState.tools.ytdlpOutdated) {
+      banner.classList.add("is-warn");
+      const version = ytState.tools.ytdlpVersion ? ` v${ytState.tools.ytdlpVersion}` : "";
+      title.textContent = t("yt.toolOutdatedTitle", "yt-dlp is out of date{version}", { version });
+      detail.textContent = t(
+        "yt.toolOutdatedDetail",
+        "YouTube changes often and an old yt-dlp stops working. Update it (winget upgrade yt-dlp.yt-dlp, or yt-dlp -U), then click Recheck Tools."
+      );
+      missingActions.hidden = true;
+    } else if (ytState.tools.ytdlpInstalled) {
       banner.classList.add("is-ok");
       const ver = ytState.tools.ytdlpVersion ? ` v${ytState.tools.ytdlpVersion}` : "";
       title.textContent = t("yt.toolDetected", "External yt-dlp detected{version}", { version: ver });

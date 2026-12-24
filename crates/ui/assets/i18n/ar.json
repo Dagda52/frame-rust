@@ -634,6 +634,8 @@
   "yt.toast.taskInProgress": "توجد مهمة YouTube قيد التنفيذ. ألغها أولاً.",
   "yt.toolDetected": "تم اكتشاف yt-dlp{version}",
   "yt.toolMissingDetail": "ثبّت yt-dlp (عبر WinGet أو Scoop أو Chocolatey أو GitHub)، وضعه في PATH أو بجانب البرنامج أو اضبط FRAME_YTDLP_PATH، ثم اضغط إعادة فحص الأدوات.",
+  "yt.toolOutdatedTitle": "إصدار yt-dlp قديم{version}",
+  "yt.toolOutdatedDetail": "يتغير YouTube كثيرًا ويتوقف الإصدار القديم من yt-dlp عن العمل. حدّثه (winget upgrade yt-dlp.yt-dlp أو yt-dlp -U) ثم اضغط إعادة فحص الأدوات.",
   "yt.toolMissingTitle": "‏yt-dlp غير مثبّت",
   "yt.upToRes": "حتى {height}p",
   "yt.urlLabel": "رابط فيديو YouTube",

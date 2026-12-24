@@ -684,6 +684,8 @@
   "yt.toast.taskInProgress": "Devam eden bir YouTube görevi var. Önce iptal edin.",
   "yt.toolDetected": "Harici yt-dlp algılandı{version}",
   "yt.toolMissingDetail": "yt-dlp'yi harici olarak yükleyin (WinGet, Scoop, Chocolatey veya GitHub Releases üzerinden), PATH üzerine veya bin\\ klasörünün yanına koyun ya da FRAME_YTDLP_PATH ayarlayın, ardından Araçları Yeniden Kontrol Et'e tıklayın. frame-rust, yt-dlp içermez.",
+  "yt.toolOutdatedTitle": "yt-dlp güncel değil{version}",
+  "yt.toolOutdatedDetail": "YouTube sık sık değişir ve eski bir yt-dlp çalışmaz olur. Güncelleyin (winget upgrade yt-dlp.yt-dlp ya da yt-dlp -U), ardından Araçları Yeniden Kontrol Et'e tıklayın.",
   "yt.toolMissingTitle": "yt-dlp yüklü değil",
   "yt.upToRes": "En fazla {height}p",
   "yt.urlLabel": "YouTube Video Bağlantısı",

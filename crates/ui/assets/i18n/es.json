@@ -698,6 +698,8 @@
   "yt.toast.taskInProgress": "Ya hay una tarea de YouTube en curso. Cancélala primero.",
   "yt.toolDetected": "Se detectó yt-dlp externo{version}",
   "yt.toolMissingDetail": "Instala yt-dlp externamente (mediante WinGet, Scoop, Chocolatey o GitHub Releases), colócalo en PATH o junto a bin/ o configura FRAME_YTDLP_PATH. Luego vuelve a comprobar las herramientas. frame-rust no incluye yt-dlp.",
+  "yt.toolOutdatedTitle": "yt-dlp está desactualizado{version}",
+  "yt.toolOutdatedDetail": "YouTube cambia a menudo y un yt-dlp antiguo deja de funcionar. Actualízalo (winget upgrade yt-dlp.yt-dlp o yt-dlp -U) y vuelve a comprobar las herramientas.",
   "yt.toolMissingTitle": "yt-dlp no está instalado",
   "yt.upToRes": "Hasta {height}p",
   "yt.urlLabel": "URL de vídeo de YouTube",

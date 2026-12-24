@@ -107,6 +107,7 @@
     "yt.libmpvMissing": "libmpv not found (Download works; Direct Stream needs libmpv).",
     "yt.libmpvNote": "Direct streaming requires <code>libmpv.so.2</code> (not found). Install your distribution's libmpv package, or use <strong>Download &amp; Save</strong> for shorter videos.",
     "yt.toolMissingDetail": "Install yt-dlp with your package manager or pipx, put it on PATH or in ~/.local/bin, or set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp.",
+    "yt.toolOutdatedDetail": "YouTube changes often and an old yt-dlp stops working. Update it with pipx or your package manager, then click Recheck Tools.",
     "yt.downloadFromGithubTitle": "Open the official yt-dlp GitHub Releases page",
     "music.subtitle": "Wallpaper showing what Spotify or another media player on this computer is playing, with its album art. No web view.",
     "music.vizToggleHint": "When off, the system sound is not captured or analysed, for the lowest CPU use.",
