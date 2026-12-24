@@ -2598,6 +2598,7 @@ struct SceneTransformEntry {
     parent_id: Option<u64>,
     attachment: Option<String>,
     node_index: Option<usize>,
+    parallax_depth: [f32; 2],
     static_local: Mat4,
     static_visible: bool,
 }
@@ -3445,12 +3446,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -3713,12 +3709,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -3846,12 +3837,7 @@ impl SceneRenderer {
                     .unwrap_or([0.0, 0.0, 0.0]);
                 let parent_transform =
                     compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-                let parallax_depth = obj
-                    .parallax_depth_camel
-                    .as_deref()
-                    .or(obj.parallax_depth.as_deref())
-                    .and_then(parse_vec2_str)
-                    .unwrap_or([0.0, 0.0]);
+                let parallax_depth = parallax_depth_of(obj);
                 let color = obj
                     .color
                     .as_ref()
@@ -4603,12 +4589,7 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
             let parent_transform = compute_parent_transform(obj.parent, &obj_by_id, &user_props);
-            let parallax_depth = obj
-                .parallax_depth_camel
-                .as_deref()
-                .or(obj.parallax_depth.as_deref())
-                .and_then(parse_vec2_str)
-                .unwrap_or([0.0, 0.0]);
+            let parallax_depth = parallax_depth_of(obj);
             let color = obj
                 .color
                 .as_ref()
@@ -5520,6 +5501,7 @@ impl SceneRenderer {
                 parent_id: obj.parent,
                 attachment: obj.attachment.clone(),
                 node_index: node_index_by_doc_idx.get(&doc_idx).copied(),
+                parallax_depth: parallax_depth_of(obj),
                 static_local,
                 static_visible: obj_is_visible(obj, &user_props),
             });
@@ -6759,47 +6741,21 @@ impl SceneRenderer {
             parallax_dx: f32,
             parallax_dy: f32,
         ) -> Mat4 {
+            let [depth_x, depth_y] = entry.parallax_depth;
+            let shift = Mat4::translate(parallax_dx * depth_x, parallax_dy * depth_y, 0.0);
             let Some(ni) = entry.node_index else {
-                return entry.static_local;
+                return Mat4::mul(shift, entry.static_local);
             };
-            let (o, s, a, pd) = match &nodes[ni] {
-                SceneNode::Image(l) => (
-                    l.origin.get(),
-                    l.scale.get(),
-                    l.angles.get(),
-                    l.parallax_depth,
-                ),
-                SceneNode::Model3D(m) => (
-                    m.origin.get(),
-                    m.scale.get(),
-                    m.angles.get(),
-                    m.parallax_depth,
-                ),
-                SceneNode::Text(t) => (
-                    t.origin.get(),
-                    t.scale.get(),
-                    t.angles.get(),
-                    t.parallax_depth,
-                ),
-                SceneNode::Particle(p) => (
-                    p.origin.get(),
-                    p.scale.get(),
-                    p.angles.get(),
-                    p.layer.parallax_depth,
-                ),
-                SceneNode::ScriptController(c) => {
-                    (c.origin.get(), c.scale.get(), c.angles.get(), [0.0, 0.0])
-                }
-            };
-            let px = o[0] + parallax_dx * pd[0];
-            let py = o[1] + parallax_dy * pd[1];
-            Mat4::mul(
-                Mat4::translate(px, py, o[2]),
+            let layer = nodes[ni].common();
+            let (o, s, a) = (layer.origin.get(), layer.scale.get(), layer.angles.get());
+            let local = Mat4::mul(
+                Mat4::translate(o[0], o[1], o[2]),
                 Mat4::mul(
                     Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
                     Mat4::scale(s[0], s[1], s[2]),
                 ),
-            )
+            );
+            Mat4::mul(shift, local)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -7225,7 +7181,8 @@ impl SceneRenderer {
                 .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
         }
         let mut parallax_position = [0.5, 0.5];
-        let (parallax_dx, parallax_dy) = if self.parallax_enabled {
+        let is_flat = matches!(self.camera_mode, SceneCameraMode::Ortho);
+        let (parallax_dx, parallax_dy) = if self.parallax_enabled && is_flat {
             let prev_p = self.parallax_cursor.get();
             let smooth = if self.parallax_delay <= 1e-3 {
                 1.0
@@ -7240,10 +7197,11 @@ impl SceneRenderer {
                 0.5 + (sx - 0.5) * self.parallax_mouse_influence,
                 0.5 + (0.5 - sy) * self.parallax_mouse_influence,
             ];
-            let gain = self.parallax_amount * self.parallax_mouse_influence * 0.65;
+            // The layers go the opposite way: what is on the side of the cursor comes into view.
+            let gain = self.parallax_amount * self.parallax_mouse_influence;
             (
-                (sx - 0.5) * gain * self.ortho_width,
-                (0.5 - sy) * gain * self.ortho_height,
+                (0.5 - sx) * gain * self.ortho_width,
+                (sy - 0.5) * gain * self.ortho_height,
             )
         } else {
             (0.0, 0.0)
@@ -16724,6 +16682,69 @@ void main() {
             "expected Rec.709 luma ~77, got {}",
             rgba[c]
         );
+    }
+
+    #[test]
+    fn layers_move_against_the_cursor_and_take_theirs_with_them() {
+        let gpu = headless_gpu();
+        let white = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        // The numbers of the example in the documentation: the image moves up to `amount` times
+        // `cameraparallaxmouseinfluence` times half of the canvas.
+        let scene = |influence: f32| {
+            format!(
+                r#"{{
+                "general": {{
+                    "orthogonalprojection": {{ "width": 64, "height": 64 }}, "clearcolor": "0 0 0",
+                    "cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0,
+                    "cameraparallaxmouseinfluence": {influence}
+                }},
+                "objects": [
+                    {{ "id": 1, "name": "Near", "image": "models/bg.json", "origin": "32 32 0",
+                      "size": "8 8", "parallaxDepth": "1 1" }},
+                    {{ "id": 2, "name": "Attached", "parent": 1, "image": "models/bg.json",
+                      "origin": "0 -16 0", "size": "4 4", "parallaxDepth": "1 1" }},
+                    {{ "id": 3, "name": "Far", "image": "models/bg.json", "origin": "8 8 0",
+                      "size": "4 4", "parallaxDepth": "0 0" }}
+                ]
+            }}"#
+            )
+        };
+        // Shown at 256x256: four pixels for each unit.
+        let shown = |influence: f32, cursor: (f32, f32), points: &[(usize, usize)]| {
+            let scene = scene(influence);
+            let files: [(&str, &[u8]); 4] = [
+                ("scene.json", scene.as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &white),
+            ];
+            let renderer = load_test_scene(&gpu, &files);
+            let rgba = renderer.render_to_rgba(&gpu, 256, 256, 0.0, Some(cursor));
+            let rgba = rgba.unwrap();
+            let is_white = |&(x, y): &(usize, usize)| {
+                let at = (y * 256 + x) * 4;
+                rgba[at] > 128
+            };
+            points.iter().map(is_white).collect::<Vec<_>>()
+        };
+        // `Near`, the layer attached to it, and `Far`, with the cursor at the bottom left corner:
+        // 8 units to the right and upwards.
+        let moved = [(160, 96), (160, 160), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(0.5, (0.0, 1.0), &moved),
+            [true, true, true, false, false]
+        );
+        // A negative influence makes them follow the cursor.
+        let followed = [(96, 160), (96, 224), (32, 224), (128, 128), (128, 192)];
+        assert_eq!(
+            shown(-0.5, (0.0, 1.0), &followed),
+            [true, true, true, false, false]
+        );
+        let still = [(128, 128), (128, 192), (32, 224)];
+        assert_eq!(shown(0.5, (0.5, 0.5), &still), [true, true, true]);
     }
 
     #[test]
