@@ -2337,6 +2337,9 @@ html, body {
   .header-right-bar { gap: 8px; }
   .header-controls { gap: 6px; }
   .live-pill { flex-basis: 170px; max-width: 170px; }
+  /* Longer translations and the Update button need the room of these labels. */
+  .folder-tabs-right .folder-tab span { display: none; }
+  .folder-tabs-right .folder-tab { padding: 0 10px; }
 }
 
 @media (max-width: 1200px) {
@@ -2347,14 +2350,18 @@ html, body {
 @media (max-width: 1080px) {
   .inspector { width: 312px; }
   .folder-tab { padding: 0 11px; font-size: 13px; }
-  .folder-tabs-right .folder-tab span { display: none; }
-  .folder-tabs-right .folder-tab { padding: 0 10px; }
   .util-tab span { display: none; }
   .util-tab { padding: 0 8px; }
   .settings-subtab { flex: 1 1 calc(50% - 6px); }
   .page-head-row, .page-head-row .header-actions { flex-wrap: wrap; }
   .header-update-pill #header-update-label { display: none; }
   .rule-add-row { flex-wrap: wrap; }
+}
+
+/* A small screen with high scaling: only the open tab keeps its name. */
+@media (max-width: 900px) {
+  .folder-tab:not(.is-active) span:not(.tab-count) { display: none; }
+  .folder-tabs .folder-tab { padding: 0 9px; }
 }
 
 @media (max-width: 720px) {
