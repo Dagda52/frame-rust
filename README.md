@@ -111,7 +111,13 @@ A wallpaper for whatever you are listening to in Spotify, Apple Music or any oth
 1. Get **`frame-rust-*-win64-setup.msi`** (installer) or **`frame-rust-*-win64-portable.zip`** from **[Releases](https://github.com/aliumutidiz/frame-rust/releases/latest)**.
 2. Run **`frame-rust.exe`**. Video playback (`libmpv`, LGPL-2.1) is included.
 
-The builds are not code signed yet, so Windows SmartScreen may ask before the first start. The manager window uses Microsoft Edge WebView2, which Windows 11 and current Windows 10 already have.
+The builds are not code signed yet, so Windows SmartScreen may ask before the first start, and an antivirus may now and then flag a new release by mistake. Every release file is built by GitHub Actions from this repository, and you can check that yours is one of them with the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify <the file you downloaded> --repo aliumutidiz/frame-rust
+```
+
+The manager window uses Microsoft Edge WebView2, which Windows 11 and current Windows 10 already have.
 
 ### Linux
 

@@ -29,3 +29,6 @@ ctrlc = { version = "3.5.4", features = ["termination"] }
 image = { version = "0.25.10", default-features = false, features = ["webp"] }
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+
+[build-dependencies]
+winresource = "0.1.34"

@@ -5,6 +5,9 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/app.ico");
         res.set("ProductName", "frame-rust");
+        res.set("CompanyName", "frame-rust Contributors");
+        res.set("OriginalFilename", "frame-rust.exe");
+        res.set("LegalCopyright", "GPL-3.0-only, frame-rust Contributors");
         res.set(
             "FileDescription",
             "frame-rust — Windows Live Wallpaper Engine",
