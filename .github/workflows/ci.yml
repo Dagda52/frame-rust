@@ -37,6 +37,35 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+  windows-update-install:
+    name: Windows install + self-update test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5 and UI/Util extensions
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+
+      - name: Build the manager as the release does
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked -p frame-ui
+
+      - name: Install, update and check
+        shell: pwsh
+        run: installer/test-update.ps1
+
   linux-check-and-test:
     name: Linux fmt + clippy + test (Vulkan)
     runs-on: ubuntu-latest

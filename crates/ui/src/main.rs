@@ -65,7 +65,39 @@ fn install_panic_logging() {
     }));
 }
 
+/// The modes a self-update runs the program in. Returns whether this start was one of them.
+#[cfg(windows)]
+fn run_update_mode() -> bool {
+    use frame_ui::update_helper::{HelperRequest, INSTALL_UPDATE_FLAG, run};
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(request) = HelperRequest::from_args(&args) {
+        run(&request);
+        return true;
+    }
+    if let [flag, msi] = args.as_slice()
+        && flag == INSTALL_UPDATE_FLAG
+    {
+        let program = std::env::current_exe().ok();
+        if let Err(err) = frame_ui::updater::launch_detached_msi_upgrade(
+            std::path::Path::new(msi),
+            std::process::id(),
+            program.as_deref(),
+        ) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return true;
+    }
+    false
+}
+
 fn main() {
+    // First of all: the helper must not touch the window, the tray or the running instance.
+    #[cfg(windows)]
+    if run_update_mode() {
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console_if_cli(&args);

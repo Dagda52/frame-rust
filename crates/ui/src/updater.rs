@@ -5,11 +5,7 @@
 use std::ffi::c_void;
 #[cfg(any(windows, test))]
 use std::fs;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
@@ -557,110 +553,9 @@ where
 #[cfg(target_os = "linux")]
 const LINUX_NO_SELF_UPDATE: &str = "Self-update is not available on Linux. Download the new version from the releases page or update through your package manager.";
 
-#[cfg(any(windows, test))]
-/// PowerShell helper script run detached (`CREATE_NO_WINDOW`) after `frame-rust.exe` tears down
-/// its workers, tray, and mutex. Waits for `FRAME_UPDATE_PID` and any remaining `frame-tools`
-/// processes to exit so zero files are locked, runs `msiexec.exe /i <msi> /passive /norestart`,
-/// and automatically relaunches the upgraded `frame-rust.exe`.
-const DETACHED_MSI_UPDATER_PS1: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
-$waitPid = 0
-[void][int]::TryParse($env:FRAME_UPDATE_PID, [ref]$waitPid)
-$msiPath = $env:FRAME_UPDATE_MSI
-$currentExe = $env:FRAME_UPDATE_EXE
-$defaultExe = $env:FRAME_UPDATE_DEFAULT_EXE
-$logPath = $env:FRAME_UPDATE_LOG
-
-function Write-Log([string]$msg) {
-  if ($logPath) {
-    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8
-  }
-}
-
-Write-Log "Updater started (waitPid=$waitPid, msi=$msiPath)"
-
-# 1. Wait for frame-rust.exe (waitPid) to exit cleanly (up to 15s) so file locks release.
-if ($waitPid -gt 0) {
-  for ($i = 0; $i -lt 150; $i++) {
-    $proc = Get-Process -Id $waitPid -ErrorAction SilentlyContinue
-    if (-not $proc) { break }
-    Start-Sleep -Milliseconds 100
-  }
-}
-
-# 2. Ensure any leftover frame-tools.exe worker has exited before msiexec touches bin/.
-for ($i = 0; $i -lt 40; $i++) {
-  $workers = Get-Process -Name 'frame-tools' -ErrorAction SilentlyContinue
-  if (-not $workers) { break }
-  if ($i -eq 15) {
-    foreach ($w in $workers) { Stop-Process -Id $w.Id -Force -ErrorAction SilentlyContinue }
-  }
-  Start-Sleep -Milliseconds 100
-}
-Start-Sleep -Milliseconds 300
-
-# 3. Run unattended passive Windows Installer upgrade (shows native progress bar, zero reboot).
-$exitCode = -1
-if ($msiPath -and (Test-Path -LiteralPath $msiPath)) {
-  try {
-    $quotedMsi = '"' + $msiPath.Replace('"', '""') + '"'
-    $msiArgs = @('/i', $quotedMsi, '/passive', '/norestart')
-    if ($env:FRAME_UPDATE_MSI_LOG) {
-      $quotedLog = '"' + $env:FRAME_UPDATE_MSI_LOG.Replace('"', '""') + '"'
-      $msiArgs += @('/l*v', $quotedLog)
-    }
-    Write-Log "Launching msiexec.exe $($msiArgs -join ' ')"
-    $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
-    if ($p) { $exitCode = $p.ExitCode }
-    Write-Log "msiexec exited with code $exitCode"
-    if ($exitCode -eq 0) {
-      Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
-    }
-  } catch {
-    Write-Log "msiexec failed: $_"
-  }
-} else {
-  Write-Log "MSI path missing or not found: $msiPath"
-}
-
-# 4. Relaunch the upgraded frame-rust.exe automatically.
-$targetExe = $null
-if ($defaultExe -and (Test-Path -LiteralPath $defaultExe)) {
-  $targetExe = $defaultExe
-} elseif ($currentExe -and (Test-Path -LiteralPath $currentExe)) {
-  $targetExe = $currentExe
-}
-if ($targetExe) {
-  Write-Log "Relaunching $targetExe"
-  Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
-}
-"#;
-
-/// Win32 creation flags for the detached windowless updater helper.
-///
-/// IMPORTANT: Never combine `CREATE_NO_WINDOW` (0x0800_0000) with `DETACHED_PROCESS` (0x0000_0008):
-/// `CreateProcessW` rejects that combination with `ERROR_INVALID_PARAMETER` (87).
-#[cfg(windows)]
-const UPDATER_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0000_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-
-#[cfg(windows)]
-fn resolve_powershell_exe() -> PathBuf {
-    if let Some(sys_root) = std::env::var_os("SystemRoot") {
-        let full = PathBuf::from(sys_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        if full.is_file() {
-            return full;
-        }
-    }
-    PathBuf::from("powershell.exe")
-}
-
-/// Spawns a detached, windowless updater helper that waits for `wait_pid` (`frame-rust.exe`)
-/// and any `frame-tools.exe` workers to exit, runs `msiexec.exe /i <msi> /passive /norestart`,
-/// and automatically relaunches the upgraded `frame-rust.exe`.
+/// Starts the updater helper, which waits for `wait_pid` (this manager), runs
+/// `msiexec.exe /i <msi> /passive /norestart` and starts the new version; see
+/// [`crate::update_helper`].
 ///
 /// Must be called ONLY right before `frame-rust.exe` terminates (after stopping workers,
 /// closing UI/tray, and dropping the single-instance mutex).
@@ -670,71 +565,11 @@ pub fn launch_detached_msi_upgrade(
     wait_pid: u32,
     relaunch_exe: Option<&Path>,
 ) -> Result<(), String> {
-    let dir = msi_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join("frame-rust-updates"));
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to prepare updater dir `{}`: {e}", dir.display()))?;
-    let script_path = dir.join("apply-update.ps1");
-    fs::write(&script_path, DETACHED_MSI_UPDATER_PS1)
-        .map_err(|e| format!("failed to write updater script: {e}"))?;
-
-    let default_exe = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| {
-            base.join("Programs")
-                .join("frame-rust")
-                .join("frame-rust.exe")
-        });
-    let logs_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("frame-rust").join("logs"));
-    if let Some(ref ld) = logs_dir {
-        let _ = fs::create_dir_all(ld);
-    }
-    let log_path = logs_dir.as_ref().map(|d| d.join("update.log"));
-    let msi_log_path = logs_dir.as_ref().map(|d| d.join("msi-upgrade.log"));
-
-    let mut cmd = Command::new(resolve_powershell_exe());
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-    ])
-    .arg(&script_path)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .env("FRAME_UPDATE_PID", wait_pid.to_string())
-    .env("FRAME_UPDATE_MSI", msi_path);
-    if let Some(exe) = relaunch_exe {
-        cmd.env("FRAME_UPDATE_EXE", exe);
-    }
-    if let Some(def_exe) = default_exe {
-        cmd.env("FRAME_UPDATE_DEFAULT_EXE", def_exe);
-    }
-    if let Some(lp) = log_path {
-        cmd.env("FRAME_UPDATE_LOG", lp);
-    }
-    if let Some(mlp) = msi_log_path {
-        cmd.env("FRAME_UPDATE_MSI_LOG", mlp);
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(UPDATER_CREATION_FLAGS);
-    }
-
-    cmd.spawn()
-        .map_err(|e| format!("failed to launch detached updater: {e}"))?;
-    Ok(())
+    let program = std::env::current_exe()
+        .map_err(|e| format!("failed to find this program for the updater: {e}"))?;
+    crate::update_helper::spawn(&program, msi_path, wait_pid, relaunch_exe)
 }
 
-/// Self-update is disabled on Linux; always returns an explanatory error.
 #[cfg(target_os = "linux")]
 pub fn launch_detached_msi_upgrade(
     _msi_path: &Path,
@@ -1355,54 +1190,5 @@ mod tests {
         assert!(stages.iter().any(|s| s == "verifying"));
         assert!(stages.iter().any(|s| s == "launching"));
         let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn detached_updater_script_waits_for_pid_runs_passive_msi_and_relaunches() {
-        assert!(DETACHED_MSI_UPDATER_PS1.contains("FRAME_UPDATE_PID"));
-        assert!(DETACHED_MSI_UPDATER_PS1.contains("frame-tools"));
-        assert!(DETACHED_MSI_UPDATER_PS1.contains("'/passive'"));
-        assert!(DETACHED_MSI_UPDATER_PS1.contains("'/norestart'"));
-        assert!(DETACHED_MSI_UPDATER_PS1.contains("Start-Process -FilePath $targetExe"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn spawns_windowless_powershell_with_exact_updater_creation_flags() {
-        let dir = std::env::temp_dir().join(format!("frame-rust-upd-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("probe.ps1");
-        let marker = dir.join("ok.txt");
-        fs::write(
-            &script,
-            "Set-Content -Path $env:FRAME_TEST_MARKER -Value 'ok' -NoNewline",
-        )
-        .unwrap();
-
-        let mut cmd = Command::new(resolve_powershell_exe());
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .env("FRAME_TEST_MARKER", &marker)
-        .creation_flags(UPDATER_CREATION_FLAGS);
-
-        let mut child = cmd
-            .spawn()
-            .expect("CreateProcessW must accept UPDATER_CREATION_FLAGS");
-        let status = child.wait().expect("probe powershell exited");
-        assert!(status.success(), "probe powershell status: {status}");
-        assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "ok");
-        let _ = fs::remove_dir_all(&dir);
     }
 }
