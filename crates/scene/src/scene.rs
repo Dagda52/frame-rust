@@ -548,12 +548,12 @@ pub struct SceneObject {
     /// Explicit size `"w h"`.
     #[serde(default)]
     pub size: Option<String>,
-    /// Parallax depth `"x y"`.
+    /// Parallax depth `"x y"`, or a value bound to a user property.
     #[serde(default)]
-    pub parallax_depth: Option<String>,
+    pub parallax_depth: Option<DynamicValue>,
     /// Alternate camelCase key (`parallaxDepth`) used in `scene.json`.
     #[serde(rename = "parallaxDepth", default)]
-    pub parallax_depth_camel: Option<String>,
+    pub parallax_depth_camel: Option<DynamicValue>,
     /// Layer alignment (`center`, `left`, `right`, ...).
     #[serde(default)]
     pub alignment: Option<String>,
