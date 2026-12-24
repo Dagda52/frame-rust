@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **v3.2.0 (2026-12-24)** — released from `main`; notes in `docs/releases/v3.2.0.md`. The entries below marked unreleased are part of it.
 - **Unreleased (`main`, 2026-12-24)** — `#94`: the replay shortcut rewinds the running players (through a named event per worker) instead of starting a new worker, which blinked.
 - **Unreleased (`main`, 2026-12-24)** — `#94` after the owner's test: `Ctrl+Alt+R` was held by another program, so `Ctrl+Alt+Shift+R` replays too; a video shorter than its limit or almost over now ends on its last frame instead of looping and freezing; the option is hidden for pictures and GIFs on Windows. The back-and-forth the owner saw at the stop was not reproduced.
 - **Unreleased (`main`, 2026-12-24)** — `#94`: a video can loop (default), play once, or stop after 5–60 s and hold its last frame; `Ctrl+Alt+R` plays it again (Windows, only held while such a wallpaper exists). Local videos only, not YouTube; no reverse playback.
