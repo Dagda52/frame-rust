@@ -403,8 +403,8 @@ pub struct AppSettings {
     pub allow_web_pointer_input: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
-    /// Decode a video once and show it on every compatible display (Windows only).
-    #[serde(default = "default_true")]
+    /// Decode a video once when every display shows it (experimental, Windows only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_decode_clone: bool,
     /// Set by Stop: the assignments are kept, but nothing starts by itself until a wallpaper
     /// is chosen again.
@@ -514,7 +514,7 @@ impl Default for AppSettings {
             allow_web_redirects: false,
             allow_web_pointer_input: false,
             close_to_tray: true,
-            single_decode_clone: true,
+            single_decode_clone: false,
             wallpapers_stopped: false,
             hide_desktop_icons_minutes: 0,
             start_with_windows: false,
@@ -1680,20 +1680,5 @@ mod tests {
 
         assert_eq!(cfg.clear_hidden_wallpapers(), 1);
         assert!(!cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
-    }
-
-    #[test]
-    fn single_decode_clone_defaults_true_and_preserves_false() {
-        let omitted: AppSettings = serde_json::from_str(r#"{"version":1}"#).unwrap();
-        assert!(omitted.single_decode_clone);
-        assert!(AppSettings::default().single_decode_clone);
-
-        let disabled = AppSettings {
-            single_decode_clone: false,
-            ..AppSettings::default()
-        };
-        let json = disabled.to_pretty_json().unwrap();
-        let back: AppSettings = serde_json::from_str(&json).unwrap();
-        assert!(!back.single_decode_clone);
     }
 }

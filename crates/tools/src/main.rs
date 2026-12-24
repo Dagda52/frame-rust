@@ -1112,8 +1112,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     } else {
         VideoScalingQuality::Fast
     };
-    #[cfg(windows)]
-    let pin_hq_scaling = has_flag(flag_args, "--hq-scaling");
 
     // Every player starts muted; the loop unmutes the one that carries the sound.
     let player_cfg = VideoPlayerConfig {
@@ -1165,9 +1163,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         let player = show
             .compose_player(&mpv_lib, &player_cfg)
             .map_err(|e| e.to_string())?;
-        if pin_hq_scaling {
-            player.pin_scaling_quality();
-        }
         player.load_file(&media_path).map_err(|e| e.to_string())?;
         players.insert(win.monitor().device_name.clone(), player);
         println!(
@@ -1187,9 +1182,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
-            if pin_hq_scaling {
-                player.pin_scaling_quality();
-            }
             player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
         }
         player.load_file(&media_path).map_err(|e| e.to_string())?;
@@ -1257,9 +1249,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                         player_cfg.clone(),
                     )
                     .map_err(|e| e.to_string())?;
-                    if pin_hq_scaling {
-                        player.pin_scaling_quality();
-                    }
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),
@@ -1446,12 +1435,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             let rebuilt = if let Some(show) = clone_show.as_mut() {
                 show.reset();
                 show.compose_player(&mpv_lib, &player_cfg)
-                    .and_then(|player| {
-                        if pin_hq_scaling {
-                            player.pin_scaling_quality();
-                        }
-                        player.load_file(&media_path).map(|()| player)
-                    })
+                    .and_then(|player| player.load_file(&media_path).map(|()| player))
             } else {
                 VideoPlayer::attach_to_window(
                     &mpv_lib,
@@ -1461,9 +1445,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                     player_cfg.clone(),
                 )
                 .and_then(|player| {
-                    if pin_hq_scaling {
-                        player.pin_scaling_quality();
-                    }
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),
@@ -1506,9 +1487,6 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                         player_cfg.clone(),
                     )
                     .map_err(|e| e.to_string())?;
-                    if pin_hq_scaling {
-                        player.pin_scaling_quality();
-                    }
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),

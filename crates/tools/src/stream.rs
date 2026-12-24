@@ -272,8 +272,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     } else {
         VideoScalingQuality::Fast
     };
-    #[cfg(windows)]
-    let pin_hq_scaling = has_flag(flag_args, "--hq-scaling");
     let display_ov = saved_settings.display_override_for_path(Path::new(input));
     // Without a pin libmpv takes the default adapter, often the discrete GPU (#114).
     #[cfg(windows)]
@@ -341,9 +339,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         let player = show
             .compose_player(&mpv_lib, &player_cfg)
             .map_err(|e| e.to_string())?;
-        if pin_hq_scaling {
-            player.pin_scaling_quality();
-        }
         if let Some(ref ua) = resolved.user_agent {
             let _ = player.set_user_agent(ua);
         }
@@ -374,9 +369,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         }
         #[cfg(windows)]
         {
-            if pin_hq_scaling {
-                player.pin_scaling_quality();
-            }
             player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
         }
         player
@@ -497,9 +489,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     }
                     #[cfg(windows)]
                     {
-                        if pin_hq_scaling {
-                            player.pin_scaling_quality();
-                        }
                         player.fit_to_display(
                             win.monitor().bounds.width(),
                             win.monitor().bounds.height(),
@@ -711,9 +700,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                     if let Some(ref ua) = resolved.user_agent {
                         let _ = player.set_user_agent(ua);
-                    }
-                    if pin_hq_scaling {
-                        player.pin_scaling_quality();
                     }
                     player.fit_to_display(
                         win.monitor().bounds.width(),
