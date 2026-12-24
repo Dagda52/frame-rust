@@ -8,7 +8,7 @@
 mod module;
 mod preamble;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -131,6 +131,8 @@ pub struct ScriptLayerInfo {
     pub tex_frame: Option<usize>,
     /// Point of the layer that sits on its origin (`thisLayer.alignment`, e.g. `"bottom"`).
     pub alignment: Option<String>,
+    /// Whether it gets the events of the cursor (`thisLayer.solid`).
+    pub solid: bool,
 }
 
 /// Properties of a layer that scripts have changed.
@@ -154,6 +156,8 @@ pub struct ScriptLayerChanges {
     pub tex_frame: Option<usize>,
     /// New alignment.
     pub alignment: Option<String>,
+    /// Whether it gets the events of the cursor from now on.
+    pub solid: Option<bool>,
 }
 
 impl ScriptLayerChanges {
@@ -168,6 +172,7 @@ impl ScriptLayerChanges {
         self.text = newer.text.or(self.text.take());
         self.tex_frame = newer.tex_frame.or(self.tex_frame);
         self.alignment = newer.alignment.or(self.alignment.take());
+        self.solid = newer.solid.or(self.solid);
     }
 }
 
@@ -184,6 +189,7 @@ impl Default for ScriptLayerInfo {
             text: String::new(),
             tex_frame: None,
             alignment: None,
+            solid: true,
         }
     }
 }
@@ -235,6 +241,45 @@ pub struct SceneScriptOps {
     pub sound_ops: Vec<ScriptSoundOp>,
     /// The static camera, if a script changed it.
     pub camera: Option<ScriptCamera>,
+}
+
+/// What the cursor does to a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorEvent {
+    /// The button is pressed over it.
+    Down,
+    /// The button is released over it, or was pressed over it.
+    Up,
+    /// The button is pressed and released over it.
+    Click,
+    /// The cursor moves over it, or anywhere while the button that was pressed over it is down.
+    Move,
+    /// The cursor enters its bounds.
+    Enter,
+    /// The cursor leaves its bounds.
+    Leave,
+}
+
+impl CursorEvent {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Down => "cursorDown",
+            Self::Up => "cursorUp",
+            Self::Click => "cursorClick",
+            Self::Move => "cursorMove",
+            Self::Enter => "cursorEnter",
+            Self::Leave => "cursorLeave",
+        }
+    }
+}
+
+/// A layer that a cursor event is for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorHit {
+    /// Unique name of the layer.
+    pub layer: String,
+    /// Position of the cursor from the top left corner of the layer, in its own units.
+    pub local: [f32; 2],
 }
 
 /// Whether a script hides the names it uses. Obfuscators replace the names of its variables with
@@ -476,62 +521,73 @@ impl SceneScriptEngine {
         });
     }
 
-    /// Dispatches a desktop left-click event (`cursorDown` / `cursorClick`) to all scripts
-    /// exporting cursor interaction callbacks (e.g. interactive jump / button scenes).
-    pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3]) {
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
-                .globals()
-                .get("__weDispatchCursorDown")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
-        });
-    }
-
-    /// Dispatches a primary mouse-button release (`cursorUp`) in scene world coordinates.
-    pub fn dispatch_cursor_up(&mut self, world_pos: [f32; 3]) {
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
-                .globals()
-                .get("__weDispatchCursorUp")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
-        });
-    }
-
-    /// Dispatches a desktop cursor movement event (`cursorMove`) in scene world coordinates.
-    pub fn dispatch_cursor_move(&mut self, world_pos: [f32; 3]) {
-        if !self.has_cursor_handlers {
+    /// Sends a cursor event to the scripts of the layers that it is for.
+    pub fn send_cursor_event(&mut self, event: CursorEvent, world: [f32; 3], hits: &[CursorHit]) {
+        if hits.is_empty() {
             return;
         }
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
+        let layers: Vec<_> = hits
+            .iter()
+            .map(|hit| serde_json::json!([hit.layer, hit.local[0], hit.local[1]]))
+            .collect();
+        let json = serde_json::json!({ "world": world, "layers": layers }).to_string();
+        self.call_global("__weSendCursorEvent", (event.name(), json));
+    }
+
+    /// Tells scripts whether the main button of the mouse is pressed.
+    pub fn set_cursor_button(&mut self, down: bool) {
+        self.call_global("__weSetCursorButton", (down,));
+    }
+
+    /// Unique names of the layers with scripts that listen to the cursor.
+    pub fn cursor_layers(&mut self) -> HashSet<String> {
+        self.with_timeout(|ctx| {
+            ctx.eval::<String, _>("globalThis.__weCursorLayers()")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
+        })
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+    }
+
+    /// What the scripts keep in `shared`.
+    pub fn shared_values(&mut self) -> serde_json::Map<String, JsonValue> {
+        self.with_timeout(|ctx| {
+            ctx.eval::<String, _>("globalThis.__weSharedValues()")
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
+        })
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+    }
+
+    /// Tells scripts the size of the layers, by their unique names.
+    pub fn set_layer_sizes(&mut self, sizes: &[(&str, [f32; 2])]) {
+        let sizes: Vec<_> = sizes
+            .iter()
+            .map(|(name, [width, height])| serde_json::json!([name, width, height]))
+            .collect();
+        let json = JsonValue::Array(sizes).to_string();
+        self.call_global("__weSetLayerSizes", (json,));
+    }
+
+    /// Calls a function of the preamble that returns nothing.
+    fn call_global<A>(&mut self, name: &str, args: A)
+    where
+        A: for<'js> rquickjs::function::IntoArgs<'js>,
+    {
+        let result = self.with_timeout(|ctx| {
+            let function: Function = ctx
                 .globals()
-                .get("__weDispatchCursorMove")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
+                .get(name)
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            function
+                .call::<_, ()>(args)
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))
         });
+        if let Err(err) = result {
+            tracing::warn!("{name}: {err}");
+        }
     }
 
     /// Drains any cross-layer property mutations written via `thisScene.getLayer(name)` during
@@ -581,6 +637,7 @@ impl SceneScriptEngine {
                     text: string("text"),
                     tex_frame: number("texFrame").map(|n| n as usize),
                     alignment: string("alignment"),
+                    solid: item.get("solid").and_then(JsonValue::as_bool),
                 },
             );
         }
@@ -1389,6 +1446,7 @@ fn layer_info_to_json(info: &ScriptLayerInfo, parent: Option<&str>) -> String {
         "color": info.color,
         "text": info.text,
         "alignment": info.alignment,
+        "solid": info.solid,
         "parent": parent,
     })
     .to_string()
@@ -1993,7 +2051,13 @@ export function update() {
             .expect("compile controller");
 
         // Trigger jump via desktop click.
-        engine.dispatch_cursor_down([150.0, 100.0, 0.0]);
+        let click = CursorHit {
+            layer: "mario_walk_1".to_string(),
+            local: [0.0; 2],
+        };
+        for event in [CursorEvent::Down, CursorEvent::Click] {
+            engine.send_cursor_event(event, [150.0, 100.0, 0.0], std::slice::from_ref(&click));
+        }
         let after_click = engine.take_layer_mutations();
         assert_eq!(after_click["mario_walk_1"].visible, Some(false));
         assert_eq!(after_click["vita_jump"].visible, Some(true));
@@ -2501,6 +2565,42 @@ export function update() {
         engine.set_layer_values("Guide", &values);
         assert_eq!(engine.update_f32(handle, 0.0), 30.5);
         assert!(engine.take_layer_mutations().is_empty());
+    }
+
+    #[test]
+    fn cursor_events_reach_only_the_layers_they_are_for() {
+        let mut engine = engine();
+        let click = "export function cursorClick(event) {
+            const { localPosition: local, worldPosition: world } = event;
+            shared[thisLayer.name] = [local.x, local.y, world.x, thisLayer.size.x]; }";
+        let idle = "export function update(value) { return value; }";
+        for (name, source) in [("Open", click), ("Close", click), ("Picture", idle)] {
+            let layer = ScriptLayerInfo {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            let initial = ScriptValue::Float(0.0);
+            engine
+                .compile_property(name, source, None, &BTreeMap::new(), &initial, &layer)
+                .expect("script");
+        }
+        engine.set_layer_sizes(&[("Open", [8.0, 4.0]), ("Close", [6.0, 2.0])]);
+        let listening = engine.cursor_layers();
+        assert_eq!(listening, ["Open", "Close"].map(String::from).into());
+
+        let hit = CursorHit {
+            layer: "Close".to_string(),
+            local: [3.0, 1.0],
+        };
+        engine.send_cursor_event(
+            CursorEvent::Down,
+            [10.0, 20.0, 0.0],
+            std::slice::from_ref(&hit),
+        );
+        assert!(engine.shared_values().is_empty());
+        engine.send_cursor_event(CursorEvent::Click, [10.0, 20.0, 0.0], &[hit]);
+        let expected = serde_json::json!({ "Close": [3, 1, 10, 6] });
+        assert_eq!(JsonValue::Object(engine.shared_values()), expected);
     }
 
     #[test]

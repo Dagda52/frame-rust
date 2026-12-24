@@ -6,7 +6,7 @@
 //! `alpha`, `origin`, `scale`, and `angles` updates are applied purely via the 80-byte
 //! uniform buffer with zero texture re-uploads.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -176,6 +176,7 @@ pub struct TextQuadRenderer {
     gpu_res: RefCell<TextGpuResources>,
     last_text: RefCell<Option<String>>,
     last_tint: RefCell<Option<[u8; 3]>>,
+    text_size: Cell<[f32; 2]>,
 }
 
 /// Lines a script can write in a text layer that does not limit them and has effects, whose
@@ -533,6 +534,7 @@ impl TextQuadRenderer {
             gpu_res: RefCell::new(gpu_res),
             last_text: RefCell::new(None),
             last_tint: RefCell::new(None),
+            text_size: Cell::new(box_size),
         };
 
         // Rasterize initial text once at load time.
@@ -557,8 +559,17 @@ impl TextQuadRenderer {
     #[must_use]
     pub fn quad_bounds(&self) -> (f32, f32, f32, f32) {
         let res = self.gpu_res.borrow();
-        let qw = res.tex_width as f32;
-        let qh = res.tex_height as f32;
+        self.aligned_bounds(res.tex_width as f32, res.tex_height as f32)
+    }
+
+    /// Like [`Self::quad_bounds`], without the empty room around the text.
+    #[must_use]
+    pub fn text_bounds(&self) -> (f32, f32, f32, f32) {
+        let [width, height] = self.text_size.get();
+        self.aligned_bounds(width, height)
+    }
+
+    fn aligned_bounds(&self, qw: f32, qh: f32) -> (f32, f32, f32, f32) {
         let (x0, x1) = match self.config.align_h {
             TextAlignH::Left => (0.0, qw),
             TextAlignH::Right => (-qw, 0.0),
@@ -570,6 +581,12 @@ impl TextQuadRenderer {
             TextAlignV::Center => (-qh * 0.5, qh * 0.5),
         };
         (x0, x1, y0, y1)
+    }
+
+    /// Size of the text that it shows now, which can be smaller than its quad.
+    #[must_use]
+    pub const fn text_size(&self) -> [f32; 2] {
+        self.text_size.get()
     }
 
     /// Re-rasterizes glyphs and uploads the GPU texture ONLY when `text` differs from the
@@ -598,6 +615,12 @@ impl TextQuadRenderer {
             || *self.last_tint.borrow() != Some(q_tint);
         if !changed {
             return !is_empty;
+        }
+
+        if self.config.max_width.is_none() && self.last_text.borrow().as_deref() != Some(text) {
+            let (width, height) =
+                measure_unwrapped_text(&self.font.for_text(text), &self.config, text);
+            self.text_size.set([width, height]);
         }
 
         // When `limitwidth: false` (and not locked to a fixed effect texture), grow the backing

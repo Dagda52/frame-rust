@@ -579,6 +579,9 @@ pub struct SceneObject {
     /// Solid color layer flag.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub solid: Option<bool>,
+    /// Whether clicks on the layer do not reach the ones below it.
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
+    pub disablepropagation: Option<bool>,
     /// Procedural shape layer kind (e.g. `"quad"` for standalone lightshaft/effect layers).
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub shape: Option<String>,

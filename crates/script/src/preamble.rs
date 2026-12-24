@@ -825,6 +825,7 @@ globalThis.__weRegisterLayer = function(d) {
         __color: new Vec3(d.color[0], d.color[1], d.color[2]),
         __text: d.text,
         __alignment: d.alignment || 'center',
+        __solid: d.solid !== false,
         __texFrame: null,
         __texFrameCount: 1,
         __texDuration: 1.0,
@@ -924,7 +925,8 @@ globalThis.__weRegisterLayer = function(d) {
         },
         size: new Vec2(100, 100),
         parallaxDepth: new Vec2(0, 0),
-        solid: false,
+        get solid() { return this.__solid; },
+        set solid(v) { this.__solid = Boolean(v); markDirty('solid'); },
         id: 0,
         getTextureAnimation() {
             const self = this;
@@ -1341,87 +1343,58 @@ globalThis.__weDispatchMedia = function(change) {
     }
 };
 
-globalThis.__weDispatchCursorDown = function(wx, wy, wz) {
-    globalThis.input.cursorLeftDown = true;
-    const ev = {
-        worldPosition: new Vec3(wx, wy, wz),
-        rawPosition: new Vec2(wx, wy),
-    };
-    for (let i = 0; i < globalThis.__weScripts.length; i++) {
-        const rec = globalThis.__weScripts[i];
-        if (!rec) continue;
-        if (rec.cursorDown) {
-            try { rec.cursorDown(ev); } catch (_) {}
-        }
-        if (rec.cursorClick) {
-            try { rec.cursorClick(ev); } catch (_) {}
+const __weCursorEvents = [
+    'cursorDown', 'cursorUp', 'cursorClick', 'cursorMove', 'cursorEnter', 'cursorLeave',
+];
+
+globalThis.__weSetCursorButton = function(down) {
+    globalThis.input.cursorLeftDown = down;
+};
+
+// Sends an event to the scripts of some layers. Each one is `[key, x, y]`, with the position of the
+// cursor from the top left corner of the layer.
+globalThis.__weSendCursorEvent = function(type, json) {
+    const { world, layers } = JSON.parse(json);
+    globalThis.input.cursorWorldPosition = new Vec3(...world);
+    for (const [key, x, y] of layers) {
+        for (const rec of globalThis.__weScripts) {
+            if (!rec || !rec[type] || !rec.layer || rec.layer.__key !== key) continue;
+            const event = {
+                worldPosition: new Vec3(...world),
+                localPosition: new Vec3(x, y, 0),
+                rawPosition: new Vec2(world[0], world[1]),
+                hitBox: undefined,
+            };
+            try { rec[type](event); } catch (_) {}
         }
     }
 };
 
-globalThis.__weDispatchCursorUp = function(wx, wy, wz) {
-    globalThis.input.cursorLeftDown = false;
-    const ev = {
-        worldPosition: new Vec3(wx, wy, wz),
-        rawPosition: new Vec2(wx, wy),
-    };
-    for (let i = 0; i < globalThis.__weScripts.length; i++) {
-        const rec = globalThis.__weScripts[i];
-        if (!rec) continue;
-        if (rec.cursorUp) {
-            try { rec.cursorUp(ev); } catch (_) {}
-        }
-    }
-};
-
-globalThis.__weHitTestLayer = function(layer, wx, wy) {
-    if (!layer || !layer.origin) return true;
-    const sz = layer.size;
-    if (!sz || (sz.x <= 0 && sz.y <= 0)) return true;
-    const sx = layer.scale ? Math.abs(layer.scale.x) : 1.0;
-    const sy = layer.scale ? Math.abs(layer.scale.y) : 1.0;
-    const hw = Math.abs(sz.x) * sx * 0.5;
-    const hh = Math.abs(sz.y) * sy * 0.5;
-    if (hw <= 0 || hh <= 0) return true;
-    return Math.abs(wx - layer.origin.x) <= hw && Math.abs(wy - layer.origin.y) <= hh;
-};
-
-globalThis.__weDispatchCursorMove = function(wx, wy, wz) {
-    const ev = {
-        worldPosition: new Vec3(wx, wy, wz),
-        rawPosition: new Vec2(wx, wy),
-    };
-    for (let i = 0; i < globalThis.__weScripts.length; i++) {
-        const rec = globalThis.__weScripts[i];
-        if (!rec) continue;
-        if (rec.cursorMove) {
-            try { rec.cursorMove(ev); } catch (_) {}
-        }
-        if (rec.cursorEnter || rec.cursorLeave) {
-            const inside = globalThis.__weHitTestLayer(rec.layer, wx, wy);
-            if (inside && !rec._hovered) {
-                rec._hovered = true;
-                if (rec.cursorEnter) {
-                    try { rec.cursorEnter(ev); } catch (_) {}
-                }
-            } else if (!inside && rec._hovered) {
-                rec._hovered = false;
-                if (rec.cursorLeave) {
-                    try { rec.cursorLeave(ev); } catch (_) {}
-                }
-            }
-        }
-    }
-};
+const __weListensToCursor = (rec) => rec && rec.layer && __weCursorEvents.some(type => rec[type]);
 
 globalThis.__weHasCursorHandlers = function() {
-    for (let i = 0; i < globalThis.__weScripts.length; i++) {
-        const rec = globalThis.__weScripts[i];
-        if (rec && (rec.cursorDown || rec.cursorUp || rec.cursorClick || rec.cursorMove || rec.cursorEnter || rec.cursorLeave)) {
-            return true;
-        }
+    return globalThis.__weScripts.some(__weListensToCursor);
+};
+
+// Layers with scripts that listen to the cursor.
+globalThis.__weCursorLayers = function() {
+    const layers = globalThis.__weScripts.filter(__weListensToCursor).map(rec => rec.layer.__key);
+    return JSON.stringify(layers);
+};
+
+// What `shared` keeps, without what has no text form, such as layers.
+globalThis.__weSharedValues = function() {
+    const values = Object.entries(globalThis.shared).filter(([, value]) => {
+        try { return JSON.stringify(value) !== undefined; } catch (_) { return false; }
+    });
+    return JSON.stringify(Object.fromEntries(values));
+};
+
+globalThis.__weSetLayerSizes = function(json) {
+    for (const [name, width, height] of JSON.parse(json)) {
+        const layer = globalThis.__weLayers[name];
+        if (layer) layer.size = new Vec2(width, height);
     }
-    return false;
 };
 
 // Scripts can read from any layer the value of a property that another script computes.
@@ -1486,7 +1459,6 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              cursorEnter: typeof cursorEnter === 'function' ? cursorEnter : null,\n\
              cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : null,\n\
              layer: thisLayer,\n\
-             _hovered: false,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' ? mediaThumbnailChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\

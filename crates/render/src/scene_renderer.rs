@@ -26,9 +26,9 @@ use frame_scene::{
     parse_vec3_str,
 };
 use frame_script::{
-    LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle, ScriptLayerChanges,
-    ScriptLayerInfo, ScriptLayerOp, ScriptSoundOp, ScriptTarget, ScriptTimeline, ScriptValue,
-    ScriptedEffect, is_obfuscated,
+    CursorEvent, CursorHit, LAYER_KEY_SEPARATOR, SceneScriptEngine, ScriptCamera, ScriptHandle,
+    ScriptLayerChanges, ScriptLayerInfo, ScriptLayerOp, ScriptSoundOp, ScriptTarget,
+    ScriptTimeline, ScriptValue, ScriptedEffect, is_obfuscated,
 };
 use serde_json::Value;
 
@@ -824,6 +824,12 @@ impl Mat4 {
             0.0, 0.0, 0.0, 1.0, //
         ]);
         Self::mul(Self::mul(rot_z, rot_y), rot_x)
+    }
+
+    /// Where a point ends up, if the matrix has no perspective.
+    fn transform(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let m = &self.0;
+        std::array::from_fn(|row| m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row])
     }
 
     /// Computes the general 4×4 matrix inverse (returning `None` for singular matrices).
@@ -2162,6 +2168,8 @@ struct PreparedParticleNode {
 /// SceneScripts or timeline animations driving `shared.*` state or timers.
 struct PreparedScriptController {
     name: String,
+    parent_transform: Cell<Mat4>,
+    parallax_depth: [f32; 2],
     visible: Visibility,
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
@@ -2480,6 +2488,28 @@ enum SceneNode {
     ScriptController(Box<PreparedScriptController>),
 }
 
+/// A layer that listens to the cursor or stops clicks.
+struct CursorTarget {
+    node: usize,
+    /// Left, right, bottom and top of the layer in its own units. Texts change theirs. `None` if it
+    /// is not known what it covers on the screen, as in 3D: the cursor is always over it.
+    bounds: Option<[f32; 4]>,
+    /// Whether it gets events and stops clicks. Scripts can change it.
+    is_solid: Cell<bool>,
+    stops_clicks: bool,
+}
+
+/// What the cursor is doing. Layers are numbers of [`CursorTarget`]s.
+#[derive(Default)]
+struct CursorState {
+    /// Where it was last, in the scene.
+    world: [f32; 3],
+    /// Layers it is over.
+    over: Vec<usize>,
+    /// Layers where the button was pressed, until it is released.
+    pressed: Option<Vec<usize>>,
+}
+
 /// What every kind of layer has.
 struct CommonProperties<'a> {
     name: &'a str,
@@ -2520,6 +2550,14 @@ impl CommonProperties<'_> {
 }
 
 impl SceneNode {
+    fn text(&self) -> Option<&TextQuadRenderer> {
+        match self {
+            Self::Text(layer) => Some(&layer.renderer),
+            Self::Image(layer) => layer.text_source.as_ref().map(|(text, _)| text),
+            _ => None,
+        }
+    }
+
     fn common(&self) -> CommonProperties<'_> {
         macro_rules! common {
             ($layer:ident) => {
@@ -2573,8 +2611,15 @@ pub struct SceneRenderer {
     zoom: Cell<f32>,
     zoom_timeline: Option<(BoundTimeline, f32)>,
     zoom_script: Option<ScriptedF32>,
+    /// Layers that listen to the cursor or stop clicks, from bottom to top.
+    cursor_targets: Vec<CursorTarget>,
+    cursor: RefCell<CursorState>,
+    /// How far the parallax moved the layers of depth 1 in the last frame.
+    parallax_shift: Cell<[f32; 2]>,
     /// Layers with timelines, and the values of them that scripts already know.
     animated_values: RefCell<Vec<(usize, ScriptLayerChanges)>>,
+    /// Texts, and the sizes of them that scripts already know. Empty if no script asks for sizes.
+    text_sizes: RefCell<Vec<(usize, [f32; 2])>>,
     /// The view while there is no camera layer, which scripts can change. If there is one, its view.
     static_camera: Cell<ScriptCamera>,
     has_camera_layer: bool,
@@ -3439,6 +3484,7 @@ impl SceneRenderer {
                     text: String::new(),
                     tex_frame: None,
                     alignment: obj.alignment.clone(),
+                    ..Default::default()
                 };
 
                 let mut submeshes = Vec::new();
@@ -3908,6 +3954,7 @@ impl SceneRenderer {
                                 text: effective_text,
                                 tex_frame: None,
                                 alignment: obj.alignment.clone(),
+                                ..Default::default()
                             };
                             // The effects read the text itself unless its opacity is not always full.
                             let is_always_opaque = (alpha - 1.0).abs() < 1e-3
@@ -4680,6 +4727,7 @@ impl SceneRenderer {
                     text: String::new(),
                     tex_frame: None,
                     alignment: obj.alignment.clone(),
+                    ..Default::default()
                 };
                 let (eff_final_target, eff_final_format) = if direct_swapchain_final {
                     (PassTarget::FinalSwapchain, target_format)
@@ -5558,7 +5606,33 @@ impl SceneRenderer {
         let mut initial_layer_ops = Vec::new();
         let mut initial_sound_ops = Vec::new();
         let mut initial_layer_changes = HashMap::new();
+        let mut cursor_targets = Vec::new();
         if let Some(ref mut se) = script_engine {
+            let bounds: Vec<Option<[f32; 4]>> = std::iter::zip(&nodes, &node_obj_indices)
+                .map(|(node, &index)| layer_bounds(node, &doc.objects[index], (ortho_w, ortho_h)))
+                .collect();
+            let sizes: Vec<(&str, [f32; 2])> = std::iter::zip(&nodes, &bounds)
+                .filter_map(|(node, bounds)| {
+                    let [left, right, bottom, top] = (*bounds)?;
+                    Some((node.common().name, [right - left, top - bottom]))
+                })
+                .collect();
+            se.set_layer_sizes(&sizes);
+            let listening = se.cursor_layers();
+            for (index, bounds) in bounds.into_iter().enumerate() {
+                let obj = &doc.objects[node_obj_indices[index]];
+                let stops_clicks = obj.disablepropagation == Some(true);
+                let is_layer = bounds.is_some() || obj.kind() == SceneObjectKind::Model3D;
+                if is_layer && (stops_clicks || listening.contains(&obj.name)) {
+                    let is_flat = matches!(camera_mode, SceneCameraMode::Ortho);
+                    cursor_targets.push(CursorTarget {
+                        node: index,
+                        bounds: bounds.filter(|_| is_flat),
+                        is_solid: Cell::new(obj.solid.unwrap_or(true)),
+                        stops_clicks,
+                    });
+                }
+            }
             se.start_scripts();
             // Before any event, which can change the same properties.
             let mut changes: HashMap<String, ScriptLayerChanges> = nodes
@@ -5575,7 +5649,7 @@ impl SceneRenderer {
             for (layer, newer) in se.take_layer_mutations() {
                 changes.entry(layer).or_default().update(newer);
             }
-            apply_layer_mutations(&nodes, &mut [], &changes);
+            apply_layer_mutations(&nodes, &mut [], &cursor_targets, &changes);
             keep_changes_of_new_layers(&initial_layer_ops, changes, &mut initial_layer_changes);
         }
 
@@ -5583,6 +5657,12 @@ impl SceneRenderer {
         let animated_values = (0..nodes.len())
             .filter(|&index| is_animated(&nodes[index]))
             .map(|index| (index, ScriptLayerChanges::default()))
+            .collect();
+
+        let asks_for_sizes = any_script(&doc.objects, |source| script_mentions(source, ".size"));
+        let text_sizes = (0..nodes.len())
+            .filter(|&index| asks_for_sizes && nodes[index].text().is_some())
+            .map(|index| (index, [0.0; 2]))
             .collect();
 
         // Flush any remaining texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
@@ -5711,7 +5791,11 @@ impl SceneRenderer {
             camera_mode,
             camera_path,
             zoom: Cell::new(static_camera.zoom.max(MIN_ZOOM)),
+            cursor_targets,
+            cursor: RefCell::default(),
+            parallax_shift: Cell::default(),
             animated_values: RefCell::new(animated_values),
+            text_sizes: RefCell::new(text_sizes),
             static_camera: Cell::new(static_camera),
             has_camera_layer: active_cam_obj.is_some(),
             zoom_timeline: zoom_timeline.map(|t| (t, zoom)),
@@ -5973,7 +6057,12 @@ impl SceneRenderer {
         self.pending_sound_ops.borrow_mut().extend(ops.sound_ops);
         self.move_camera(ops.camera);
         let changes = se.take_layer_mutations();
-        apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &changes);
+        apply_layer_mutations(
+            &self.nodes,
+            &mut self.dynamic_nodes.borrow_mut(),
+            &self.cursor_targets,
+            &changes,
+        );
         keep_changes_of_new_layers(
             &self.pending_layer_ops.borrow(),
             changes,
@@ -6115,38 +6204,246 @@ impl SceneRenderer {
         }
     }
 
-    /// Dispatches a desktop primary-button click (`cursorDown` / `cursorClick`) to interactive
-    /// SceneScript handlers and immediately synchronizes any resulting cross-layer mutations.
+    /// The main button of the mouse is pressed at a point of the screen.
     pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_down(world);
-            self.collect_script_effects(&mut se);
+        // The same press can be noticed twice.
+        if self.cursor.borrow().pressed.is_some() {
+            return;
         }
+        self.follow_cursor(Some((norm_x, norm_y)));
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        let hits = self.click_targets_at(world);
+        self.cursor.borrow_mut().pressed = Some(hits.iter().map(|(target, _)| *target).collect());
+        self.set_cursor_button(true);
+        self.send_cursor_event(CursorEvent::Down, world, &hits);
     }
 
-    /// Dispatches a desktop primary-button release (`cursorUp`) to interactive SceneScript handlers.
+    /// The main button of the mouse is released at a point of the screen.
     pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_up(world);
-            self.collect_script_effects(&mut se);
+        let Some(pressed) = self.cursor.borrow_mut().pressed.take() else {
+            return;
+        };
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        let under = self.click_targets_at(world);
+        let mut clicked = under.clone();
+        clicked.retain(|(target, _)| pressed.contains(target));
+        // The layers where the button was pressed notice the release wherever it is.
+        let elsewhere = pressed
+            .iter()
+            .filter(|target| !clicked.iter().any(|(hit, _)| hit == *target))
+            .map(|&target| (target, self.point_in_target(target, world)));
+        let released: Vec<_> = under.into_iter().chain(elsewhere).collect();
+        self.set_cursor_button(false);
+        self.send_cursor_event(CursorEvent::Up, world, &released);
+        self.send_cursor_event(CursorEvent::Click, world, &clicked);
+        self.follow_cursor(Some((norm_x, norm_y)));
+    }
+
+    /// The main button of the mouse is released where the wallpaper is not told: no layer is clicked.
+    pub fn release_cursor(&self) {
+        let Some(pressed) = self.cursor.borrow_mut().pressed.take() else {
+            return;
+        };
+        let world = self.cursor.borrow().world;
+        let released: Vec<_> = pressed
+            .into_iter()
+            .map(|target| (target, self.point_in_target(target, world)))
+            .collect();
+        self.set_cursor_button(false);
+        self.send_cursor_event(CursorEvent::Up, world, &released);
+    }
+
+    /// The cursor moves to a point of the screen.
+    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
+        self.follow_cursor(Some((norm_x, norm_y)));
+        let world = self.cursor_world_pos(norm_x, norm_y);
+        self.cursor.borrow_mut().world = world;
+        let pressed = self.cursor.borrow().pressed.clone();
+        let hits = match pressed {
+            // Until the button is released, only the layers where it was pressed are told.
+            Some(pressed) => pressed
+                .into_iter()
+                .map(|target| (target, self.point_in_target(target, world)))
+                .collect(),
+            None => self.cursor_targets_at(world),
+        };
+        self.send_cursor_event(CursorEvent::Move, world, &hits);
+    }
+
+    /// Tells the layers that the cursor enters or leaves them. Call it in every frame, since layers
+    /// also move under a still cursor. `None` if it is not over the wallpaper.
+    pub fn follow_cursor(&self, point: Option<(f32, f32)>) {
+        if self.cursor_targets.is_empty() || self.cursor.borrow().pressed.is_some() {
+            return;
+        }
+        let world = point.map(|(x, y)| self.cursor_world_pos(x, y));
+        let hits = world.map_or_else(Vec::new, |world| self.cursor_targets_at(world));
+        let (left, entered, world) = {
+            let mut cursor = self.cursor.borrow_mut();
+            cursor.world = world.unwrap_or(cursor.world);
+            let over = hits.iter().map(|(target, _)| *target).collect();
+            let before = std::mem::replace(&mut cursor.over, over);
+            let mut entered = hits;
+            entered.retain(|(target, _)| !before.contains(target));
+            let left: Vec<_> = before
+                .into_iter()
+                .filter(|target| !cursor.over.contains(target))
+                .collect();
+            (left, entered, cursor.world)
+        };
+        let left: Vec<_> = left
+            .into_iter()
+            .map(|target| (target, self.point_in_target(target, world)))
+            .collect();
+        self.send_cursor_event(CursorEvent::Leave, world, &left);
+        self.send_cursor_event(CursorEvent::Enter, world, &entered);
+    }
+
+    /// Names of the layers at a point of the screen that listen to the cursor, from top to bottom.
+    #[must_use]
+    pub fn layers_under(&self, norm_x: f32, norm_y: f32) -> Vec<&str> {
+        let hits = self.cursor_targets_at(self.cursor_world_pos(norm_x, norm_y));
+        hits.into_iter()
+            .map(|(target, _)| self.nodes[self.cursor_targets[target].node].common().name)
+            .collect()
+    }
+
+    /// What the scripts share with each other, as JSON.
+    #[must_use]
+    pub fn shared_values(&self) -> serde_json::Map<String, Value> {
+        let engine = self.script_engine.as_ref();
+        engine.map_or_else(Default::default, |engine| {
+            engine.borrow_mut().shared_values()
+        })
+    }
+
+    /// Name of each layer, whether it is shown and where it is, from bottom to top.
+    #[must_use]
+    pub fn layer_places(&self) -> Vec<(String, bool, [f32; 3])> {
+        let layers = self.nodes.iter().map(SceneNode::common);
+        layers
+            .map(|layer| {
+                let place = (layer.visible.is_shown(), layer.origin.get());
+                (layer.name.to_string(), place.0, place.1)
+            })
+            .collect()
+    }
+
+    fn set_cursor_button(&self, down: bool) {
+        if let Some(engine) = &self.script_engine {
+            engine.borrow_mut().set_cursor_button(down);
         }
     }
 
-    /// Dispatches desktop cursor movement (`cursorMove`) to interactive SceneScript handlers.
-    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            if !se.has_cursor_handlers() {
-                return;
-            }
-            se.dispatch_cursor_move(world);
-            self.collect_script_effects(&mut se);
+    fn send_cursor_event(&self, event: CursorEvent, world: [f32; 3], hits: &[(usize, [f32; 2])]) {
+        let Some(engine) = self.script_engine.as_ref().filter(|_| !hits.is_empty()) else {
+            return;
+        };
+        let layer_of = |target: usize| self.nodes[self.cursor_targets[target].node].common().name;
+        let hits: Vec<CursorHit> = hits
+            .iter()
+            .map(|&(target, local)| CursorHit {
+                layer: layer_of(target).to_string(),
+                local,
+            })
+            .collect();
+        let mut engine = engine.borrow_mut();
+        engine.send_cursor_event(event, world, &hits);
+        self.collect_script_effects(&mut engine);
+    }
+
+    /// Like [`Self::cursor_targets_at`], down to the first layer that keeps clicks for itself.
+    fn click_targets_at(&self, world: [f32; 3]) -> Vec<(usize, [f32; 2])> {
+        let mut hits = self.cursor_targets_at(world);
+        let stops = |(target, _): &(usize, [f32; 2])| self.cursor_targets[*target].stops_clicks;
+        if let Some(last) = hits.iter().position(stops) {
+            hits.truncate(last + 1);
         }
+        hits
+    }
+
+    /// Targets of the cursor at a point of the scene, from top to bottom, and where that point is from
+    /// the top left corner of each. Hidden layers count: scenes use them as buttons, or show them when
+    /// the cursor enters.
+    fn cursor_targets_at(&self, world: [f32; 3]) -> Vec<(usize, [f32; 2])> {
+        (0..self.cursor_targets.len())
+            .rev()
+            .filter(|&target| self.cursor_targets[target].is_solid.get())
+            .filter_map(|target| {
+                let [x, y] = self.point_in_target(target, world);
+                let is_over =
+                    self.target_bounds(target)
+                        .is_none_or(|[left, right, bottom, top]| {
+                            (0.0..=right - left).contains(&x) && (0.0..=top - bottom).contains(&y)
+                        });
+                is_over.then_some((target, [x, y]))
+            })
+            .collect()
+    }
+
+    /// Left, right, bottom and top of a target of the cursor in its own units, if they are known.
+    fn target_bounds(&self, target: usize) -> Option<[f32; 4]> {
+        let target = &self.cursor_targets[target];
+        let bounds = target.bounds?;
+        Some(self.nodes[target.node].text().map_or(bounds, |text| {
+            let (left, right, bottom, top) = text.text_bounds();
+            [left, right, bottom, top]
+        }))
+    }
+
+    /// Where a point of the scene is from the top left corner of a target of the cursor.
+    fn point_in_target(&self, target: usize, [x, y, _]: [f32; 3]) -> [f32; 2] {
+        let outside = [f32::INFINITY; 2];
+        let node = &self.nodes[self.cursor_targets[target].node];
+        let Some(to_layer) = self.layer_matrix(node).invert() else {
+            return outside;
+        };
+        // A layer can be turned in space: this is where the line of sight crosses it.
+        let at = |z: f32| to_layer.transform([x, y, z]);
+        let (near, far) = (at(0.0), at(1.0));
+        let step = far[2] - near[2];
+        if step.abs() < 1e-6 {
+            return outside;
+        }
+        let distance = -near[2] / step;
+        let [local_x, local_y] =
+            [0, 1].map(|axis| near[axis] + (far[axis] - near[axis]) * distance);
+        let [left, _, _, top] = self.target_bounds(target).unwrap_or_default();
+        [local_x - left, top - local_y]
+    }
+
+    /// Where a layer is drawn in the scene.
+    fn layer_matrix(&self, node: &SceneNode) -> Mat4 {
+        if matches!(node, SceneNode::Image(layer) if layer.fullscreen) {
+            let [x, y] = self.view_center();
+            return Mat4::translate(x, y, 0.0);
+        }
+        let layer = node.common();
+        let (parent, depth, shift) = match node {
+            SceneNode::Image(l) => (
+                l.parent_transform.get(),
+                l.parallax_depth,
+                l.alignment_shift.get(),
+            ),
+            SceneNode::Text(l) => (l.parent_transform.get(), l.parallax_depth, [0.0; 2]),
+            SceneNode::Model3D(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+            SceneNode::Particle(l) => (l.parent_transform.get(), [0.0; 2], [0.0; 2]),
+            SceneNode::ScriptController(l) => {
+                (l.parent_transform.get(), l.parallax_depth, [0.0; 2])
+            }
+        };
+        let [parallax_x, parallax_y] = self.parallax_shift.get();
+        let ([x, y, z], [ax, ay, az]) = (layer.origin.get(), layer.angles.get());
+        // Flat layers can have no depth, which would leave nothing to invert.
+        let [sx, sy, sz] = layer.scale.get();
+        let sz = if sz == 0.0 { 1.0 } else { sz };
+        let steps = [
+            Mat4::translate(x + parallax_x * depth[0], y + parallax_y * depth[1], z),
+            Mat4::rotate_euler_xyz(ax, ay, az),
+            Mat4::scale(sx, sy, sz),
+            Mat4::translate(shift[0], shift[1], 0.0),
+        ];
+        steps.into_iter().fold(parent, Mat4::mul)
     }
 
     fn apply_layer_ops(&self, gpu: &GpuContext, ops: Vec<ScriptLayerOp>, time_sec: f32) {
@@ -6249,6 +6546,23 @@ impl SceneRenderer {
                     }
                 }
             }
+        }
+    }
+
+    /// Tells the scripts the size of the texts that have changed.
+    fn share_text_sizes(&self, se: &mut SceneScriptEngine) {
+        let mut changed = Vec::new();
+        for (node, shared) in self.text_sizes.borrow_mut().iter_mut() {
+            let node = &self.nodes[*node];
+            if let Some(size) = node.text().map(TextQuadRenderer::text_size)
+                && size != *shared
+            {
+                *shared = size;
+                changed.push((node.common().name, size));
+            }
+        }
+        if !changed.is_empty() {
+            se.set_layer_sizes(&changed);
         }
     }
 
@@ -6538,7 +6852,7 @@ impl SceneRenderer {
                 SceneNode::Model3D(m) => m.parent_transform.set(pt),
                 SceneNode::Text(t) => t.parent_transform.set(pt),
                 SceneNode::Particle(p) => p.parent_transform.set(pt),
-                SceneNode::ScriptController(_) => {}
+                SceneNode::ScriptController(c) => c.parent_transform.set(pt),
             }
         }
     }
@@ -6790,7 +7104,12 @@ impl SceneRenderer {
         for (layer, newer) in se.take_layer_mutations() {
             changes.entry(layer).or_default().update(newer);
         }
-        apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &changes);
+        apply_layer_mutations(
+            &self.nodes,
+            &mut self.dynamic_nodes.borrow_mut(),
+            &self.cursor_targets,
+            &changes,
+        );
     }
 
     /// Extracts all loaded `kind=Sound` audio specs once for handoff to `SceneSoundPlayer`.
@@ -6900,6 +7219,7 @@ impl SceneRenderer {
         } else {
             (0.0, 0.0)
         };
+        self.parallax_shift.set([parallax_dx, parallax_dy]);
 
         let mut persp_cam_frame = None;
         let (vp, eye_position) = match self.camera_mode {
@@ -7417,6 +7737,7 @@ impl SceneRenderer {
                 self.timeline_frames.replace(frames);
             }
             self.share_animated_values(&mut se);
+            self.share_text_sizes(&mut se);
             self.step_layer_scripts(gpu, &mut se, time_sec);
         }
         self.update_parent_transforms(time_sec, parallax_dx, parallax_dy);
@@ -9583,6 +9904,7 @@ fn keep_changes_of_new_layers(
 fn apply_layer_mutations(
     nodes: &[SceneNode],
     dynamic_nodes: &mut [DynamicSceneNode],
+    cursor_targets: &[CursorTarget],
     changes: &HashMap<String, ScriptLayerChanges>,
 ) {
     if changes.is_empty() {
@@ -9683,6 +10005,13 @@ fn apply_layer_mutations(
             }
         }
     }
+
+    for target in cursor_targets {
+        let changes = changes.get(nodes[target.node].common().name);
+        if let Some(is_solid) = changes.and_then(|c| c.solid) {
+            target.is_solid.set(is_solid);
+        }
+    }
 }
 
 fn ensure_script_engine<'a>(
@@ -9762,6 +10091,7 @@ fn ensure_script_engine<'a>(
                         text,
                         tex_frame: None,
                         alignment: obj.alignment.clone(),
+                        solid: obj.solid.unwrap_or(true),
                     };
                     let parent = obj.parent.and_then(|id| names.get(&id).copied());
                     se.register_layer_snapshot(&info, parent);
@@ -9813,7 +10143,12 @@ fn build_script_controller(
         let value = value.as_ref().and_then(|d| dynamic_to_vec3(d, user_props));
         value.unwrap_or([default; 3])
     };
-    let origin = vector(&obj.origin, 0.0);
+    let origin = match &obj.origin {
+        None if obj.image.is_some() => {
+            default_object_origin(obj, canvas_size.0 as f32, canvas_size.1 as f32)
+        }
+        origin => vector(origin, 0.0),
+    };
     let scale = vector(&obj.scale, 1.0);
     let angles = vector(&obj.angles, 0.0);
     let color = vector(&obj.color, 1.0);
@@ -9851,6 +10186,8 @@ fn build_script_controller(
     );
     SceneNode::ScriptController(Box::new(PreparedScriptController {
         name: obj.name.clone(),
+        parent_transform: Cell::new(Mat4::identity()),
+        parallax_depth: parallax_depth_of(obj),
         visible: Visibility::new(initial_visible),
         origin: Cell::new(origin),
         scale: Cell::new(scale),
@@ -9896,6 +10233,7 @@ fn compile_layer_scripts(
         text: initial_text.to_string(),
         tex_frame: None,
         alignment: obj.alignment.clone(),
+        ..Default::default()
     };
 
     if let Some((src, sp)) = obj.visible.as_ref().and_then(DynamicValue::script_binding)
@@ -13717,6 +14055,21 @@ fn resolve_layer_size(
 }
 
 /// Center of a quad placed by `alignment`, as a fraction of its size.
+/// Left, right, bottom and top of a layer in its own units, if the cursor can be over it.
+fn layer_bounds(node: &SceneNode, obj: &SceneObject, canvas: (u32, u32)) -> Option<[f32; 4]> {
+    let size = match (obj.kind(), node) {
+        (SceneObjectKind::ImageOrModel, SceneNode::Image(layer)) => layer.quad.0,
+        (SceneObjectKind::ImageOrModel | SceneObjectKind::Text, _) => obj
+            .size
+            .as_deref()
+            .and_then(parse_vec2_str)
+            .unwrap_or([canvas.0 as f32, canvas.1 as f32]),
+        _ => return None,
+    };
+    let (left, right, bottom, top) = aligned_bounds(size[0], size[1], obj.alignment.as_deref());
+    Some([left, right, bottom, top])
+}
+
 fn alignment_pivot(alignment: Option<&str>) -> [f32; 2] {
     let (x0, x1, y0, y1) = aligned_bounds(1.0, 1.0, alignment);
     [(x0 + x1) * 0.5, (y0 + y1) * 0.5]
@@ -13982,6 +14335,7 @@ fn compile_sound_volume_script(
         text: String::new(),
         tex_frame: None,
         alignment: None,
+        ..Default::default()
     };
     match se.compile_property(
         &format!("{}.volume", obj.name),
@@ -14030,6 +14384,16 @@ fn obj_can_be_shown(
     std::iter::once(obj)
         .chain(parents_of(obj, obj_by_id))
         .all(|obj| obj_is_visible(obj, user_props) || obj_can_become_visible(obj))
+}
+
+/// How much the parallax moves a layer. One that is attached to another only moves with it.
+fn parallax_depth_of(obj: &SceneObject) -> [f32; 2] {
+    let depth = obj.parallax_depth_camel.as_deref();
+    depth
+        .or(obj.parallax_depth.as_deref())
+        .filter(|_| obj.parent.is_none())
+        .and_then(parse_vec2_str)
+        .unwrap_or_default()
 }
 
 /// Default `origin` when `"origin"` is omitted in `scene.json`.
@@ -16830,6 +17194,140 @@ void main() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clicks_reach_the_layers_under_the_cursor() {
+        let gpu = headless_gpu();
+        let script = "const add = (what) => { shared.log += thisLayer.name + '.' + what + ' '; };
+            export function init() { shared.log = ''; }
+            export function cursorEnter() { add('enter'); }
+            export function cursorLeave() { add('leave'); }
+            export function cursorDown() { add('down'); }
+            export function cursorMove() { add('move'); }
+            export function cursorUp() { add('up'); }
+            export function cursorClick(event) { add('click at ' + event.localPosition.x); }";
+        let listen = serde_json::json!({ "script": script, "value": "1 1 1" });
+        let layer = |name: &str, origin: &str, size: &str| {
+            serde_json::json!({
+                "name": name, "origin": origin, "size": size, "image": "models/bg.json",
+                "color": listen,
+            })
+        };
+        let mut back = layer("Back", "32 32 0", "64 64");
+        back["id"] = 1.into();
+        // Twice as big and turned a quarter: it covers from (36, 24) to (44, 56).
+        let mut holder = layer("Holder", "40 40 0", "0 0");
+        holder["id"] = 2.into();
+        holder["scale"] = "2 2 1".into();
+        holder["angles"] = "0 0 1.5707963".into();
+        holder["color"] = "1 1 1".into();
+        let mut button = layer("Button", "0 0 0", "16 4");
+        button["parent"] = 2.into();
+        button["visible"] = false.into();
+        let mut guard = layer("Guard", "8 32 0", "16 64");
+        guard["disablepropagation"] = true.into();
+        guard["color"] = "1 1 1".into();
+        let mut off = layer("Off", "32 32 0", "64 64");
+        off["solid"] = false.into();
+        let scene = serde_json::json!({
+            "general": { "orthogonalprojection": { "width": 64, "height": 64 } },
+            "objects": [back, holder, button, guard, off],
+        });
+        let renderer = load_test_scene(
+            &gpu,
+            &[
+                ("scene.json", scene.to_string().as_bytes()),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test"}]}"#,
+                ),
+            ],
+        );
+        renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let mut seen = 0;
+        let mut log = || {
+            let log = renderer.shared_values()["log"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let new = log[seen..].trim().to_string();
+            seen = log.len();
+            new
+        };
+        let (on_button, beside, on_guard) = ((0.6, 0.2), (0.8, 0.2), (0.1, 0.5));
+        renderer.dispatch_cursor_move(on_button.0, on_button.1);
+        assert_eq!(log(), "Button.enter Back.enter Button.move Back.move");
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        // The same press, noticed again.
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        assert_eq!(log(), "Button.down Back.down");
+        renderer.dispatch_cursor_up(on_button.0, on_button.1);
+        let released = log();
+        let at = released
+            .strip_prefix("Button.up Back.up Button.click at ")
+            .unwrap();
+        let (across, rest) = at.split_once(' ').unwrap();
+        assert!((across.parse::<f32>().unwrap() - 13.6).abs() < 0.01, "{at}");
+        assert!(rest.starts_with("Back.click at 38.4"), "{at}");
+
+        // Pressed on the button and released beside it: only the background is clicked.
+        renderer.dispatch_cursor_down(on_button.0, on_button.1);
+        log();
+        renderer.dispatch_cursor_move(beside.0, beside.1);
+        assert_eq!(log(), "Button.move Back.move");
+        renderer.dispatch_cursor_up(beside.0, beside.1);
+        let released = log();
+        assert!(
+            released.starts_with("Back.up Button.up Back.click"),
+            "{released}"
+        );
+        assert!(released.ends_with("Button.leave"), "{released}");
+
+        // Nothing below the guard is clicked, but the cursor is still over it.
+        renderer.dispatch_cursor_down(on_guard.0, on_guard.1);
+        renderer.release_cursor();
+        assert_eq!(log(), "");
+        renderer.follow_cursor(None);
+        assert_eq!(log(), "Back.leave");
+        assert_eq!(renderer.layers_under(0.6, 0.9), ["Back"]);
+    }
+
+    #[test]
+    fn scripts_know_the_size_of_the_text_that_is_shown() {
+        // A media player draws a box as wide as the title of the song.
+        let gpu = headless_gpu();
+        let scene = br#"{
+            "general": { "orthogonalprojection": { "width": 400, "height": 64 } },
+            "objects": [
+                { "name": "Title", "origin": "200 32 0", "size": "300 20", "pointsize": 6,
+                  "font": "systemfont_arial", "text": { "value": "Song",
+                    "script": "export function update() { return engine.runtime < 1 ? 'iiii' : 'iiiiiiiiiiii'; }" } },
+                { "name": "Box", "image": "models/bg.json", "origin": "200 32 0", "size": "10 10", "scale": {
+                    "script": "export function update() { shared.width = thisScene.getLayer('Title').size.x; }",
+                    "value": "1 1 1" } }
+            ]
+        }"#;
+        let files: [(&str, &[u8]); 3] = [
+            ("scene.json", scene),
+            ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+            (
+                "materials/bg.json",
+                br#"{"passes":[{"shader":"fallback_test"}]}"#,
+            ),
+        ];
+        let renderer = load_test_scene(&gpu, &files);
+        let width_at = |time: f32| {
+            renderer.render_to_rgba(&gpu, 400, 64, time, None).unwrap();
+            renderer.shared_values()["width"].as_f64().unwrap()
+        };
+        width_at(0.0);
+        let short = width_at(0.1);
+        width_at(2.0);
+        let long = width_at(2.1);
+        assert!((10.0..60.0).contains(&short), "{short}");
+        assert!((2.8..3.2).contains(&(long / short)), "{short} {long}");
     }
 
     #[test]
