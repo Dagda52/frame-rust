@@ -38,6 +38,38 @@ linux/packaging/build-deb.sh
 GNOME integration tests run in a private headless GNOME Shell. See the header of
 `linux/scripts/headless-gnome.sh`. Do not run those tests against your own desktop session.
 
+## Manager and session lifecycle
+
+With Sway, `swaymsg`, D-Bus and `jq` installed, run:
+
+```sh
+linux/scripts/test-wayland-manager.sh
+```
+
+This starts a headless Sway compositor, a private D-Bus without service activation
+and temporary XDG directories. It checks minimized startup with a saved scene,
+single-instance activation, close-to-tray and reopening without a tray host,
+early worker failure recovery (including a new Wayland buffer), and worker
+termination after a manager crash. It can run alongside a normal desktop session.
+
+The private D-Bus and audio checks also exercise lock state, power state, MPRIS
+and PipeWire without changing the active session:
+
+```sh
+cargo test --locked -p frame-audio --test private_pulse -- --ignored --nocapture
+cargo test --locked -p frame-ui --lib hotkeys::tests
+```
+
+Verify the following on Hyprland with a real session when available.
+
+| Action | Expected behavior |
+| --- | --- |
+| Enable start at login, log out and back in | A single minimized manager restores saved wallpapers |
+| Lock and unlock; suspend and resume | Wallpaper follows the selected pause policies and resumes when allowed |
+| Enable global shortcuts and accept the portal request | The configured actions work; disabling shortcuts releases the session |
+| Decline the portal request and reopen the manager | Shortcuts remain disabled until explicitly enabled again |
+| Quit from a visible system tray | Manager and wallpaper workers exit cleanly |
+
 ## Native Hyprland regression checks
 
 Run from an active Hyprland session after building the new branch. The smoke script requires

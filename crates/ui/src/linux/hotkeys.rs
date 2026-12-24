@@ -15,6 +15,8 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const PORTAL_SESSION: &str = "org.freedesktop.portal.Session";
 const SESSION_TOKEN: &str = "frame_rust";
 
 static LOGGED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -148,14 +150,22 @@ fn serve(session: &Mutex<Session>, queue: &Queue) -> zbus::Result<()> {
         &(crate::window::APP_ID, options),
     );
     // A plain call, which the method timeout covers; a caching proxy would not be.
-    connection.call_method(
-        Some(PORTAL),
-        PATH,
-        Some("org.freedesktop.DBus.Properties"),
-        "Get",
-        &(SHORTCUTS, "version"),
-    )?;
-    run_session(&connection, session, queue)
+    let result = connection
+        .call_method(
+            Some(PORTAL),
+            PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SHORTCUTS, "version"),
+        )
+        .and_then(|_| run_session(&connection, session, queue));
+    let _ = session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .connection
+        .take();
+    let _ = connection.close();
+    result
 }
 
 fn signals(connection: &Connection) -> zbus::Result<MessageIterator> {
@@ -171,11 +181,21 @@ fn signals(connection: &Connection) -> zbus::Result<MessageIterator> {
 fn response(
     stream: &mut MessageIterator,
     path: &str,
+    session: Option<&str>,
 ) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
     for message in stream {
         let message = message?;
         let header = message.header();
-        if header.member().is_some_and(|m| m == "Response")
+        if header.interface().is_some_and(|i| i == PORTAL_SESSION)
+            && header.member().is_some_and(|m| m == "Closed")
+            && header.path().is_some_and(|p| Some(p.as_str()) == session)
+        {
+            return Err(zbus::Error::Failure(
+                "portal session closed before response".into(),
+            ));
+        }
+        if header.interface().is_some_and(|i| i == REQUEST)
+            && header.member().is_some_and(|m| m == "Response")
             && header.path().is_some_and(|p| p.as_str() == path)
         {
             return message.body().deserialize();
@@ -206,7 +226,7 @@ fn run_session(
         "CreateSession",
         &(options,),
     )?;
-    let (code, created) = response(&mut stream, &request_path(&unique, "frame_create"))?;
+    let (code, created) = response(&mut stream, &request_path(&unique, "frame_create"), None)?;
     if code != 0 {
         return Err(zbus::Error::Failure(format!(
             "portal request refused ({code})"
@@ -237,7 +257,11 @@ fn run_session(
         &(&session, shortcuts, "", bind),
     )?;
     // GNOME 50 answers Cancel with 2 ("ended in some other way"), not with 1 ("cancelled").
-    let (code, _) = response(&mut stream, &request_path(&unique, "frame_bind"))?;
+    let (code, _) = response(
+        &mut stream,
+        &request_path(&unique, "frame_bind"),
+        Some(session.as_str()),
+    )?;
     if code != 0 {
         tracing::info!("global shortcuts were declined ({code})");
         shared
@@ -250,7 +274,18 @@ fn run_session(
 
     for message in stream {
         let message = message?;
-        if message.header().member().is_none_or(|m| m != "Activated") {
+        let header = message.header();
+        if header.interface().is_some_and(|i| i == PORTAL_SESSION)
+            && header.member().is_some_and(|m| m == "Closed")
+            && header
+                .path()
+                .is_some_and(|p| p.as_str() == session.as_str())
+        {
+            return Ok(());
+        }
+        if header.interface().is_none_or(|i| i != SHORTCUTS)
+            || header.member().is_none_or(|m| m != "Activated")
+        {
             continue;
         }
         let (handle, id, _time, _options): (
@@ -275,6 +310,10 @@ fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use zbus::blocking::connection::Builder;
 
     #[test]
     fn a_refusal_is_reported_once() {
@@ -288,7 +327,174 @@ mod tests {
         assert!(!hotkeys.take_refusal());
     }
 
-    // Registering is not tested here: it would open a dialog on a live desktop.
+    struct PrivateBus(Child, String);
+
+    impl PrivateBus {
+        fn start() -> Self {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("private D-Bus daemon");
+            let mut address = String::new();
+            BufReader::new(child.stdout.take().expect("bus stdout"))
+                .read_line(&mut address)
+                .expect("bus address");
+            Self(child, address.trim().to_owned())
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct MockShortcuts {
+        refuse: bool,
+    }
+
+    const MOCK_SESSION: &str = "/org/freedesktop/portal/desktop/session/mock/frame_rust";
+
+    #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+    impl MockShortcuts {
+        async fn create_session(
+            &self,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let request = request_path(header.sender().unwrap().as_str(), token);
+            let results = HashMap::from([("session_handle", Value::from(MOCK_SESSION))]);
+            connection
+                .emit_signal(
+                    None::<&str>,
+                    request.as_str(),
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    &(0u32, results),
+                )
+                .await
+                .unwrap();
+            OwnedObjectPath::try_from(request).unwrap()
+        }
+
+        async fn bind_shortcuts(
+            &self,
+            session: OwnedObjectPath,
+            shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
+            _parent_window: String,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(session.as_str(), MOCK_SESSION);
+            assert_eq!(
+                shortcuts
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>(),
+                ["toggle-pause", "toggle-mute", "next-wallpaper"]
+            );
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let request = request_path(header.sender().unwrap().as_str(), token);
+            let details = HashMap::<String, OwnedValue>::new();
+            connection
+                .emit_signal(
+                    None::<&str>,
+                    request.as_str(),
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    &(u32::from(self.refuse), &details),
+                )
+                .await
+                .unwrap();
+            if !self.refuse {
+                for id in ["toggle-pause", "unknown", "toggle-mute", "next-wallpaper"] {
+                    connection
+                        .emit_signal(
+                            None::<&str>,
+                            PATH,
+                            SHORTCUTS,
+                            "Activated",
+                            &(&session, id, 0u64, &details),
+                        )
+                        .await
+                        .unwrap();
+                }
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        MOCK_SESSION,
+                        "org.freedesktop.portal.Session",
+                        "Closed",
+                        &(&details,),
+                    )
+                    .await
+                    .unwrap();
+            }
+            OwnedObjectPath::try_from(request).unwrap()
+        }
+    }
+
+    fn exercise_portal(refuse: bool) -> (zbus::Result<()>, Vec<HotkeyAction>, bool) {
+        let bus = PrivateBus::start();
+        let _portal = Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(PORTAL)
+            .unwrap()
+            .serve_at(PATH, MockShortcuts { refuse })
+            .unwrap()
+            .build()
+            .unwrap();
+        let client = Builder::address(bus.1.as_str()).unwrap().build().unwrap();
+        let queue = Queue::default();
+        let shared = Arc::new(Mutex::new(Session::default()));
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn({
+            let client = client.clone();
+            let queue = Arc::clone(&queue);
+            let shared = Arc::clone(&shared);
+            move || tx.send(run_session(&client, &shared, &queue)).unwrap()
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        let _ = client.close();
+        worker.join().unwrap();
+        let actions = queue.lock().unwrap().drain(..).collect();
+        let refused = shared.lock().unwrap().refused;
+        (
+            result.expect("shortcut session did not finish"),
+            actions,
+            refused,
+        )
+    }
+
+    #[test]
+    fn refused_bind_exits_without_actions() {
+        let (result, actions, refused) = exercise_portal(true);
+        result.unwrap();
+        assert!(refused);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn dispatches_known_shortcuts_and_exits_when_session_is_closed() {
+        let (result, actions, refused) = exercise_portal(false);
+        result.unwrap();
+        assert!(!refused);
+        assert_eq!(
+            actions,
+            [
+                HotkeyAction::TogglePause,
+                HotkeyAction::ToggleMute,
+                HotkeyAction::NextWallpaper
+            ]
+        );
+    }
+
+    // The actual registration tests use a private bus and do not open desktop dialogs.
     #[test]
     fn maps_ids_and_derives_request_paths() {
         assert_eq!(action_for("toggle-mute"), Some(HotkeyAction::ToggleMute));
