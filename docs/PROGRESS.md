@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-24)** — `#148` (Defender `Wacatac.B!ml` on the 3.1.0 portable zip, 0 detections on VirusTotal): both programs now carry version details; `frame-tools.exe` had none. The builds are still unsigned.
 - **Unreleased (`main`, 2026-12-24)** — `#145`: layers whose parallax depth is bound to an option are no longer dropped, scales bound to a slider apply, and a scripted camera object is placed by its script before the frame is drawn.
 - **Unreleased (`main`, 2026-12-24)** — `#140`: a composition layer that holds its children now passes its perspective on to them (an approximation: there is no buffer of its own), and trail particles are scaled with their object, so rain on glass is fine drops again.
 - **Unreleased (`main`, 2026-12-24)** — merged `#129`, `#131` and the script stack `#133`–`#142`. YouTube streams that cannot play now say so (an old yt-dlp was the cause here: its links are cut off after a few MB) and the tab warns when yt-dlp is older than 90 days. New: picture position for Cover (discussion `#139`) and library folders (`#132`).
