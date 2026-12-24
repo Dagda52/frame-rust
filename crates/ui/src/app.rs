@@ -977,9 +977,9 @@ impl UiApp {
                     HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
                     HotkeyAction::ToggleMute => self.handle_tray(TrayCommand::ToggleMute),
                     HotkeyAction::NextWallpaper => self.handle_tray(TrayCommand::NextWallpaper),
-                    // Loading the wallpaper again starts it from the beginning (#94).
+                    // The worker rewinds its own player, so nothing on screen blinks (#94).
                     #[cfg(windows)]
-                    HotkeyAction::Replay => self.handle_tray(TrayCommand::Reload),
+                    HotkeyAction::Replay => self.supervisor.replay(),
                 }
             }
             // A no to the desktop's shortcut question turns the setting off, which keeps the answer.

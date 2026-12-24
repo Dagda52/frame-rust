@@ -800,6 +800,12 @@ impl VideoPlayer {
             .set_property_string("loop-file", if looping { "inf" } else { "no" })
     }
 
+    /// Goes back to the first picture and plays, in the same window.
+    pub fn rewind(&mut self) -> Result<()> {
+        self.handle.command(&["seek", "0", "absolute"])?;
+        self.set_paused(false)
+    }
+
     /// Returns whether playback is currently paused.
     #[must_use]
     pub const fn is_paused(&self) -> bool {

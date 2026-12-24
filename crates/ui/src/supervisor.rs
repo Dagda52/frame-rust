@@ -893,6 +893,17 @@ impl WallpaperSupervisor {
         self.reload_matching(|_| true, settings)
     }
 
+    /// Asks the running video workers to play from the start. Those without a play limit, and
+    /// other kinds of wallpaper, do not listen.
+    #[cfg(windows)]
+    pub fn replay(&self) {
+        for child in self.workers.values().filter_map(|slot| slot.child.as_ref()) {
+            frame_desktop_host::signal_named_event(&frame_desktop_host::replay_event_name(
+                child.id(),
+            ));
+        }
+    }
+
     /// Restarts only active workers whose wallpaper path matches `predicate`.
     pub fn reload_matching<F>(&mut self, predicate: F, settings: &AppSettings) -> Result<(), String>
     where
