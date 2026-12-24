@@ -258,6 +258,16 @@ pub struct VideoPlayer {
     /// The factor of the scaler now in the filter chain.
     #[cfg(windows)]
     shrunk_by: Cell<Option<f64>>,
+    /// The largest size of a composed picture; `None` when drawing into a window.
+    #[cfg(windows)]
+    composition: Option<(u32, u32)>,
+    /// The size the composed picture has now.
+    #[cfg(windows)]
+    picture: Cell<Option<(u32, u32)>>,
+    /// Whether the compositor may enlarge the picture: it does so like the `Fast` tier, and a
+    /// stream may change its size while it plays.
+    #[cfg(windows)]
+    compositor_enlarges: bool,
 }
 
 /// A video is shrunk only if it is at least this much larger than the display needs.
@@ -285,6 +295,30 @@ pub fn shrink_factor(video: (u32, u32), display: (u32, u32), mode: VideoScaleMod
     };
     // Rounded up, so that the scaler's truncation never leaves a row or column short.
     (factor <= SHRINK_AT).then(|| (factor * 1e6).ceil() / 1e6)
+}
+
+/// The size to draw a `video` at when the picture is composed for a `display`: shaped like the
+/// display, but no larger than the video has pixels for. Enlarging is left to the compositor,
+/// which draws the picture onto every display anyway (#85).
+#[must_use]
+pub fn picture_size(video: (u32, u32), display: (u32, u32), mode: VideoScaleMode) -> (u32, u32) {
+    if video.0 == 0 || video.1 == 0 {
+        return display;
+    }
+    let across = f64::from(display.0) / f64::from(video.0);
+    let down = f64::from(display.1) / f64::from(video.1);
+    let enlarged = match mode {
+        VideoScaleMode::Fill => across.max(down),
+        // Stretched unevenly, the side enlarged least decides, so that no detail is lost.
+        VideoScaleMode::Fit | VideoScaleMode::Stretch => across.min(down),
+        // Shown pixel for pixel.
+        VideoScaleMode::Center => return display,
+    };
+    if enlarged <= 1.0 {
+        return display;
+    }
+    let side = |pixels: u32| ((f64::from(pixels) / enlarged).round() as u32).max(1);
+    (side(display.0), side(display.1))
 }
 
 impl VideoPlayer {
@@ -568,6 +602,10 @@ impl VideoPlayer {
             flipped: config.flip_x || config.flip_y,
             display: Cell::new(None),
             shrunk_by: Cell::new(None),
+            composition: config.composition_size,
+            picture: Cell::new(config.composition_size),
+            compositor_enlarges: config.scaling_quality == VideoScalingQuality::Fast
+                && !config.stream_mode,
         })
     }
 
@@ -628,10 +666,39 @@ impl VideoPlayer {
         if factor != self.shrunk_by.get() {
             self.set_shrink(factor);
         }
+        self.size_picture();
     }
 
-    /// The size of the file's video, if the scaler is worth putting in: a codec the GPU
-    /// decodes, upright, with square pixels, and not mirrored. The pixel format is not known
+    /// Draws a composed picture no larger than the video, before mpv creates its swapchain.
+    #[cfg(windows)]
+    fn size_picture(&self) {
+        let Some(largest) = self.composition else {
+            return;
+        };
+        let (width, height) = self
+            .compositor_enlarges
+            .then(|| self.video_of_the_file())
+            .flatten()
+            .map_or(largest, |video| {
+                picture_size(video, largest, self.scale_mode)
+            });
+        if self.picture.get() == Some((width, height)) {
+            return;
+        }
+        match self
+            .handle
+            .set_property_string("d3d11-composition-size", &format!("{width}x{height}"))
+        {
+            Ok(()) => {
+                self.picture.set(Some((width, height)));
+                eprintln!("composed picture: {width}x{height}");
+            }
+            Err(err) => eprintln!("could not size the composed picture: {err}"),
+        }
+    }
+
+    /// The size of the file's video, if its size on the display can be told from it: a codec the
+    /// GPU decodes, upright, with square pixels, and not mirrored. The pixel format is not known
     /// yet; [`Self::decoded_picture_suits_the_scaler`] looks at it later.
     #[cfg(windows)]
     fn video_of_the_file(&self) -> Option<(u32, u32)> {
@@ -870,6 +937,14 @@ impl VideoPlayer {
             .map(|ptr| ptr as isize)
     }
 
+    /// The size of a composing player's picture, which [`Self::display_swapchain`] holds: at most
+    /// `composition_size`, smaller for a video with fewer pixels.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn composed_size(&self) -> Option<(u32, u32)> {
+        self.picture.get()
+    }
+
     /// Position in the file in seconds (`time-pos`), `None` before the first frame.
     #[must_use]
     pub fn position_secs(&self) -> Option<f64> {
@@ -960,6 +1035,24 @@ mod tests {
             None
         );
         assert_eq!(shrink_factor((0, 0), (1920, 1080), fill), None);
+    }
+
+    #[test]
+    fn a_composed_picture_is_shaped_like_the_display_and_no_larger_than_the_video() {
+        use VideoScaleMode::{Center, Fill, Fit, Stretch};
+        let display = (2560, 1440);
+        assert_eq!(picture_size((1920, 1080), display, Fill), (1920, 1080));
+        assert_eq!(picture_size((1280, 720), display, Fit), (1280, 720));
+        // Cut at the sides, or with bars above and below: one video pixel stays one pixel.
+        assert_eq!(picture_size((2560, 1080), display, Fill), (1920, 1080));
+        assert_eq!(picture_size((1920, 800), display, Fit), (1920, 1080));
+        // Only the height is enlarged, so the width keeps every pixel.
+        assert_eq!(picture_size((2560, 1080), display, Stretch), display);
+        // Large enough already, shown pixel for pixel, or not known.
+        assert_eq!(picture_size((2560, 1440), display, Fill), display);
+        assert_eq!(picture_size((3840, 2160), display, Fill), display);
+        assert_eq!(picture_size((1280, 720), display, Center), display);
+        assert_eq!(picture_size((0, 0), display, Fill), display);
     }
 
     #[test]
