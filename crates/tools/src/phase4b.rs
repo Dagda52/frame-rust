@@ -30,6 +30,8 @@ use frame_desktop_host::{
 };
 #[cfg(any(windows, target_os = "linux"))]
 use frame_render::ScriptSoundOp;
+#[cfg(windows)]
+use frame_render::still_frame::{Picture, StillFrame};
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
     SceneAssetSource, SceneRenderer, compare_png_files,
@@ -451,6 +453,11 @@ pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// How often a paused wallpaper looks whether it can be seen again. Only measured on Windows, where
+/// 100 ms costs 0.5% of one core.
+#[cfg(any(windows, target_os = "linux"))]
+const RESUME_POLL_MS: u32 = if cfg!(windows) { 100 } else { 500 };
+
 #[cfg(any(windows, target_os = "linux"))]
 struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
@@ -468,6 +475,7 @@ impl SceneRenderBundle {
         we_assets: Option<&Path>,
         preset_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        let started = Instant::now();
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
             .windows()
@@ -510,6 +518,7 @@ impl SceneRenderBundle {
                 .map_err(|e| e.to_string())?;
             (gpu, ms)
         };
+        let _awake = gpu.keep_awake();
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
 
@@ -574,6 +583,7 @@ impl SceneRenderBundle {
         drop(assets);
         renderer.run_script_gc();
         trim_process_working_set();
+        println!("Scene loaded in {} ms", started.elapsed().as_millis());
 
         Ok(Self {
             surfaces,
@@ -627,6 +637,107 @@ impl SceneRenderBundle {
             }
         }
         Ok(())
+    }
+}
+
+/// The last picture of each window, on screen while the scene is not loaded ("Create wallpaper
+/// cache"). The copy on disk is for when the wallpaper starts.
+#[cfg(windows)]
+struct LastFrames {
+    /// `None` when the setting is off.
+    dir: Option<PathBuf>,
+    /// By monitor, with the frames the scene has drawn under it since it came back.
+    shown: HashMap<String, (StillFrame, u8)>,
+    saved_at: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl LastFrames {
+    /// The copy on disk is not written more often than this, to spare the drive.
+    const SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+    /// By then the first frame of the scene is on screen, not only on its way.
+    const FRAMES_UNDER: u8 = 3;
+
+    fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            shown: HashMap::new(),
+            saved_at: None,
+        }
+    }
+
+    fn show_saved(&mut self, host: &DesktopHost) {
+        let Some(dir) = self.dir.clone() else { return };
+        for win in host.windows() {
+            let bounds = win.monitor().bounds;
+            if let Some(picture) = Picture::load(&dir, bounds.width(), bounds.height()) {
+                self.show(&win.monitor().device_name, win.hwnd_isize(), &picture);
+            }
+        }
+    }
+
+    /// Leaves in each window what the scene shows now.
+    fn keep(&mut self, host: &DesktopHost, bundle: &SceneRenderBundle, time_sec: f32) {
+        let Some(dir) = self.dir.clone() else { return };
+        let started = Instant::now();
+        let save = self
+            .saved_at
+            .is_none_or(|at| at.elapsed() >= Self::SAVE_INTERVAL);
+        let mut written = 0;
+        for win in host.windows() {
+            let monitor = win.monitor();
+            let cursor = host
+                .last_cursor()
+                .filter(|c| c.monitor_device == monitor.device_name)
+                .map(|c| c.normalized_xy);
+            let (w, h) = (monitor.bounds.width(), monitor.bounds.height());
+            let captured = bundle
+                .renderer
+                .capture_frame(&bundle.gpu, w, h, time_sec, cursor);
+            match captured {
+                Ok(picture) => {
+                    self.show(&monitor.device_name, win.hwnd_isize(), &picture);
+                    if save {
+                        match picture.save(&dir) {
+                            Ok(bytes) => written += bytes,
+                            Err(err) => eprintln!("Could not save the last frame: {err}"),
+                        }
+                        self.saved_at = Some(started);
+                    }
+                }
+                Err(err) => eprintln!("Could not keep the last frame: {err}"),
+            }
+        }
+        println!(
+            "Last frame kept in {} ms, {} KB written",
+            started.elapsed().as_millis(),
+            written.div_ceil(1024)
+        );
+    }
+
+    fn show(&mut self, device: &str, hwnd: isize, picture: &Picture) {
+        // A window has room for one.
+        self.shown.remove(device);
+        match StillFrame::show(hwnd, picture) {
+            Ok(still) => {
+                self.shown.insert(device.to_string(), (still, 0));
+            }
+            Err(err) => eprintln!("Could not show the last frame: {err}"),
+        }
+    }
+
+    /// The scene has drawn a frame on `device`. `last` when it will not draw more.
+    fn painted(&mut self, device: &str, last: bool) {
+        if let Some((_, frames)) = self.shown.get_mut(device) {
+            *frames += 1;
+            if last || *frames >= Self::FRAMES_UNDER {
+                self.shown.remove(device);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.shown.clear();
     }
 }
 
@@ -714,6 +825,22 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         },
         allow_software_fallback: true,
     };
+    #[cfg(windows)]
+    let mut last_frames = {
+        let dir = saved_settings
+            .uses_wallpaper_cache()
+            .then(|| {
+                frame_scene::wallpaper_cache::dir_for(preset_dir.as_deref().unwrap_or(&scene_path))
+            })
+            .flatten();
+        let composed = dx12_presentation == Dx12PresentationMode::DirectCompositionVisual;
+        LastFrames::new(dir.filter(|_| composed && backend == GraphicsBackendPreference::Dx12))
+    };
+    // Without a wallpaper to replace, the window is in view from the start.
+    #[cfg(windows)]
+    if ready_event.is_none() {
+        last_frames.show_saved(&host);
+    }
     let mut bundle = SceneRenderBundle::build(
         &host,
         gpu_cfg,
@@ -939,7 +1066,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
 
             let now = Instant::now();
-            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            // Coming back is what someone is waiting for.
+            let check_pause = (cfg!(windows) && was_all_paused)
+                || last_pause_check.elapsed() >= pause_poll_interval;
             if check_pause {
                 last_pause_check = now;
             }
@@ -966,6 +1095,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     bundle_opt = Some(rebuilt);
                     media_rev = 0;
                 }
+                #[cfg(windows)]
+                last_frames.clear();
                 static_frame_painted = false;
                 unpainted = crate::unpainted_monitors(&host);
             }
@@ -1050,6 +1181,10 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     println!(
                         "Free-memory pause mode: unloading scene GPU resources after 2s pause..."
                     );
+                    #[cfg(windows)]
+                    if let Some(ref b) = bundle_opt {
+                        last_frames.keep(&host, b, sim_time_sec);
+                    }
                     bundle_opt = None;
                     static_frame_painted = false;
                     trim_process_working_set();
@@ -1059,7 +1194,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
                 last_sim_tick = None;
                 paused_ticks += 1;
-                host.wait_for_events(500);
+                host.wait_for_events(RESUME_POLL_MS);
                 next_frame = Instant::now();
                 continue;
             }
@@ -1257,6 +1392,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     Ok(()) => {
                         any_rendered = true;
                         unpainted.remove(dev);
+                        #[cfg(windows)]
+                        last_frames.painted(dev, bundle.renderer.is_strictly_static());
                     }
                     Err(err) => {
                         all_rendered = false;
@@ -1324,6 +1461,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         audio.stop();
     }
     // Explicit teardown ordering: drop tray & wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
+    #[cfg(windows)]
+    last_frames.clear();
     drop(tray);
     drop(bundle_opt);
     drop(host);

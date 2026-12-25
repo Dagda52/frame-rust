@@ -20,6 +20,9 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -663,8 +666,10 @@ fn other_audio_thread_main(
         return;
     };
 
+    let own_name = process_exe_name(current_pid);
     while !stop.load(Ordering::Acquire) {
-        let active = poll_other_audio_sessions(current_pid, ignored).unwrap_or(false);
+        let active =
+            poll_other_audio_sessions(current_pid, ignored, own_name.as_deref()).unwrap_or(false);
         other_playing.store(active, Ordering::Release);
         wait_for_wake(&wake, Duration::from_millis(750));
     }
@@ -691,11 +696,67 @@ fn process_exe_name(pid: u32) -> Option<String> {
     path.rsplit('\\').next().map(ToString::to_string)
 }
 
+/// Every running process as `(id, parent id, executable name)`.
+fn running_processes() -> Vec<(u32, u32, String)> {
+    let mut processes = Vec::new();
+    // SAFETY: the snapshot handle is owned and closed on drop.
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return processes;
+    };
+    // SAFETY: `snapshot` is a fresh handle that nothing else closes.
+    let snapshot = unsafe { Owned::new(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    // SAFETY: `entry` carries its size and is writable for the whole walk.
+    let mut more = unsafe { Process32FirstW(*snapshot, &mut entry) }.is_ok();
+    while more {
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        processes.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            String::from_utf16_lossy(&entry.szExeFile[..length]),
+        ));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(*snapshot, &mut entry) }.is_ok();
+    }
+    processes
+}
+
+/// Whether one of the processes that started `pid` runs `name`. A web wallpaper's sound comes from
+/// the WebView2 processes its worker started, not from the worker itself (#157).
+fn was_started_by(pid: u32, name: &str, processes: &[(u32, u32, String)]) -> bool {
+    let mut child = pid;
+    // A browser is a few processes deep; the bound also ends a loop made by reused ids.
+    for _ in 0..8 {
+        let Some(&(_, parent, _)) = processes.iter().find(|(id, _, _)| *id == child) else {
+            return false;
+        };
+        if processes
+            .iter()
+            .any(|(id, _, exe)| *id == parent && exe.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
 fn is_ignored_exe(exe: &str, ignored: &[String]) -> bool {
     ignored.iter().any(|name| name.eq_ignore_ascii_case(exe))
 }
 
-fn poll_other_audio_sessions(current_pid: u32, ignored: &[String]) -> Result<bool, String> {
+fn poll_other_audio_sessions(
+    current_pid: u32,
+    ignored: &[String],
+    own_name: Option<&str>,
+) -> Result<bool, String> {
     // SAFETY: COM is initialized in MTA on this worker thread via `ComApartmentGuard`.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -746,7 +807,9 @@ fn poll_other_audio_sessions(current_pid: u32, ignored: &[String]) -> Result<boo
                 continue;
             }
         }
-        if !process_exe_name(pid).is_some_and(|exe| is_ignored_exe(&exe, ignored)) {
+        if !process_exe_name(pid).is_some_and(|exe| is_ignored_exe(&exe, ignored))
+            && !own_name.is_some_and(|name| was_started_by(pid, name, &running_processes()))
+        {
             return Ok(true);
         }
     }
@@ -765,6 +828,29 @@ mod tests {
         assert!(snap.peak.is_finite());
         assert!(snap.peak >= 0.0);
         cap.stop();
+    }
+
+    #[test]
+    fn sound_from_a_workers_own_browser_is_not_another_app() {
+        let processes = [
+            (10, 1, "frame-rust.exe".to_string()),
+            (20, 10, "frame-tools.exe".to_string()),
+            (30, 20, "msedgewebview2.exe".to_string()),
+            (31, 30, "msedgewebview2.exe".to_string()),
+            (40, 1, "msedgewebview2.exe".to_string()),
+        ];
+        assert!(was_started_by(31, "Frame-Tools.exe", &processes));
+        assert!(!was_started_by(40, "frame-tools.exe", &processes));
+        assert!(!was_started_by(99, "frame-tools.exe", &processes));
+        // The snapshot of this machine links a process to the one that started it.
+        let me = std::process::id();
+        let all = running_processes();
+        let parent = all.iter().find(|(id, _, _)| *id == me).map(|(_, p, _)| *p);
+        let parent_name = all
+            .iter()
+            .find(|(id, _, _)| Some(*id) == parent)
+            .map(|p| &p.2);
+        assert!(parent_name.is_none_or(|name| was_started_by(me, name, &all)));
     }
 
     #[test]

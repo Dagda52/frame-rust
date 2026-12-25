@@ -2459,8 +2459,9 @@ impl ParticleLayer {
                 }
                 let mut p = self.spawn_particle(emitter, &mut st.rng, sim_time);
                 let (speed_min, speed_max) = self.emitter_speeds[idx];
-                if speed_max > 0.0 {
-                    // New particles leave the emitter center in a straight line.
+                if speed_min != 0.0 || speed_max != 0.0 {
+                    // New particles leave the emitter center in a straight line, or head for it
+                    // if the speed is negative (the beams of `magic_focus`, #166).
                     let (EmitterKind::SphereRandom { origin, .. }
                     | EmitterKind::BoxRandom { origin, .. }) = emitter;
                     let mut away: [f32; 3] = std::array::from_fn(|i| p.pos[i] - origin[i]);
@@ -2468,7 +2469,10 @@ impl ParticleLayer {
                         let theta = st.rng.range(0.0, TAU);
                         away = [theta.cos(), theta.sin(), 0.0];
                     }
-                    let speed = st.rng.range(speed_min.min(speed_max), speed_max) / length3(away);
+                    let speed = st
+                        .rng
+                        .range(speed_min.min(speed_max), speed_min.max(speed_max))
+                        / length3(away);
                     for (vel, dir) in p.vel.iter_mut().zip(away) {
                         *vel += dir * speed;
                     }

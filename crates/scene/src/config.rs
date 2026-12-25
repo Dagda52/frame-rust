@@ -386,6 +386,10 @@ pub struct AppSettings {
     /// to return VRAM to idle for fullscreen games ("Stop (free memory)" mode, issue #27).
     #[serde(default)]
     pub pause_free_memory: bool,
+    /// Keep the last picture of the wallpapers in use, to show it while they load again after a
+    /// pause that freed their memory. Does nothing without `pause_free_memory`.
+    #[serde(default)]
+    pub wallpaper_cache: bool,
     /// Automatically mute wallpaper audio whenever another application is actively playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
@@ -511,6 +515,7 @@ impl Default for AppSettings {
             pause_on_battery_saver: true,
             pause_on_battery: false,
             pause_free_memory: false,
+            wallpaper_cache: false,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
             default_monitor: "default".to_string(),
@@ -552,6 +557,12 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Whether wallpapers keep a cache: without freeing their memory there is nothing to reload.
+    #[must_use]
+    pub const fn uses_wallpaper_cache(&self) -> bool {
+        self.wallpaper_cache && self.pause_free_memory
+    }
+
     /// Returns the default per-user configuration path.
     #[must_use]
     #[cfg(not(target_os = "linux"))]
