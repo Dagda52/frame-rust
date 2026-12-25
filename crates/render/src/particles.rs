@@ -2488,6 +2488,9 @@ impl ParticleLayer {
             p.alpha = p.base_alpha;
             p.size = p.base_size;
             p.color = p.base_color;
+            // For the first `sizechange` only: with one more in each of two, the glow of
+            // `magic_charge` filled the screen.
+            let mut size_again = self.size_mult;
 
             for op in &self.operators {
                 match op.name.as_str() {
@@ -2533,7 +2536,7 @@ impl ParticleLayer {
                         // sprites and sprite trails only; ropes are left as they were.
                         let again = match self.renderer_kind {
                             RendererKind::Sprite | RendererKind::SpriteTrail { .. } => {
-                                self.size_mult
+                                std::mem::replace(&mut size_again, 1.0)
                             }
                             RendererKind::Rope | RendererKind::RopeTrail { .. } => 1.0,
                         };
