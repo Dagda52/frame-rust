@@ -448,3 +448,4 @@ Needs two displays of the same aspect ratio.
 - [ ] With a release newer than the running build and the window closed, one Windows notification appears; clicking it opens the window (`#165`).
 - [ ] On a machine with an old graphics driver the window says so, videos still play and no "entry point not found" box appears (`#167`).
 - [ ] With a maximized window, `worker-last.log` names it in a "paused on" line (`#155`).
+- [ ] `3597772384` left running for 30 minutes: the worker's memory in Task Manager stays where it was after the first minute (`#156`).

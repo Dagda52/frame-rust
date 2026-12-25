@@ -9477,6 +9477,8 @@ enum SceneSurfaceInner {
 /// Manages one monitor's presentation surface configured for `Unorm` WE scene rendering.
 pub struct SceneMonitorSurface {
     inner: SceneSurfaceInner,
+    /// Marks the end of the last frame drawn here, so that the next one can wait for it.
+    in_flight: Cell<Option<wgpu::SubmissionIndex>>,
 }
 
 impl SceneMonitorSurface {
@@ -9491,6 +9493,7 @@ impl SceneMonitorSurface {
         surface.configure(gpu.device(), &config);
         Ok(Self {
             inner: SceneSurfaceInner::Wgpu { surface, config },
+            in_flight: Cell::new(None),
         })
     }
 
@@ -9506,6 +9509,7 @@ impl SceneMonitorSurface {
         let blt = crate::d3d11_blt::D3d11BltSurface::new(gpu, hwnd_isize, width, height)?;
         Ok(Self {
             inner: SceneSurfaceInner::D3d11Blt(blt),
+            in_flight: Cell::new(None),
         })
     }
 
@@ -9549,6 +9553,27 @@ impl SceneMonitorSurface {
     }
 
     fn with_frame_view<F>(&self, gpu: &GpuContext, draw: F) -> Result<()>
+    where
+        F: FnOnce(&wgpu::TextureView, u32, u32),
+    {
+        // One frame in flight at most. A graphics card that falls behind would otherwise let frames
+        // queue up, and the memory each queued frame takes is not given back: a few hundred MB
+        // after one slow moment (#156). The timeout only guards against a lost device.
+        if let Some(previous) = self.in_flight.take() {
+            let _ = gpu.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(previous),
+                timeout: Some(std::time::Duration::from_secs(1)),
+            });
+        }
+        let drawn = self.draw_and_present(gpu, draw);
+        let marker = gpu
+            .queue()
+            .submit(std::iter::empty::<wgpu::CommandBuffer>());
+        self.in_flight.set(marker);
+        drawn
+    }
+
+    fn draw_and_present<F>(&self, gpu: &GpuContext, draw: F) -> Result<()>
     where
         F: FnOnce(&wgpu::TextureView, u32, u32),
     {
