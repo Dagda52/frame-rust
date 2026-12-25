@@ -499,6 +499,8 @@ pub struct SceneScriptEngine {
     effect_count: usize,
     /// Whether scripts wait for [`Self::start_scripts`] to run `init()`.
     holds_scripts: bool,
+    /// Whether the scene is still loading, from `hold_scripts` until `start_scripts` is done.
+    loading: bool,
 }
 
 impl SceneScriptEngine {
@@ -545,6 +547,7 @@ impl SceneScriptEngine {
             timeline_count: 0,
             effect_count: 0,
             holds_scripts: false,
+            loading: false,
         };
 
         // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
@@ -1222,6 +1225,7 @@ impl SceneScriptEngine {
     /// Engine runs `init()` when all the layers are loaded.
     pub fn hold_scripts(&mut self) {
         self.holds_scripts = true;
+        self.loading = true;
     }
 
     /// Runs `init()` of the scripts that are waiting, in the order in which they were compiled. Their
@@ -1234,6 +1238,7 @@ impl SceneScriptEngine {
                 tracing::warn!("Disabling SceneScript `{label}`: init(): {err}");
             }
         }
+        self.loading = false;
         self.refresh_listeners();
     }
 
@@ -1247,14 +1252,25 @@ impl SceneScriptEngine {
         let Some(initial) = waiting else {
             return Ok(());
         };
+        // While a scene loads, Wallpaper Engine's `engine.timeOfDay` still reads 0 in `init()`.
+        // Wallpapers lean on that: one that picks its day or night picture there gets it right
+        // only because the first `update()` then sees the time change.
+        let loading = self.loading;
         let started = self.with_timeout(|ctx| {
+            ctx.globals()
+                .set("__weLoading", loading)
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
             let eval_init: Function = ctx
                 .globals()
                 .get("__weEvalInit")
                 .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
-            let value: JsValue = eval_init
+            let value: Result<JsValue, ScriptError> = eval_init
                 .call((id as u32, script_value_to_js(&ctx, &initial)?))
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)));
+            ctx.globals()
+                .set("__weLoading", false)
                 .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
+            let value = value?;
             Ok((!value.is_undefined()).then(|| js_to_script_value(&value, &initial)))
         });
         let script = &mut self.scripts[id];
@@ -2795,6 +2811,29 @@ export function update() {
         let blink = compile(&mut engine, target, blink, &ScriptValue::Bool(false));
         assert!(engine.update_effect(blink, effect));
         assert!(!engine.update_effect(blink, effect));
+    }
+
+    #[test]
+    fn the_clock_reads_zero_while_a_scene_loads() {
+        let mut engine = engine();
+        engine.hold_scripts();
+        let no_props = BTreeMap::new();
+        let (initial, layer) = (ScriptValue::Float(1.0), ScriptLayerInfo::default());
+        let (script, _) = engine
+            .compile_property(
+                "Layer.alpha",
+                "let atInit = -1;
+                export function init() { atInit = engine.timeOfDay; }
+                export function update() { return atInit === 0 && engine.timeOfDay > 0 ? 2 : -1; }",
+                None,
+                &no_props,
+                &initial,
+                &layer,
+            )
+            .expect("script");
+        engine.start_scripts();
+        // At exactly midnight the clock itself reads 0, which the script cannot tell apart.
+        assert_eq!(engine.update_f32(script, 1.0), 2.0);
     }
 
     #[test]
