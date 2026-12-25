@@ -23,10 +23,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetColorizationColor,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
@@ -34,14 +37,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IsIconic, LR_DEFAULTCOLOR, LoadCursorW,
-    LoadIconW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
+    GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IsIconic,
+    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -50,8 +54,11 @@ use crate::protocol::APP_LOGO_PNG;
 
 static NEXT_UI_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// Smallest window size, in pixels at 100% display scaling.
 const MIN_WINDOW_WIDTH: i32 = 960;
 const MIN_WINDOW_HEIGHT: i32 = 640;
+/// The DPI Windows reports at 100% display scaling.
+const BASE_DPI: u32 = 96;
 const DWMWCP_ROUND_VAL: u32 = 2;
 const DWMSBT_MAINWINDOW_VAL: u32 = 2;
 const WA_INACTIVE: usize = 0;
@@ -124,6 +131,8 @@ pub struct UiWindow {
 
 impl UiWindow {
     /// Creates and shows a native Windows 11 dark-themed desktop window.
+    ///
+    /// `width` and `height` are in pixels at 100% scaling, and grow with the display's scaling.
     pub fn new(title: &str, width: i32, height: i32) -> Result<Self, String> {
         // SAFETY: `GetModuleHandleW(None)` retrieves the calling module handle.
         let hmodule = unsafe { GetModuleHandleW(None) }
@@ -206,6 +215,8 @@ impl UiWindow {
         }
 
         apply_windows11_frame_styling(hwnd);
+        // Only now is it known which display Windows picked, and so which scaling applies.
+        fit_window_to_display(hwnd, width, height);
 
         // Attach high-DPI custom logo icons to both titlebar (`ICON_SMALL`) and taskbar/Alt-Tab (`ICON_BIG`).
         if let Some(ref big) = icon_big {
@@ -744,6 +755,7 @@ unsafe extern "system" fn ui_wnd_proc(
             WM_DPICHANGED => {
                 let suggested = lparam.0 as *const RECT;
                 if !suggested.is_null() {
+                    let (min_w, min_h) = min_window_size(hwnd);
                     // SAFETY: Windows guarantees `lparam` points to the suggested scaled `RECT`.
                     unsafe {
                         let r = *suggested;
@@ -752,8 +764,8 @@ unsafe extern "system" fn ui_wnd_proc(
                             None,
                             r.left,
                             r.top,
-                            (r.right - r.left).max(MIN_WINDOW_WIDTH),
-                            (r.bottom - r.top).max(MIN_WINDOW_HEIGHT),
+                            (r.right - r.left).max(min_w),
+                            (r.bottom - r.top).max(min_h),
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
@@ -764,10 +776,11 @@ unsafe extern "system" fn ui_wnd_proc(
             WM_GETMINMAXINFO => {
                 let info = lparam.0 as *mut MINMAXINFO;
                 if !info.is_null() {
+                    let (min_w, min_h) = min_window_size(hwnd);
                     // SAFETY: Windows guarantees `lparam` points to a valid `MINMAXINFO` struct.
                     unsafe {
-                        (*info).ptMinTrackSize.x = MIN_WINDOW_WIDTH;
-                        (*info).ptMinTrackSize.y = MIN_WINDOW_HEIGHT;
+                        (*info).ptMinTrackSize.x = min_w;
+                        (*info).ptMinTrackSize.y = min_h;
                     }
                     return LRESULT(0);
                 }
@@ -777,6 +790,84 @@ unsafe extern "system" fn ui_wnd_proc(
     }
     // SAFETY: Standard Win32 fallback procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Scales a length given for 100% display scaling to `dpi`.
+fn scale_for_dpi(length: i32, dpi: u32) -> i32 {
+    let base = i64::from(BASE_DPI);
+    let scaled = (i64::from(length) * i64::from(dpi.max(BASE_DPI)) + base / 2) / base;
+    i32::try_from(scaled).unwrap_or(i32::MAX)
+}
+
+/// `width` x `height` scaled to `dpi`, but never larger than the `work` area.
+fn scaled_window_size(width: i32, height: i32, dpi: u32, work: RECT) -> (i32, i32) {
+    (
+        scale_for_dpi(width, dpi).min((work.right - work.left).max(1)),
+        scale_for_dpi(height, dpi).min((work.bottom - work.top).max(1)),
+    )
+}
+
+/// Moves `rect` as little as possible to bring it inside `work`, and gives it `size`.
+fn place_in_work_area(rect: RECT, size: (i32, i32), work: RECT) -> RECT {
+    let left = rect.left.min(work.right - size.0).max(work.left);
+    let top = rect.top.min(work.bottom - size.1).max(work.top);
+    RECT {
+        left,
+        top,
+        right: left + size.0,
+        bottom: top + size.1,
+    }
+}
+
+/// The DPI of `hwnd` and the work area (without the taskbar) of the display it is on.
+fn window_display(hwnd: HWND) -> Option<(u32, RECT)> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a live window, and `info` is writable with `cbSize` set.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then(|| (GetDpiForWindow(hwnd), info.rcWork))
+    }
+}
+
+/// The smallest size `hwnd` may have on its display, in physical pixels.
+fn min_window_size(hwnd: HWND) -> (i32, i32) {
+    window_display(hwnd).map_or((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), |(dpi, work)| {
+        scaled_window_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, dpi, work)
+    })
+}
+
+/// Gives a new window its size at its display's scaling and keeps all of it on that display.
+fn fit_window_to_display(hwnd: HWND, width: i32, height: i32) {
+    let Some((dpi, work)) = window_display(hwnd) else {
+        return;
+    };
+    let size = scaled_window_size(
+        width.max(MIN_WINDOW_WIDTH),
+        height.max(MIN_WINDOW_HEIGHT),
+        dpi,
+        work,
+    );
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is a live window created by this thread, and `rect` is writable.
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let r = place_in_work_area(rect, size, work);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                size.0,
+                size.1,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 fn encode_wide(s: &str) -> Vec<u16> {
@@ -797,5 +888,40 @@ mod tests {
         assert!(sys.base.starts_with('#'));
         let icon = OwnedIcon::from_png(APP_LOGO_PNG, 32);
         assert!(icon.is_some());
+    }
+
+    fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn window_size_follows_the_display_scaling() {
+        let work = area(0, 0, 3840, 2100);
+        assert_eq!(scaled_window_size(1360, 860, 96, work), (1360, 860));
+        assert_eq!(scaled_window_size(1360, 860, 144, work), (2040, 1290));
+        assert_eq!(scaled_window_size(1360, 860, 168, work), (2380, 1505));
+        // A DPI that could not be read counts as 100%.
+        assert_eq!(scaled_window_size(1360, 860, 0, work), (1360, 860));
+    }
+
+    #[test]
+    fn window_size_never_exceeds_the_work_area() {
+        let work = area(0, 0, 1920, 1032);
+        assert_eq!(scaled_window_size(1360, 860, 192, work), (1920, 1032));
+        assert_eq!(scaled_window_size(960, 640, 192, work), (1920, 1032));
+    }
+
+    #[test]
+    fn window_is_moved_only_when_it_would_leave_the_work_area() {
+        let work = area(-1920, 0, 0, 1040);
+        let inside = place_in_work_area(area(-1900, 20, -900, 620), (1360, 860), work);
+        assert_eq!(inside, area(-1900, 20, -540, 880));
+        let outside = place_in_work_area(area(-300, 700, 0, 900), (1360, 860), work);
+        assert_eq!(outside, area(-1360, 180, 0, 1040));
     }
 }
