@@ -2212,21 +2212,18 @@ impl ParticleLayer {
                         max_length,
                     } => {
                         let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
-                        let (dx, dy) = if raw_speed > 1e-3 {
-                            (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
-                        } else {
-                            (0.0, 1.0)
-                        };
                         // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
                         // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
                         // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
                         let eff_speed = raw_speed * self.speed_mult.max(0.0);
-                        let up_scale = (eff_speed * length)
-                            .min(max_length)
-                            .max(min_length.max(1.0));
+                        let Some(up_scale) =
+                            trail_stretch(eff_speed, length, min_length, max_length)
+                        else {
+                            continue;
+                        };
                         (
-                            dx,
-                            dy,
+                            p.vel[0] / raw_speed,
+                            p.vel[1] / raw_speed,
                             half_size,
                             half_size * up_scale * self.tex_aspect,
                             1.0f32,
@@ -2530,7 +2527,17 @@ impl ParticleLayer {
                         // In WE, omitted `endvalue` on `sizechange` defaults to `0.0` (shrink out).
                         let v1 = op.get_f32("endvalue").unwrap_or(0.0);
                         let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
-                        p.size *= v0 + (v1 - v0) * k;
+                        // Wallpaper Engine applies the object's size override once more in this
+                        // operator, also while its value is 1: an override of 0.45 draws at 0.2,
+                        // one of 2 at 4. Measured, and wallpapers are tuned to it. Measured for
+                        // sprites and sprite trails only; ropes are left as they were.
+                        let again = match self.renderer_kind {
+                            RendererKind::Sprite | RendererKind::SpriteTrail { .. } => {
+                                self.size_mult
+                            }
+                            RendererKind::Rope | RendererKind::RopeTrail { .. } => 1.0,
+                        };
+                        p.size *= (v0 + (v1 - v0) * k) * again;
                     }
                     "alphachange" => {
                         let t0 = op.get_f32("starttime").unwrap_or(0.0);
@@ -2849,7 +2856,7 @@ impl ParticleLayer {
                     lifetime = rng_exp_range(rng, lo, hi, exp).max(0.05);
                 }
                 "sizerandom" => {
-                    let lo = init.get_f32("min").unwrap_or(20.0);
+                    let lo = init.get_f32("min").unwrap_or(0.0);
                     let hi = init.get_f32("max").unwrap_or(lo);
                     size = rng_exp_range(rng, lo, hi, exp).max(1e-4);
                 }
@@ -2887,8 +2894,10 @@ impl ParticleLayer {
                     }
                 }
                 "turbulentvelocityrandom" => {
-                    let smin = init.get_f32("speedmin").unwrap_or(20.0);
-                    let smax = init.get_f32("speedmax").unwrap_or(smin);
+                    // Wallpaper Engine's defaults and direction, measured with trail particles:
+                    // speeds of 100 to 250, around `forward` turned by `offset` radians.
+                    let smin = init.get_f32("speedmin").unwrap_or(100.0);
+                    let smax = init.get_f32("speedmax").unwrap_or(250.0).max(smin);
                     let spd = rng_exp_range(rng, smin, smax, exp);
                     let fwd = init.get_vec3("forward").unwrap_or([0.0, 1.0, 0.0]);
                     let fwd_len = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt();
@@ -2896,13 +2905,12 @@ impl ParticleLayer {
                         fwd[1].atan2(fwd[0])
                     } else {
                         std::f32::consts::FRAC_PI_2
-                    };
+                    } + init.get_f32("offset").unwrap_or(0.0);
                     let scale = init.get_f32("scale").unwrap_or(1.0);
                     let ang = if scale.abs() <= 1e-4 {
                         base_ang
                     } else {
                         let timescale = init.get_f32("timescale").unwrap_or(1.0);
-                        let offset = init.get_f32("offset").unwrap_or(0.0);
                         let pmin = init.get_f32("phasemin").unwrap_or(0.0);
                         let pmax = init.get_f32("phasemax").unwrap_or(pmin);
                         let phase = if (pmax - pmin).abs() > 1e-5 {
@@ -2910,9 +2918,9 @@ impl ParticleLayer {
                         } else {
                             pmin
                         };
-                        let t = sim_time * timescale + offset + phase;
-                        // Smooth time-coherent curl oscillation around `forward` so rope/vapor
-                        // streams sway gently rather than scattering or kinking frantically.
+                        let t = sim_time * timescale + phase;
+                        // Smooth time-coherent curl oscillation around that direction so
+                        // rope/vapor streams sway gently rather than scattering or kinking.
                         let wave = (t * 0.35).sin() * 0.70 + (t * 0.65 + 1.3).sin() * 0.30;
                         base_ang + wave * scale * 0.90
                     };
@@ -2965,6 +2973,16 @@ impl ParticleLayer {
     }
 }
 
+/// How many times its size a `spritetrail` particle is long, as Wallpaper Engine's shader has it.
+/// A particle that does not move has no direction to stretch along and is not drawn at all: there
+/// is no shortest length unless the wallpaper gives one.
+fn trail_stretch(speed: f32, length: f32, min_length: f32, max_length: f32) -> Option<f32> {
+    if speed <= 1e-6 {
+        return None;
+    }
+    Some((speed * length).min(max_length).max(min_length))
+}
+
 fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
     let mut out = Vec::new();
     for e in entries {
@@ -3002,7 +3020,8 @@ fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
         if r.name.eq_ignore_ascii_case("spritetrail") {
             let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
-            let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);
+            // Wallpaper Engine's defaults, measured with particles of known speed.
+            let max_length = r.get_f32("maxlength").unwrap_or(10.0).max(0.0);
             return RendererKind::SpriteTrail {
                 length,
                 min_length,
@@ -3187,6 +3206,14 @@ fn mat4_trs(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trail_is_as_long_as_its_speed_says() {
+        assert_eq!(trail_stretch(0.0, 0.007, 1.0, 10.0), None);
+        assert_eq!(trail_stretch(10.0, 0.007, 0.0, 10.0), Some(10.0 * 0.007));
+        assert_eq!(trail_stretch(10.0, 0.007, 0.5, 10.0), Some(0.5));
+        assert_eq!(trail_stretch(3000.0, 0.007, 0.0, 10.0), Some(10.0));
+    }
 
     #[test]
     fn hsv_to_rgb_and_exp_range_produce_expected_distributions() {
