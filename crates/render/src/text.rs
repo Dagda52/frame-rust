@@ -1075,7 +1075,11 @@ fn rasterize_text_rgba_tinted(
             px[3] = 255;
         }
     } else {
-        out_rgba.fill(0);
+        // Clear, but already in the colour of the glyphs: an effect that blurs the text mixes
+        // neighbouring pixels, and black ones would give the letters a dark edge.
+        for px in out_rgba.as_chunks_mut::<4>().0 {
+            *px = [glyph_rgb[0], glyph_rgb[1], glyph_rgb[2], 0];
+        }
     }
 
     if text.is_empty() {
@@ -1381,4 +1385,31 @@ fn a_moon_sign_with_a_variation_selector_draws_one_glyph() {
             .iter()
             .any(|f| f.lookup_glyph_index('\u{263E}') != 0)
     );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn clear_pixels_around_text_carry_the_text_colour() {
+    let Some(bytes) = load_system_font_candidates(&[r"C:\Windows\Fonts\arial.ttf"]) else {
+        return;
+    };
+    let font = Font::from_bytes(bytes, FontSettings::default()).expect("latin font");
+    let cfg = TextLayerConfig {
+        initial_text: String::new(),
+        box_size: [128.0, 64.0],
+        padding: 0.0,
+        point_size: 8.0,
+        align_h: TextAlignH::Left,
+        align_v: TextAlignV::Top,
+        max_width: None,
+        max_rows: None,
+        use_ellipsis: false,
+        opaque_background: false,
+        bg_color: [0.0; 3],
+    };
+    let mut rgba = vec![0u8; 128 * 64 * 4];
+    rasterize_text_rgba(&font, &cfg, "A", 128, 64, &mut rgba);
+    let pixels = rgba.as_chunks::<4>().0;
+    assert!(pixels.iter().any(|px| px[3] > 200), "the letter is drawn");
+    assert!(pixels.iter().all(|px| px[..3] == [255, 255, 255]));
 }
