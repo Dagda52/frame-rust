@@ -82,6 +82,7 @@ mod command;
 mod conv;
 mod descriptor;
 mod device;
+pub mod frame_rust;
 mod instance;
 mod pipeline_desc;
 mod sampler;

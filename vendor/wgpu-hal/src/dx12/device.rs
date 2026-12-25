@@ -423,14 +423,24 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        let store = super::frame_rust::bytecode_store();
+        let stored = store.and_then(|s| s.get(&key.source, &key.entry_point, &full_stage));
+        let compiled_shader = if let Some(bytecode) = stored {
+            super::CompiledShader::from(bytecode.as_slice())
+        } else {
+            let compiled = self.compiler_container.compile(
+                self,
+                &key.source,
+                source_name,
+                &key.entry_point,
+                stage_bit,
+                &full_stage,
+            )?;
+            if let Some(store) = store {
+                store.put(&key.source, &key.entry_point, &full_stage, &compiled.0);
+            }
+            compiled
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();

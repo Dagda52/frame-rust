@@ -22,6 +22,8 @@ pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
 #[cfg(windows)]
+pub mod shader_store;
+#[cfg(windows)]
 pub mod shared_present;
 mod spritesheet;
 #[cfg(windows)]

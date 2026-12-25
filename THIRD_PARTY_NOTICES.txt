@@ -79,3 +79,7 @@ All other statically linked dependencies (`wgpu`, `naga`, `windows`, `wry`,
 `rquickjs`, `fontdue`, `rodio`, `lz4_flex`, `image`, `serde`, `serde_json`,
 `libloading`, etc.) are distributed under permissive licenses (MIT,
 Apache-2.0, ISC, Zlib, or BSD).
+
+`wgpu-hal` 31.0.1 (MIT or Apache-2.0) is built from the copy in
+`vendor/wgpu-hal`, with its licenses. The changes made to it are listed in
+`vendor/wgpu-hal/src/dx12/frame_rust.rs`.
