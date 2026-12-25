@@ -1150,7 +1150,9 @@ dependencies = [
  "khronos-egl",
  "libloading 0.9.1",
  "raw-window-handle",
+ "smithay-client-toolkit",
  "tracing",
+ "wayland-client",
 ]
 
 [[package]]

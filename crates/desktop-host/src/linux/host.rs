@@ -121,7 +121,10 @@ impl DesktopHost {
         presence: impl FnOnce() -> Result<Box<dyn ShellBackend>>,
     ) -> Result<Self> {
         let backend = presence()?;
-        let (conn, mut queue, mut state) = wayland::connect()?;
+        let (conn, mut queue, mut state) = match backend.kind() {
+            BackendKind::Plasma => wayland::connect_plasma(config.target_monitor.as_deref())?,
+            _ => wayland::connect()?,
+        };
 
         let layout = layout_or_empty(backend.as_ref());
         let mut monitors = monitors_from_state(&state);
@@ -155,6 +158,7 @@ impl DesktopHost {
         let kind = backend.kind();
         let target = DesktopEmbedTarget {
             mode: embedding_mode(kind),
+            private_display: state.private_display.clone(),
             parent_hwnd: NativeWindowHandle(std::ptr::null_mut()),
             insert_after_hwnd: None,
             snapshot: DesktopHierarchySnapshot::new(describe(kind)),
@@ -707,8 +711,15 @@ impl Drop for DesktopHost {
 
 /// Selects and connects the backend for the running desktop.
 fn default_backend() -> Result<Box<dyn ShellBackend>> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok())
+        .or_else(|| std::env::var_os("KDE_FULL_SESSION").map(|_| "KDE".to_owned()));
+    if super::backend::is_plasma(desktop.as_deref()) {
+        return create_backend(BackendKind::Plasma);
+    }
     let (_conn, _queue, state) = wayland::connect()?;
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let kind = select_backend(state.has_layer_shell(), desktop.as_deref())?;
     create_backend(kind)
 }
@@ -716,6 +727,7 @@ fn default_backend() -> Result<Box<dyn ShellBackend>> {
 /// Maps the selected backend to the public embedding strategy.
 fn embedding_mode(kind: BackendKind) -> EmbeddingMode {
     match kind {
+        BackendKind::Plasma => EmbeddingMode::Plasma,
         BackendKind::GnomeShell => EmbeddingMode::GnomeShellExtension,
         BackendKind::WlrLayerShell => EmbeddingMode::WlrLayerShell,
     }
@@ -724,6 +736,7 @@ fn embedding_mode(kind: BackendKind) -> EmbeddingMode {
 /// Human-readable backend name for [`DesktopHierarchySnapshot`].
 fn describe(kind: BackendKind) -> &'static str {
     match kind {
+        BackendKind::Plasma => "KDE Plasma wallpaper plugin",
         BackendKind::GnomeShell => "GNOME Shell extension",
         BackendKind::WlrLayerShell => "wlr-layer-shell",
     }

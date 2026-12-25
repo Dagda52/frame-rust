@@ -12,6 +12,7 @@ depends=('alsa-lib' 'bubblewrap' 'ca-certificates' 'cairo' 'gdk-pixbuf2' 'glib2'
          'vulkan-icd-loader' 'wayland' 'webkit2gtk-4.1' 'xdg-dbus-proxy' 'xdg-utils')
 makedepends=('git' 'imagemagick' 'rust')
 optdepends=('ffmpeg: merge YouTube video and audio tracks'
+            'qt6-wayland: Plasma wallpaper compositor'
             'yt-dlp: YouTube wallpapers'
             'gst-plugins-good: media playback in web wallpapers'
             'gst-plugins-bad: additional web wallpaper codecs'

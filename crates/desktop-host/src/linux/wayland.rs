@@ -32,6 +32,7 @@ use crate::{DesktopHostError, Result};
 
 /// Dispatch state shared by all Wayland protocol handlers of the host.
 pub(crate) struct WaylandState {
+    pub(crate) private_display: Option<String>,
     registry_state: RegistryState,
     output_state: OutputState,
     pub(crate) compositor_state: CompositorState,
@@ -49,6 +50,7 @@ pub(crate) struct WaylandState {
     pub(crate) toplevels: Toplevels,
     pub(crate) seat_state: SeatState,
     pub(crate) shm: Option<Shm>,
+    pub(crate) gpu_buffers: bool,
     pub(crate) pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
     pub(crate) pointer_requested: bool,
     pub(crate) pointer_input: PointerInput,
@@ -100,6 +102,72 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
     let conn = Connection::connect_to_env().map_err(|err| {
         DesktopHostError::Wayland(format!("cannot connect to the Wayland display: {err}"))
     })?;
+    init(conn)
+}
+
+/// The Plasma plugin hosts a nested compositor. Never fall back to the session display.
+pub(crate) const PLASMA_DISPLAY: &str = "frame-rust-plasma";
+
+pub(crate) fn connect_plasma(
+    target: Option<&str>,
+) -> Result<(Connection, EventQueue<WaylandState>, WaylandState)> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| DesktopHostError::Wayland("missing absolute XDG_RUNTIME_DIR".into()))?;
+    // Qt aborts its host process on a socket collision. Each plugin engine
+    // publishes a unique name. Ignore stale sockets after a shell restart.
+    let entries =
+        std::fs::read_dir(runtime).map_err(|err| DesktopHostError::Wayland(err.to_string()))?;
+    let mut found = false;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_plasma_socket(&name)
+            || !entry
+                .file_type()
+                .is_ok_and(|ty| std::os::unix::fs::FileTypeExt::is_socket(&ty))
+        {
+            continue;
+        }
+        let Ok(socket) = std::os::unix::net::UnixStream::connect(entry.path()) else {
+            continue;
+        };
+        let conn = Connection::from_socket(socket)
+            .map_err(|err| DesktopHostError::Wayland(err.to_string()))?;
+        let (conn, queue, mut state) = init(conn)?;
+        let outputs = state.output_state();
+        let matches = outputs
+            .outputs()
+            .filter_map(|o| outputs.info(&o))
+            .any(|info| {
+                if info.make != PLASMA_DISPLAY || info.model.is_empty() {
+                    return false;
+                }
+                found = true;
+                target.is_none_or(|t| info.model.eq_ignore_ascii_case(t))
+            });
+        if matches {
+            state.private_display = Some(name);
+            return Ok((conn, queue, state));
+        }
+    }
+    if found {
+        return Err(DesktopHostError::NoMonitorsFound);
+    }
+    Err(DesktopHostError::Wayland(
+        "install the Frame Plasma wallpaper plugin and select Frame in Desktop and Wallpaper settings".into(),
+    ))
+}
+
+fn is_plasma_socket(name: &str) -> bool {
+    name.strip_prefix(PLASMA_DISPLAY)
+        .and_then(|s| s.strip_prefix('-'))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn init(conn: Connection) -> Result<(Connection, EventQueue<WaylandState>, WaylandState)> {
     let (globals, mut queue) = registry_queue_init::<WaylandState>(&conn).map_err(|err| {
         DesktopHostError::Wayland(format!("cannot read the Wayland registry: {err}"))
     })?;
@@ -112,6 +180,7 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
     let fractional_scale_manager = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter = globals.bind(&qh, 1..=1, ()).ok();
     let mut state = WaylandState {
+        private_display: None,
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
         compositor_state,
@@ -123,6 +192,10 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
         windows: HashMap::new(),
         toplevels: Toplevels::default(),
         seat_state: SeatState::new(&globals, &qh),
+        gpu_buffers: globals.contents().with_list(|list| {
+            list.iter()
+                .any(|g| matches!(g.interface.as_str(), "zwp_linux_dmabuf_v1" | "wl_drm"))
+        }),
         shm: Shm::bind(&globals, &qh).ok(),
         pointer: None,
         pointer_requested: false,
@@ -189,3 +262,21 @@ impl ProvidesRegistryState for WaylandState {
 
 delegate_output!(WaylandState);
 delegate_registry!(WaylandState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plugin_socket_names_are_candidates() {
+        assert!(is_plasma_socket("frame-rust-plasma-12345"));
+        for name in [
+            "wayland-0",
+            "frame-rust-plasma-",
+            "frame-rust-plasma-123.lock",
+            "other-frame-rust-plasma-1",
+        ] {
+            assert!(!is_plasma_socket(name));
+        }
+    }
+}

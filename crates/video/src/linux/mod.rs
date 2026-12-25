@@ -1,14 +1,15 @@
 //! Linux video backend: libmpv render API drawing through EGL into a Wayland wallpaper window.
 //!
 //! Wayland has no `wid` embedding, so mpv runs with `vo=libmpv` and a render context
-//! ([`render`]) that draws into an EGL window surface ([`egl`]) created on the wallpaper's
-//! `wl_surface`. This module applies the mpv option set and starts the render thread.
+//! ([`render`]) that draws into an EGL surface ([`egl`]). Plasma compositors without GPU
+//! buffer import can receive hardware-rendered frames via shared memory ([`shm`]).
 
 mod ao_watch;
 mod egl;
 mod hwdec;
 mod loop_guard;
 mod render;
+mod shm;
 mod software;
 
 use std::ffi::c_void;
@@ -270,8 +271,8 @@ where
             handle.as_raw(),
             wl_display,
             wl_surface,
-            width,
-            height,
+            (width, height),
+            config.plasma_shm.clone(),
             prepare,
         )
     }?;

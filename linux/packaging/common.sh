@@ -96,6 +96,10 @@ install_tree() {
     ln -s ../lib/frame-rust/frame-tools "$usr/bin/frame-tools"
 
     local file
+    local plugin="io.github.frame_rust.wallpaper"
+    for file in metadata.json contents/ui/{main,Display}.qml contents/ui/bridge/{Desktop.qml,qmldir}; do
+        install -Dm644 "$REPO_DIR/linux/plasma/$plugin/$file" "$usr/share/plasma/wallpapers/$plugin/$file"
+    done
     for file in "$REPO_DIR/linux/gnome-shell-extension/$EXT_UUID"/*; do
         install -Dm644 "$file" "$ext/$(basename "$file")"
     done

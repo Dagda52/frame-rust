@@ -154,6 +154,12 @@ pub struct VideoPlayerConfig {
     /// Draw into a composition swapchain of this size instead of into a window, for the host to
     /// show (Windows only, #85). See [`VideoPlayer::compose`].
     pub composition_size: Option<(u32, u32)>,
+    /// Nested Plasma compositor with shared-memory-only presentation.
+    #[cfg(target_os = "linux")]
+    pub plasma_shm: Option<(
+        wayland_client::protocol::wl_surface::WlSurface,
+        wayland_client::protocol::wl_shm::WlShm,
+    )>,
 }
 
 /// Returns the `libmpv` video filter (`vf`) string for requested horizontal/vertical flip (#93).
@@ -198,6 +204,8 @@ impl Default for VideoPlayerConfig {
             stream_mode: false,
             stream_include_audio: false,
             composition_size: None,
+            #[cfg(target_os = "linux")]
+            plasma_shm: None,
         }
     }
 }

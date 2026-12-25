@@ -230,11 +230,9 @@ pub(crate) fn cmd_bench_video(args: &[String]) -> Result<(), String> {
             .windows()
             .first()
             .ok_or_else(|| "no monitor window".to_string())?;
-        let player = VideoPlayer::attach_to_window(
+        let player = crate::attach_video(
             &lib,
             win,
-            win.monitor().bounds.width(),
-            win.monitor().bounds.height(),
             VideoPlayerConfig {
                 backend,
                 muted: true,

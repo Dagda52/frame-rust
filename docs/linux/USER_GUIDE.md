@@ -18,6 +18,7 @@ wallpapers, see [Making wallpapers](MAKE_WALLPAPERS.md).
 | Ubuntu 26.10, GNOME 51 | Passed tests in a virtual machine without a real graphics card. |
 | GNOME 46 | The lowest supported version. It has [extra limits](GNOME.md#known-limits). The package on the releases page installs on Ubuntu 24.04; one you build on 26.04 does not. |
 | GNOME 47, 48, 49 | Accepted by the extension, not tested. |
+| KDE Plasma 6, Wayland | Experimental [Frame wallpaper plugin](#kde-plasma-6). |
 | Arch Linux, Hyprland | Experimental native layer-shell support. |
 
 Setups with several displays were tested with virtual displays only, not with real monitors.
@@ -79,6 +80,36 @@ You can also turn the extension on from the Terminal:
 ```sh
 gnome-extensions enable frame-rust@zamiul-rashid.github.io
 ```
+
+## KDE Plasma 6
+
+Plasma draws desktop icons and widgets in the same window as the wallpaper. Frame uses a
+Plasma wallpaper plugin so that icons stay visible and Plasma handles desktop clicks.
+
+1. Install the Qt 6 Wayland Compositor QML module including XdgShell. On Debian-based systems
+   the package is `qml6-module-qtwayland-compositor`. On Arch install `qt6-wayland`.
+   ```sh
+   Debian/Ubuntu: sudo apt install qml6-module-qtwayland-compositor
+   Arch: sudo pacman -S qt6-wayland
+   ```
+2. The Debian and Arch packages include the Frame plugin. For a source build, run the following command in the repository root.
+```
+   kpackagetool6 --type Plasma/Wallpaper --install linux/plasma/io.github.frame_rust.wallpaper
+```
+
+3. Right-click each desktop you want to use, open **Desktop and Wallpaper** settings, select
+   **Frame** as the wallpaper type and apply. Then start a wallpaper in Frame.
+4. To switch back, choose your previous wallpaper type in Plasma. Restart the wallpaper
+   worker if you restart Plasma or reselect Frame.
+
+The plugin uses a private Wayland display. If it is unavailable, the worker stops before
+creating any windows. Interactive wallpaper input is disabled.
+
+When Plasma only accepts shared-memory buffers, video wallpapers can render on a GPU
+with Mesa surfaceless EGL and OpenGL 4.5. Frame copies the finished frames into shared
+memory for Plasma. If GPU setup fails, Frame logs a warning and uses the regular Wayland
+EGL path, which can increase CPU usage. Vulkan scene wallpapers may still require
+Mesa's software Vulkan driver (lavapipe).
 
 ## The window
 

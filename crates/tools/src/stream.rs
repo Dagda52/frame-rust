@@ -300,6 +300,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         stream_mode: true,
         stream_include_audio: effective_include_audio,
         composition_size: None,
+        #[cfg(target_os = "linux")]
+        plasma_shm: None,
     };
 
     let load_opts = StreamLoadOptions {
@@ -356,14 +358,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     }
     for win in host.windows().iter().filter(|_| !single_decode) {
         let dev = win.monitor().device_name.clone();
-        let player = VideoPlayer::attach_to_window(
-            &mpv_lib,
-            win,
-            win.monitor().bounds.width(),
-            win.monitor().bounds.height(),
-            player_cfg.clone(),
-        )
-        .map_err(|e| e.to_string())?;
+        let player =
+            crate::attach_video(&mpv_lib, win, player_cfg.clone()).map_err(|e| e.to_string())?;
         if let Some(ref ua) = resolved.user_agent {
             let _ = player.set_user_agent(ua);
         }
@@ -476,14 +472,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                     .iter()
                     .find(|w| w.monitor().device_name == added.device_name)
                 {
-                    let player = VideoPlayer::attach_to_window(
-                        &mpv_lib,
-                        win,
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                        player_cfg.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let player = crate::attach_video(&mpv_lib, win, player_cfg.clone())
+                        .map_err(|e| e.to_string())?;
                     if let Some(ref ua) = resolved.user_agent {
                         let _ = player.set_user_agent(ua);
                     }
@@ -690,14 +680,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                 single_decode = false;
                 for win in host.windows() {
                     let dev = win.monitor().device_name.clone();
-                    let player = VideoPlayer::attach_to_window(
-                        &mpv_lib,
-                        win,
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                        player_cfg.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let player = crate::attach_video(&mpv_lib, win, player_cfg.clone())
+                        .map_err(|e| e.to_string())?;
                     if let Some(ref ua) = resolved.user_agent {
                         let _ = player.set_user_agent(ua);
                     }
