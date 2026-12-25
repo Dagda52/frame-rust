@@ -425,7 +425,12 @@ pub fn sample_live_pause_signals(
 
     let (foreground_window, foreground_exe) =
         sample_foreground_window(ignored_hwnds, query_foreground_exe);
-    let maximized_monitors = sample_maximized_monitors(ignored_hwnds);
+    let mut maximized_monitors: Vec<isize> = Vec::new();
+    for (monitor, _) in sample_maximized_windows(ignored_hwnds) {
+        if !maximized_monitors.contains(&monitor) {
+            maximized_monitors.push(monitor);
+        }
+    }
 
     PauseSignals {
         session_locked,
@@ -513,11 +518,12 @@ const fn is_overlay_tool_style(ex_style: u32) -> bool {
     (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0
 }
 
+/// The maximised windows as `(monitor, window)` pairs, topmost first.
 #[cfg(windows)]
-fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
+fn sample_maximized_windows(ignored_hwnds: &HashSet<isize>) -> Vec<(isize, isize)> {
     struct EnumCtx<'a> {
         ignored: &'a HashSet<isize>,
-        monitors: Vec<isize>,
+        windows: Vec<(isize, isize)>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -610,21 +616,48 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
         };
 
         if covers_work_area {
-            let h = hmon.0 as isize;
-            if !ctx.monitors.contains(&h) {
-                ctx.monitors.push(h);
-            }
+            ctx.windows.push((hmon.0 as isize, hwnd.0 as isize));
         }
         BOOL(1)
     }
 
     let mut ctx = EnumCtx {
         ignored: ignored_hwnds,
-        monitors: Vec::new(),
+        windows: Vec::new(),
     };
     // SAFETY: `ctx` lives on the stack for the duration of synchronous `EnumWindows`.
     let _ = unsafe { EnumWindows(Some(enum_cb), LPARAM((&raw mut ctx) as isize)) };
-    ctx.monitors
+    ctx.windows
+}
+
+/// Which window made `monitor` count as covered, as "class `X` of app.exe". For the log, so that
+/// a wallpaper frozen by some dock or overlay can be traced to it (#155). No window titles.
+#[cfg(windows)]
+pub(crate) fn describe_covering_window(
+    monitor: isize,
+    reason: PauseReason,
+    ignored_hwnds: &HashSet<isize>,
+) -> Option<String> {
+    let hwnd = match reason {
+        PauseReason::MaximizedWindow => sample_maximized_windows(ignored_hwnds)
+            .into_iter()
+            .find(|&(on, _)| on == monitor)
+            .map(|(_, hwnd)| HWND(hwnd as *mut std::ffi::c_void))?,
+        // SAFETY: `GetForegroundWindow` returns the current foreground HWND or null.
+        PauseReason::BorderlessFullscreen => unsafe { GetForegroundWindow() },
+        _ => return None,
+    };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut class = [0u16; 128];
+    // SAFETY: `class` is valid writable UTF-16 memory; a stale `hwnd` yields a length of zero.
+    let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let exe = query_hwnd_exe_basename(hwnd).unwrap_or_else(|| "unknown program".to_string());
+    Some(format!(
+        "class `{}` of {exe}",
+        String::from_utf16_lossy(&class[..len])
+    ))
 }
 
 #[cfg(windows)]
