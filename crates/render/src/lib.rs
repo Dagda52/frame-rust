@@ -24,6 +24,8 @@ pub mod scene_renderer;
 #[cfg(windows)]
 pub mod shared_present;
 mod spritesheet;
+#[cfg(windows)]
+pub mod still_frame;
 pub mod text;
 pub mod texture;
 pub mod timeline;

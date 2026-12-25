@@ -2423,6 +2423,8 @@ html, body {
   opacity: 0.48;
   pointer-events: none;
 }
+/* Waits for another setting: gray, but still under the mouse so its tooltip can say which one. */
+.win-setting-card.needs-other > * { opacity: 0.42; pointer-events: none; }
 
 /* Arabic: keep letters joined */
 html[dir="rtl"] * { letter-spacing: normal !important; }
