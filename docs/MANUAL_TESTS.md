@@ -441,3 +441,6 @@ Needs two displays of the same aspect ratio.
 - [ ] Update from the first release with the new updater to the next one: the app closes, the installer shows its progress bar and the app comes back.
 - [ ] Two monitors, the setting "decode a video once" on: an all-displays video and a YouTube stream show on both, pause when both are covered, and survive unplugging one.
 - [ ] A video set to stop after 10 s stays on its last picture, survives a fullscreen app and monitor sleep, and `Ctrl+Alt+R` plays it again.
+- [ ] "Free GPU memory when paused" and "Create wallpaper cache" both on: minimize a maximized window and the last picture shows at once, then the scene goes on (`#172`, not checked on screen yet).
+- [ ] Right-click the desktop while a heavy scene loads; the menu opens at once (`#168`).
+- [ ] A web wallpaper with sound and "mute when another app plays audio" keeps playing (`#157`).

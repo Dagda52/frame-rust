@@ -1,6 +1,7 @@
 # Project Progress
 
 ## Current Phase
+- **Unreleased (`main`, 2026-12-25)** — `#166` particles with a negative emitter speed move again; `#157` a web wallpaper no longer mutes itself; `#168` the desktop answers while a wallpaper loads; `#171` faster loading on idle Intel GPUs; `#162` window follows display scaling; `#158` shared video drawn at its own size; `#172` optional wallpaper cache (off). Open: rain drops in `3597772384` (`#156`), memory growth not reproduced, RustyDock freeze (`#155`).
 - **v3.2.0 (2026-12-24)** — released from `main`; notes in `docs/releases/v3.2.0.md`. The entries below marked unreleased are part of it.
 - **Unreleased (`main`, 2026-12-24)** — `#94`: the replay shortcut rewinds the running players (through a named event per worker) instead of starting a new worker, which blinked.
 - **Unreleased (`main`, 2026-12-24)** — `#94` after the owner's test: `Ctrl+Alt+R` was held by another program, so `Ctrl+Alt+Shift+R` replays too; a video shorter than its limit or almost over now ends on its last frame instead of looping and freezing; the option is hidden for pictures and GIFs on Windows. The back-and-forth the owner saw at the stop was not reproduced.
