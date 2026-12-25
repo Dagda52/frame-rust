@@ -930,6 +930,11 @@ html, body {
 .page-subtitle { margin: 2px 0 0 0; font-size: 12.5px; color: var(--text-tertiary); }
 .page-subtitle code { font-family: var(--font-mono); color: var(--text-secondary); }
 .header-actions { display: flex; align-items: center; gap: 8px; }
+/* The heading gives way to the buttons, whose names are longer in some languages. */
+@media (min-width: 1081px) {
+  .page-head-row { flex-wrap: wrap; }
+  .page-head-row > :first-child { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+}
 
 .win-card { background: var(--card-fill); border: 1px solid var(--stroke-card); border-top-color: var(--stroke-top); border-radius: 6px; padding: 16px; }
 .monitor-canvas { position: relative; height: 290px; background: #14171d; border: 1px solid var(--stroke-subtle); border-radius: 5px; overflow: hidden; }
