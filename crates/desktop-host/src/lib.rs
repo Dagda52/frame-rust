@@ -52,7 +52,9 @@ pub use host::{DesktopHost, DesktopHostConfig};
 #[cfg(any(windows, target_os = "linux"))]
 pub use input::{CursorSnapshot, project_cursor_to_monitors};
 #[cfg(windows)]
-pub use input::{poll_left_mouse_button, register_raw_mouse_input, sample_cursor_snapshot};
+pub use input::{
+    ctrl_is_down, poll_left_mouse_button, register_raw_mouse_input, sample_cursor_snapshot,
+};
 #[cfg(any(windows, target_os = "linux"))]
 pub use monitor::{DEFAULT_DPI, MonitorInfo, MonitorTopologyDiff, PixelRect};
 #[cfg(windows)]

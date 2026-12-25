@@ -9477,8 +9477,8 @@ enum SceneSurfaceInner {
 /// Manages one monitor's presentation surface configured for `Unorm` WE scene rendering.
 pub struct SceneMonitorSurface {
     inner: SceneSurfaceInner,
-    /// Marks the end of the last frame drawn here, so that the next one can wait for it.
-    in_flight: Cell<Option<wgpu::SubmissionIndex>>,
+    /// Marks the ends of the last two frames drawn here, the older one first.
+    in_flight: [Cell<Option<wgpu::SubmissionIndex>>; 2],
 }
 
 impl SceneMonitorSurface {
@@ -9493,7 +9493,7 @@ impl SceneMonitorSurface {
         surface.configure(gpu.device(), &config);
         Ok(Self {
             inner: SceneSurfaceInner::Wgpu { surface, config },
-            in_flight: Cell::new(None),
+            in_flight: Default::default(),
         })
     }
 
@@ -9509,7 +9509,7 @@ impl SceneMonitorSurface {
         let blt = crate::d3d11_blt::D3d11BltSurface::new(gpu, hwnd_isize, width, height)?;
         Ok(Self {
             inner: SceneSurfaceInner::D3d11Blt(blt),
-            in_flight: Cell::new(None),
+            in_flight: Default::default(),
         })
     }
 
@@ -9556,20 +9556,23 @@ impl SceneMonitorSurface {
     where
         F: FnOnce(&wgpu::TextureView, u32, u32),
     {
-        // One frame in flight at most. A graphics card that falls behind would otherwise let frames
-        // queue up, and the memory each queued frame takes is not given back: a few hundred MB
-        // after one slow moment (#156). The timeout only guards against a lost device.
-        if let Some(previous) = self.in_flight.take() {
+        // Two frames in flight at most: the CPU prepares one while the graphics card draws the
+        // other. A card that falls behind would otherwise let frames pile up, and the memory each
+        // queued frame takes is not given back: a few hundred MB after one slow moment (#156).
+        // The timeout only guards against a lost device.
+        let [older, newer] = &self.in_flight;
+        if let Some(frame) = older.take() {
             let _ = gpu.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(previous),
+                submission_index: Some(frame),
                 timeout: Some(std::time::Duration::from_secs(1)),
             });
         }
         let drawn = self.draw_and_present(gpu, draw);
-        let marker = gpu
-            .queue()
-            .submit(std::iter::empty::<wgpu::CommandBuffer>());
-        self.in_flight.set(marker);
+        older.set(newer.take());
+        newer.set(
+            gpu.queue()
+                .submit(std::iter::empty::<wgpu::CommandBuffer>()),
+        );
         drawn
     }
 

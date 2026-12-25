@@ -743,10 +743,21 @@ fn run_web_event_loop(
 
         let mut repin_behind_icons = false;
         let (lbutton_down, lbutton_pressed) = host.poll_left_mouse_button();
+        #[cfg(windows)]
+        let wheel = host.take_raw_wheel();
+        #[cfg(windows)]
+        let mut over_desktop = false;
         if let Some(cursor) = host.sample_cursor_now()
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
+            #[cfg(windows)]
+            {
+                over_desktop = cursor.over_desktop;
+                if wheel != 0 && cursor.over_desktop && !frame_desktop_host::ctrl_is_down() {
+                    view.forward_mouse_wheel(cursor.local_px.0, cursor.local_px.1, wheel);
+                }
+            }
             let pressed_down = cursor.over_desktop
                 && ((lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed));
@@ -811,6 +822,9 @@ fn run_web_event_loop(
             }
             prev_lbutton_down = lbutton_down;
         }
+        // The wheel is listened for only while the pointer is over the wallpaper.
+        #[cfg(windows)]
+        host.capture_wheel(over_desktop);
         #[cfg(windows)]
         if repin_behind_icons {
             host.ensure_behind_icons();

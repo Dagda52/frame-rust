@@ -50,6 +50,9 @@ pub enum GraphicsBackendPreference {
     Dx12WithVulkanFallback,
 }
 
+/// Resource descriptors (textures and buffers in bind groups) a device can hold at once.
+const MAX_NON_SAMPLER_BINDINGS: u32 = 1 << 17;
+
 /// Configuration for creating a `GpuContext`.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuContextConfig {
@@ -242,6 +245,10 @@ impl GpuContext {
                 // Effects passing a neighbourhood of UVs (outlines, oscilloscopes) need more
                 // varyings than the downlevel default allows.
                 max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
+                // Direct3D 12 allocates a heap for this many resource descriptors up front, and
+                // the default of a million costs some 30 MB that no scene uses. The heaviest
+                // scene tried needs a few thousand.
+                max_non_sampler_bindings: MAX_NON_SAMPLER_BINDINGS,
                 ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
             },
             default_queue: wgpu::QueueDescriptor {
