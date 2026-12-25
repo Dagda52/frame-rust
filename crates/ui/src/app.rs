@@ -389,6 +389,16 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    /// Says in the window that the video engine cannot load with this graphics driver (#167).
+    #[cfg(windows)]
+    fn push_vulkan_notice(&self) {
+        if frame_desktop_host::system::vulkan_is_outdated() {
+            let _ = self.webview.evaluate_script(
+                "window.__frameReceiveSetup && window.__frameReceiveSetup({state:'vulkanOutdated'});",
+            );
+        }
+    }
+
     fn push_trial(&self, trial: Option<&UiTrial>) {
         let Ok(json) = serde_json::to_string(&trial) else {
             return;
@@ -1867,6 +1877,8 @@ impl UiApp {
         };
         session.push_state(&snapshot);
         self.push_trial();
+        #[cfg(windows)]
+        session.push_vulkan_notice();
         #[cfg(target_os = "linux")]
         if let Some(setup) = &self.setup {
             session.push_setup(setup.notice());

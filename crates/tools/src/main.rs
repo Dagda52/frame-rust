@@ -81,6 +81,10 @@ fn main() -> ExitCode {
         eprintln!("Worker panic at {loc}: {msg}");
     }));
 
+    // A video library that cannot load must end in our own message, not in a Windows box (#167).
+    #[cfg(windows)]
+    frame_desktop_host::system::suppress_loader_error_dialogs();
+
     #[cfg(target_os = "linux")]
     linux::init_logging();
 
@@ -1057,7 +1061,16 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mpv_lib = if force_builtin_media || frame_web::is_image_media_path(&media_path) {
         None
     } else {
-        MpvLibrary::load(mpv_dll).ok()
+        MpvLibrary::load(mpv_dll)
+            .inspect_err(|e| {
+                if frame_desktop_host::system::vulkan_is_outdated() {
+                    eprintln!(
+                        "vulkan-1.dll is missing or too old for the video library; update the graphics driver"
+                    );
+                }
+                eprintln!("video library unavailable, using the built-in player: {e}");
+            })
+            .ok()
     };
     let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
     let span_all = has_flag(flag_args, "--span");

@@ -782,6 +782,7 @@
   "setup.enable": "Activar",
   "setup.notInstalled": "Los fondos necesitan la extensión de GNOME de frame-rust. Instala el paquete frame-rust (o los archivos de la extensión) y vuelve a iniciar sesión.",
   "setup.needsRelogin": "Cierra sesión y vuelve a entrar para terminar la instalación.",
+  "setup.vulkanOutdated": "El controlador de tu tarjeta gráfica es demasiado antiguo para el motor de vídeo: los vídeos se reproducen en modo básico y las emisiones de YouTube están desactivadas. Actualiza el controlador o instala el runtime de Vulkan desde vulkan.lunarg.com.",
   "setup.outdated": "frame-rust se ha actualizado. Cierra sesión y vuelve a entrar para cargar su nueva extensión de GNOME. Hasta entonces, las ventanas y la pantalla de bloqueo no pausan los fondos.",
   "setup.disabled": "La extensión de GNOME de frame-rust está desactivada.",
   "setup.allDisabled": "Todas las extensiones de GNOME están desactivadas. Actívalas en la aplicación Extensiones para mostrar fondos.",

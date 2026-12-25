@@ -674,6 +674,7 @@
   "setup.enable": "启用",
   "setup.notInstalled": "显示壁纸需要 frame-rust GNOME 扩展。请安装 frame-rust 软件包（或扩展文件），然后注销并重新登录。",
   "setup.needsRelogin": "请注销并重新登录以完成设置。",
+  "setup.vulkanOutdated": "显卡驱动版本过旧，视频引擎无法使用：视频将以基础模式播放，YouTube 串流不可用。请更新显卡驱动，或从 vulkan.lunarg.com 安装 Vulkan 运行时。",
   "setup.outdated": "frame-rust 已更新。请注销并重新登录以加载新的 GNOME 扩展。在此之前，窗口和锁屏不会暂停壁纸。",
   "setup.disabled": "frame-rust GNOME 扩展已关闭。",
   "setup.allDisabled": "所有 GNOME 扩展均已关闭。请在“扩展”应用中开启以显示壁纸。",

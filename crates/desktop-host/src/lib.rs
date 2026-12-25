@@ -27,6 +27,8 @@ pub mod pause;
 #[cfg(windows)]
 pub mod raii;
 #[cfg(windows)]
+pub mod system;
+#[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
 pub mod window;
