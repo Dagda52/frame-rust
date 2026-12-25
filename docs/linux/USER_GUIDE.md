@@ -89,13 +89,16 @@ Plasma wallpaper plugin so that icons stay visible and Plasma handles desktop cl
 1. Install the Qt 6 Wayland Compositor QML module including XdgShell. On Debian-based systems
    the package is `qml6-module-qtwayland-compositor`. On Arch install `qt6-wayland`.
    ```sh
-   Debian/Ubuntu: sudo apt install qml6-module-qtwayland-compositor
-   Arch: sudo pacman -S qt6-wayland
+   # Debian and Ubuntu
+   sudo apt install qml6-module-qtwayland-compositor
+   # Arch
+   sudo pacman -S qt6-wayland
    ```
-2. The Debian and Arch packages include the Frame plugin. For a source build, run the following command in the repository root.
-```
+2. The Debian and Arch packages include the Frame plugin. For a source build, run this in the
+   repository root:
+   ```sh
    kpackagetool6 --type Plasma/Wallpaper --install linux/plasma/io.github.frame_rust.wallpaper
-```
+   ```
 
 3. Right-click each desktop you want to use, open **Desktop and Wallpaper** settings, select
    **Frame** as the wallpaper type and apply. Then start a wallpaper in Frame.
