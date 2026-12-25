@@ -518,6 +518,7 @@ impl SceneRenderBundle {
                 .map_err(|e| e.to_string())?;
             (gpu, ms)
         };
+        let device_ms = started.elapsed().as_millis();
         let _awake = gpu.keep_awake();
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
@@ -586,7 +587,7 @@ impl SceneRenderBundle {
         #[cfg(windows)]
         let shaders = frame_render::shader_store::finish_load().map_or(String::new(), |shaders| {
             format!(
-                " ({} shaders from the cache, {} compiled, {} KB written)",
+                ", {} shaders from the cache, {} compiled, {} KB written",
                 shaders.reused,
                 shaders.compiled,
                 shaders.written.div_ceil(1024)
@@ -595,7 +596,7 @@ impl SceneRenderBundle {
         #[cfg(not(windows))]
         let shaders = "";
         println!(
-            "Scene loaded in {} ms{shaders}",
+            "Scene loaded in {} ms ({device_ms} ms for the graphics device{shaders})",
             started.elapsed().as_millis()
         );
 

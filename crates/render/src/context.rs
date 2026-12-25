@@ -269,6 +269,18 @@ impl GpuContext {
             lost_flag.store(true, Ordering::Release);
         });
 
+        // The wallpaper opens the device again after each pause that frees memory: this one, without
+        // starting the others to choose.
+        #[cfg(windows)]
+        // SAFETY: The device is only asked for the identifier of its adapter.
+        if let Some(raw) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
+            // SAFETY: Reads a value of a live device.
+            let luid = unsafe { raw.raw_device().GetAdapterLuid() };
+            wgpu::hal::dx12::frame_rust::open_only_adapter(
+                u64::from(luid.HighPart as u32) << 32 | u64::from(luid.LowPart),
+            );
+        }
+
         Ok(Self {
             instance,
             adapter,
