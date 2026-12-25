@@ -2439,13 +2439,11 @@ impl ParticleLayer {
                     instantaneous,
                     ..
                 } => {
-                    // Scale emission rate by `count_mult` and cap steady-state rate to `max_count / avg_lifetime`
-                    // so high-rate / low-maxcount systems (like `rainperspective` with `count=0.1`) stream
-                    // continuously instead of bursting to full capacity and stalling into pulsing waves.
+                    // As in Wallpaper Engine, the emitter runs at its full rate until the system is
+                    // full and then waits for particles to die. A system that fills faster than they
+                    // die sends them in waves: the flock of birds in Workshop 3597772384.
                     let desired = *rate * self.rate_mult * self.count_mult;
-                    let steady_cap = (self.max_count as f32 / self.avg_lifetime.max(0.1)) * 0.98;
-                    let eff_rate = desired.min(steady_cap.max(1.0));
-                    (eff_rate, if do_burst { *instantaneous } else { 0 })
+                    (desired, if do_burst { *instantaneous } else { 0 })
                 }
             };
             let Some(anchor) = self.emitter_anchor(self.emitter_cps[idx], cursor_local) else {
