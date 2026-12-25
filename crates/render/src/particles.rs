@@ -260,8 +260,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // RG88 normal map: XY in `.rg`.
             nxy = n_raw.rg * 2.0 - vec2<f32>(1.0, 1.0);
         }
-        let off_dir = in.tangents.xy * nxy.x + in.tangents.zw * nxy.y;
-        offset = vec2<f32>(off_dir.x, -off_dir.y) * (u.params.z * mask * color.a);
+        // As WE's `ComputeScreenRefractionTangents` on Direct3D: the quad's axes read as rows,
+        // and +y of the offset goes down the screen, so a drop mirrors what is behind it.
+        let off_dir = vec2<f32>(dot(in.tangents.xy, nxy), dot(in.tangents.zw, nxy));
+        offset = off_dir * (u.params.z * mask * color.a);
     }
 
     let inv_w = 1.0 / max(abs(in.clip_pos.w), 1e-4);

@@ -1078,7 +1078,9 @@ impl WallpaperSupervisor {
                     self.completed_network_bytes = self
                         .completed_network_bytes
                         .saturating_add(take_slot_bytes(&slot.telemetry));
-                    if !exit.success() {
+                    if exit.success() {
+                        tracing::info!(monitor = %slot.monitor_key, "wallpaper worker exited");
+                    } else {
                         let detail = read_last_worker_error_line();
                         let msg = detail.unwrap_or_else(|| {
                             format!("Worker ({}) exited with status {exit}", slot.monitor_key)
@@ -1138,7 +1140,9 @@ impl WallpaperSupervisor {
                     self.completed_network_bytes = self
                         .completed_network_bytes
                         .saturating_add(take_slot_bytes(&slot.telemetry));
-                    if !exit.success() {
+                    if exit.success() {
+                        tracing::info!(monitor = %slot.monitor_key, "wallpaper worker exited");
+                    } else {
                         let detail = read_last_worker_error_line();
                         let msg = detail.unwrap_or_else(|| {
                             format!("Worker ({}) exited with status {exit}", slot.monitor_key)

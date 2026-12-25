@@ -32,7 +32,8 @@ use crate::monitor::{
     enumerate_monitors,
 };
 use crate::pause::{
-    PauseReason, evaluate_app_rule_mute, evaluate_pause_states, sample_live_pause_signals,
+    PauseReason, describe_covering_window, evaluate_app_rule_mute, evaluate_pause_states,
+    sample_live_pause_signals,
 };
 use crate::raii::{
     FrameTimer, OwnedHwnd, PowerNotifyGuard, WindowClassGuard, WtsSessionNotifyGuard, to_wide_null,
@@ -493,6 +494,24 @@ impl DesktopHost {
                 .iter()
                 .all(|(name, reason)| self.last_pause_states.get(name) == Some(reason));
         if !unchanged {
+            for monitor in &self.monitors_cache {
+                let Some(&(_, reason)) = evaluated
+                    .iter()
+                    .find(|(name, _)| *name == monitor.device_name)
+                else {
+                    continue;
+                };
+                if self.last_pause_states.get(&monitor.device_name) == Some(&reason) {
+                    continue;
+                }
+                // The worker's stderr is `worker-last.log`.
+                if let Some(window) = describe_covering_window(monitor.handle, reason, &ignored) {
+                    eprintln!(
+                        "paused on {}: {reason:?}, covered by {window}",
+                        monitor.device_name
+                    );
+                }
+            }
             let map = Arc::make_mut(&mut self.last_pause_states);
             map.clear();
             for (name, reason) in evaluated {

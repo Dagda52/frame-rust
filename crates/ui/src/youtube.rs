@@ -271,6 +271,13 @@ pub fn save_youtube_stream_wallpaper(
                     .to_string(),
             );
             #[cfg(windows)]
+            if frame_desktop_host::system::vulkan_is_outdated() {
+                return Err(
+                    "Direct YouTube streaming needs a newer Vulkan file (vulkan-1.dll). Update your graphics driver, or click Download & Save for smaller videos."
+                        .to_string(),
+                );
+            }
+            #[cfg(windows)]
             return Err(
                 "Direct YouTube streaming requires libmpv-2.dll (not found). Use a release build with libmpv-2.dll, or click Download & Save for smaller videos."
                     .to_string(),

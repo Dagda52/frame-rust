@@ -6,6 +6,7 @@
 //! `alpha`, `origin`, `scale`, and `angles` updates are applied purely via the 80-byte
 //! uniform buffer with zero texture re-uploads.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -883,13 +884,64 @@ fn shared_font(bytes: Vec<u8>) -> Result<Arc<LazyFont>, String> {
     Ok(font)
 }
 
-/// The system fallback font for `text`, only when it has a printable character `primary` lacks.
-fn fallback_for(primary: &Font, text: &str) -> Option<Arc<Font>> {
-    text.chars()
-        .any(|c| !c.is_whitespace() && !c.is_control() && primary.lookup_glyph_index(c) == 0)
-        .then(cjk_fallback_font)
-        .flatten()
-        .map(|fallback| fallback.for_text(text))
+/// Code points that change how neighbours look but never draw anything themselves, such as the
+/// variation selector in "\u{263E}\u{FE0E}". A font without them would draw an empty box.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// `text` without the code points that are never drawn.
+fn drawable(text: &str) -> Cow<'_, str> {
+    if text.contains(is_invisible) {
+        Cow::Owned(text.chars().filter(|&c| !is_invisible(c)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// The system fallback fonts `text` needs, only for printable characters `primary` lacks: CJK
+/// first, then symbols such as the moon signs, which the CJK fonts do not have.
+fn fallbacks_for(primary: &Font, text: &str) -> Vec<Arc<Font>> {
+    let mut missing: Vec<char> = text
+        .chars()
+        .filter(|&c| !c.is_whitespace() && !c.is_control() && primary.lookup_glyph_index(c) == 0)
+        .collect();
+    let mut fonts = Vec::new();
+    for fallback in [cjk_fallback_font, symbol_fallback_font] {
+        if missing.is_empty() {
+            break;
+        }
+        let Some(font) = fallback().map(|fallback| fallback.for_text(text)) else {
+            continue;
+        };
+        let before = missing.len();
+        missing.retain(|&c| font.lookup_glyph_index(c) == 0);
+        if missing.len() < before {
+            fonts.push(font);
+        }
+    }
+    fonts
+}
+
+fn symbol_fallback_font() -> Option<&'static LazyFont> {
+    static FALLBACK: OnceLock<Option<LazyFont>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            #[cfg(not(target_os = "linux"))]
+            let path = system_font_path(&[r"C:\Windows\Fonts\seguisym.ttf"])?;
+            #[cfg(target_os = "linux")]
+            let path = system_font_path(&["NotoSansSymbols2-Regular.ttf", "DejaVuSans.ttf"])?;
+            let settings = FontSettings {
+                collection_index: 0,
+                scale: 96.0,
+                ..FontSettings::default()
+            };
+            LazyFont::new(FontSource::File(path), settings).ok()
+        })
+        .as_ref()
 }
 
 fn cjk_fallback_font() -> Option<&'static LazyFont> {
@@ -922,24 +974,23 @@ fn cjk_fallback_font() -> Option<&'static LazyFont> {
         .as_ref()
 }
 
-/// Appends `text` to `layout`, switching to `fonts[1]` (system CJK/Unicode fallback) for any
-/// printable character missing from the primary font `fonts[0]` (#93).
+/// Appends `text` to `layout`, taking each printable character from the first font that has it:
+/// the primary font `fonts[0]`, then the system fallbacks (#93).
 fn append_text_with_fallback(layout: &mut Layout, fonts: &[&Font], text: &str, px_size: f32) {
     if fonts.len() < 2 {
         layout.append(fonts, &TextStyle::new(text, px_size, 0));
         return;
     }
-    let primary = fonts[0];
-    let fallback = fonts[1];
     let mut run_start = 0usize;
     let mut run_font_idx = 0usize;
     for (byte_idx, ch) in text.char_indices() {
-        let want_idx = if ch.is_whitespace() || primary.lookup_glyph_index(ch) != 0 {
+        let want_idx = if ch.is_whitespace() {
             0
-        } else if fallback.lookup_glyph_index(ch) != 0 {
-            1
         } else {
-            0
+            fonts
+                .iter()
+                .position(|font| font.lookup_glyph_index(ch) != 0)
+                .unwrap_or(0)
         };
         if byte_idx > run_start && want_idx != run_font_idx {
             layout.append(
@@ -971,11 +1022,11 @@ fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f3
         wrap_style: WrapStyle::Word,
         wrap_hard_breaks: true,
     };
-    let fallback = fallback_for(font, text);
-    let fonts_storage: Vec<&Font> = match &fallback {
-        Some(fb) => vec![font, fb],
-        None => vec![font],
-    };
+    let text = &*drawable(text);
+    let fallbacks = fallbacks_for(font, text);
+    let fonts_storage: Vec<&Font> = std::iter::once(font)
+        .chain(fallbacks.iter().map(|fallback| &**fallback))
+        .collect();
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
     append_text_with_fallback(&mut layout, &fonts_storage, text, px_size);
@@ -1063,11 +1114,11 @@ fn rasterize_text_rgba_tinted(
         wrap_hard_breaks: true,
     };
 
-    let fallback = fallback_for(font, text);
-    let fonts: Vec<&Font> = match &fallback {
-        Some(fb) => vec![font, fb],
-        None => vec![font],
-    };
+    let text = &*drawable(text);
+    let fallbacks = fallbacks_for(font, text);
+    let fonts: Vec<&Font> = std::iter::once(font)
+        .chain(fallbacks.iter().map(|fallback| &**fallback))
+        .collect();
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
     append_text_with_fallback(&mut layout, &fonts, text, px_size);
@@ -1310,5 +1361,24 @@ fn cjk_date_text_rasterizes_glyphs_via_system_fallback_even_with_latin_primary_f
     assert!(
         non_zero_alpha > 200,
         "expected CJK fallback glyphs to paint visible pixels, got {non_zero_alpha}"
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_moon_sign_with_a_variation_selector_draws_one_glyph() {
+    assert_eq!(drawable("\u{263E}\u{FE0E}"), "\u{263E}");
+    let Some(bytes) = load_system_font_candidates(&[r"C:\Windows\Fonts\arial.ttf"]) else {
+        return;
+    };
+    let font = Font::from_bytes(bytes, FontSettings::default()).expect("latin font");
+    if symbol_fallback_font().is_none() {
+        return;
+    }
+    let fallbacks = fallbacks_for(&font, "\u{263E}");
+    assert!(
+        fallbacks
+            .iter()
+            .any(|f| f.lookup_glyph_index('\u{263E}') != 0)
     );
 }

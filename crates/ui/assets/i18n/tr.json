@@ -730,6 +730,7 @@
   "setup.enable": "Etkinleştir",
   "setup.notInstalled": "Duvar kağıtları için frame-rust GNOME uzantısı gerekir. frame-rust paketini (veya uzantı dosyalarını) kurun, ardından oturumu kapatıp yeniden açın.",
   "setup.needsRelogin": "Kurulumu tamamlamak için oturumu kapatıp yeniden açın.",
+  "setup.vulkanOutdated": "Ekran kartı sürücün video motoru için çok eski; videolar temel modda oynuyor ve YouTube yayınları kapalı. Ekran kartı sürücünü güncelle ya da vulkan.lunarg.com adresinden Vulkan çalışma zamanını kur.",
   "setup.outdated": "frame-rust güncellendi. Yeni GNOME uzantısını yüklemek için oturumu kapatıp yeniden açın. O zamana kadar pencereler ve kilit ekranı duvar kağıtlarını duraklatmaz.",
   "setup.disabled": "frame-rust GNOME uzantısı kapalı.",
   "setup.allDisabled": "Tüm GNOME uzantıları kapalı. Duvar kağıtlarını göstermek için Uzantılar uygulamasından açın.",
