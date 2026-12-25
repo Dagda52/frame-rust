@@ -93,7 +93,7 @@ Library, Discover, Now Playing, displays and settings. The window takes its colo
 - **Discover** searches Steam Workshop (with Wallpaper Engine), Wallhaven, NASA, Wikimedia Commons and MotionBGs, and links out to Wallsflow.
 - **Browse a folder** to look through its wallpapers with moving previews and add the ones you want, or just drag files onto the window.
 
-The interface is available in English, Turkish, Spanish, Arabic and Simplified Chinese.
+The interface is available in English, Turkish, Spanish, Arabic, Russian and Simplified Chinese.
 
 ## Now Playing
 

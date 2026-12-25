@@ -1,4 +1,5 @@
-//! Tiny hand-rolled runtime lookup for embedded UI translation catalogs (`zh-CN`, `tr`, and `es`).
+//! Tiny hand-rolled runtime lookup for embedded UI translation catalogs (`zh-CN`, `tr`, `es`, `ar`,
+//! and `ru`).
 //!
 //! English remains the default and fallback language: [`tr`] only reads an embedded JSON catalog
 //! when the selected language matches one of the bundled translations, and callers always supply
@@ -7,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::protocol::{AR_JSON, ES_JSON, TR_JSON, ZH_CN_JSON};
+use crate::protocol::{AR_JSON, ES_JSON, RU_JSON, TR_JSON, ZH_CN_JSON};
 
 fn zh_cn_catalog() -> &'static HashMap<String, String> {
     static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -29,6 +30,11 @@ fn ar_catalog() -> &'static HashMap<String, String> {
     CATALOG.get_or_init(|| serde_json::from_str(AR_JSON).unwrap_or_default())
 }
 
+fn ru_catalog() -> &'static HashMap<String, String> {
+    static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
+    CATALOG.get_or_init(|| serde_json::from_str(RU_JSON).unwrap_or_default())
+}
+
 /// Looks up `key` in the catalog for `language`; returns `None` for English or missing keys.
 #[must_use]
 pub fn tr(language: &str, key: &str) -> Option<&'static str> {
@@ -41,6 +47,7 @@ pub fn tr(language: &str, key: &str) -> Option<&'static str> {
         "tr" => tr_catalog().get(key).map(String::as_str),
         "es" => es_catalog().get(key).map(String::as_str),
         "ar" => ar_catalog().get(key).map(String::as_str),
+        "ru" => ru_catalog().get(key).map(String::as_str),
         _ => None,
     }
 }
@@ -51,6 +58,7 @@ fn linux_text(language: &str, key: &str) -> Option<&'static str> {
     let catalog = match language {
         "zh-CN" => zh_cn_catalog(),
         "tr" => tr_catalog(),
+        "ru" => ru_catalog(),
         _ => {
             return match key {
                 "toast.autostartEnabled" => Some("Start at login enabled"),
@@ -97,6 +105,26 @@ mod tests {
         );
         for key in zh_cn_catalog().keys() {
             assert!(tr("es", key).is_some(), "missing Spanish key: {key}");
+        }
+    }
+
+    #[test]
+    fn russian_catalog_has_every_key_and_placeholder() {
+        fn placeholders(text: &str) -> std::collections::BTreeSet<&str> {
+            text.split('{')
+                .skip(1)
+                .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+                .collect()
+        }
+        assert_eq!(tr("ru", "tray.exit"), Some("Выход"));
+        for (key, text) in tr_catalog() {
+            let russian = ru_catalog().get(key).map(String::as_str);
+            assert!(russian.is_some(), "missing Russian key: {key}");
+            assert_eq!(
+                placeholders(russian.unwrap_or_default()),
+                placeholders(text),
+                "{key}"
+            );
         }
     }
 

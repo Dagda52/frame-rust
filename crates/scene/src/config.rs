@@ -352,7 +352,7 @@ impl MusicWallpaperConfig {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, or `"ru"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -1014,6 +1014,7 @@ impl AppSettings {
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
             value if value.split(['-', '_']).next() == Some("es") => "es".to_string(),
             "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar".to_string(),
+            "ru" | "ru-ru" | "ru_ru" => "ru".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);
@@ -1465,6 +1466,15 @@ mod tests {
         let tr_roundtrip: AppSettings =
             serde_json::from_str(&tr_cfg.to_pretty_json().unwrap()).unwrap();
         assert_eq!(tr_roundtrip.language, "tr");
+
+        for language in ["ru", "ru-RU", "ru_RU"] {
+            let mut russian = AppSettings {
+                language: language.to_string(),
+                ..AppSettings::default()
+            };
+            russian.sanitize();
+            assert_eq!(russian.language, "ru");
+        }
 
         for language in ["es", "es-ES", "es_CO", "es-MX"] {
             let mut spanish = AppSettings {
