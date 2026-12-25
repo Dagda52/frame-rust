@@ -13,6 +13,8 @@ members = [
     "crates/tools",
     "xtask",
 ]
+# A copy of `wgpu-hal`; see `[patch.crates-io]` below.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "3.3.0"
@@ -41,3 +43,8 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# `wgpu-hal` 31.0.1 as published, with the hooks of `src/dx12/frame_rust.rs`. To update it, copy the
+# new version from crates.io and add that file and the calls to it again.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
