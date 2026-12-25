@@ -19,6 +19,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use serde_json::Value;
 #[cfg(windows)]
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CallDevToolsProtocolMethodCompletedHandler;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -27,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 #[cfg(windows)]
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING};
 #[cfg(windows)]
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 #[cfg(windows)]
@@ -671,6 +673,35 @@ impl WebWallpaperView {
         self.webview
             .evaluate_script(&js)
             .map_err(|e| WebError::WebView(e.to_string()))
+    }
+
+    /// Gives the wheel to the page through the browser's own input pipeline, so that it scrolls a
+    /// settings panel like a real wheel would (#111). A posted `WM_MOUSEWHEEL` does not work here:
+    /// Chromium hands it on to the window under the pointer, which is the desktop. `x` and `y` are
+    /// physical pixels on the monitor; `delta` is 120 per notch, positive away from the user.
+    pub fn forward_mouse_wheel(&self, x: i32, y: i32, delta: i32) {
+        // The protocol counts in CSS pixels, and a positive `deltaY` scrolls down.
+        let css = |physical: i32| physical as f32 / self.dpi_scale;
+        let message = format!(
+            r#"{{"type":"mouseWheel","x":{},"y":{},"deltaX":0,"deltaY":{}}}"#,
+            css(x),
+            css(y),
+            -delta
+        );
+        let method = HSTRING::from("Input.dispatchMouseEvent");
+        let parameters = HSTRING::from(message);
+        // SAFETY: both strings are NUL-terminated and live for the call, which copies them; no
+        // completion handler is wanted.
+        let sent = unsafe {
+            self.webview.webview().CallDevToolsProtocolMethod(
+                &method,
+                &parameters,
+                None::<&ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>,
+            )
+        };
+        if let Err(err) = sent {
+            tracing::debug!(error = %err, "wheel not delivered to the page");
+        }
     }
 
     /// Forwards a primary mouse button press or release (plus `click` on release) into the DOM.

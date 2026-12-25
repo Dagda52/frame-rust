@@ -1166,6 +1166,7 @@ dependencies = [
  "sha2",
  "tracing",
  "webkit2gtk",
+ "webview2-com",
  "windows 0.62.2",
  "wry",
 ]

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -26,7 +26,9 @@ use windows::core::{GUID, PCWSTR};
 
 use crate::embed::{DesktopEmbedTarget, probe_and_prepare_desktop, refresh_desktop_surface};
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
-use crate::input::{CursorSnapshot, decode_raw_mouse_buttons, register_raw_mouse_input};
+use crate::input::{
+    CursorSnapshot, decode_raw_mouse, register_raw_mouse_input, unregister_raw_mouse_input,
+};
 use crate::monitor::{
     MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors,
@@ -54,6 +56,7 @@ struct ObserverFlags {
     cursor_dirty: AtomicBool,
     raw_lbutton_downs: AtomicU32,
     raw_lbutton_ups: AtomicU32,
+    raw_wheel: AtomicI32,
     power_changed: AtomicBool,
     session_locked: AtomicBool,
     quit_requested: AtomicBool,
@@ -68,6 +71,7 @@ impl ObserverFlags {
             cursor_dirty: AtomicBool::new(false),
             raw_lbutton_downs: AtomicU32::new(0),
             raw_lbutton_ups: AtomicU32::new(0),
+            raw_wheel: AtomicI32::new(0),
             power_changed: AtomicBool::new(false),
             session_locked: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
@@ -91,6 +95,8 @@ pub struct DesktopHost {
     flags: Box<ObserverFlags>,
     last_cursor: Option<CursorSnapshot>,
     last_pause_states: Arc<HashMap<String, PauseReason>>,
+    /// Whether [`Self::capture_wheel`] has raw mouse input on.
+    capturing_wheel: bool,
     last_app_rule_mute: bool,
     frame_timer: Option<FrameTimer>,
 }
@@ -211,6 +217,7 @@ impl DesktopHost {
             flags,
             last_cursor: None,
             last_pause_states: Arc::new(HashMap::new()),
+            capturing_wheel: false,
             last_app_rule_mute: false,
             frame_timer: FrameTimer::new(),
         };
@@ -285,6 +292,29 @@ impl DesktopHost {
     /// after initialization (used on-demand only for interactive wallpapers with cursor handlers).
     pub fn enable_raw_mouse_input_now(&self) -> Result<()> {
         register_raw_mouse_input(self.observer_hwnd.raw())
+    }
+
+    /// Listens for the wheel only while `wanted`, so that mouse movement elsewhere does not wake
+    /// the thread. Not for hosts that keep raw mouse input on for buttons.
+    pub fn capture_wheel(&mut self, wanted: bool) {
+        if wanted == self.capturing_wheel {
+            return;
+        }
+        let changed = if wanted {
+            register_raw_mouse_input(self.observer_hwnd.raw())
+        } else {
+            unregister_raw_mouse_input()
+        };
+        match changed {
+            Ok(()) => self.capturing_wheel = wanted,
+            Err(err) => tracing::warn!(error = %err, "could not change wheel capture"),
+        }
+    }
+
+    /// Takes the wheel movement since the previous call (120 per notch).
+    #[must_use]
+    pub fn take_raw_wheel(&self) -> i32 {
+        self.flags.raw_wheel.swap(0, Ordering::AcqRel)
     }
 
     /// Polls the current and latched primary-button state.
@@ -618,11 +648,14 @@ unsafe extern "system" fn observer_wnd_proc(
                 }
                 WM_INPUT => {
                     flags.cursor_dirty.store(true, Ordering::Release);
-                    let (left_down, left_up) = decode_raw_mouse_buttons(lparam);
-                    if left_down {
+                    let mouse = decode_raw_mouse(lparam);
+                    if mouse.wheel != 0 {
+                        flags.raw_wheel.fetch_add(mouse.wheel, Ordering::AcqRel);
+                    }
+                    if mouse.left_down {
                         flags.raw_lbutton_downs.fetch_add(1, Ordering::AcqRel);
                     }
-                    if left_up {
+                    if mouse.left_up {
                         flags.raw_lbutton_ups.fetch_add(1, Ordering::AcqRel);
                     }
                 }

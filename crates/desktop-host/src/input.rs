@@ -7,16 +7,16 @@ use std::mem::size_of;
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 #[cfg(windows)]
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON};
 #[cfg(windows)]
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_LEFT_BUTTON_UP, WindowFromPoint,
+    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL, WindowFromPoint,
 };
 
 #[cfg(windows)]
@@ -61,6 +61,30 @@ pub fn register_raw_mouse_input(observer_hwnd: HWND) -> Result<()> {
     // SAFETY: `device` is a properly initialized single-element slice targeting `observer_hwnd`.
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
         .map_err(|e| win32_err("RegisterRawInputDevices", e))
+}
+
+/// Stops the raw mouse input that [`register_raw_mouse_input`] started.
+#[cfg(windows)]
+pub fn unregister_raw_mouse_input() -> Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+
+    // SAFETY: a properly initialised single-element slice; removal takes no target window.
+    unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
+        .map_err(|e| win32_err("RegisterRawInputDevices", e))
+}
+
+/// `true` while a Ctrl key is held. Ctrl with the wheel resizes the desktop icons.
+#[cfg(windows)]
+#[must_use]
+pub fn ctrl_is_down() -> bool {
+    // SAFETY: a read-only key state query.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) };
+    state < 0
 }
 
 /// Reads the current virtual cursor coordinates and projects them onto `monitors`,
@@ -159,12 +183,22 @@ pub fn poll_left_mouse_button() -> (bool, bool) {
     (is_down, was_pressed)
 }
 
+/// What one raw mouse packet says about the buttons and the wheel.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RawMouse {
+    pub left_down: bool,
+    pub left_up: bool,
+    /// Wheel movement, 120 per notch, positive away from the user.
+    pub wheel: i32,
+}
+
 /// Decodes primary mouse button down/up transitions from a `WM_INPUT` message (`LPARAM`).
 ///
 /// Returns `(left_down, left_up)` without allocating or blocking the Win32 input queue.
 #[must_use]
 #[cfg(windows)]
-pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
+pub fn decode_raw_mouse(lparam: LPARAM) -> RawMouse {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let hraw = HRAWINPUT(lparam.0 as *mut _);
@@ -180,14 +214,24 @@ pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
         )
     };
     if written == u32::MAX || written == 0 || raw.header.dwType != RIM_TYPEMOUSE.0 {
-        return (false, false);
+        return RawMouse::default();
     }
     // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE.0` guarantees the `mouse` union field is active,
     // and `usButtonFlags` is valid for standard `RAWMOUSE` packets.
     let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
     let left_down = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
     let left_up = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_UP) != 0;
-    (left_down, left_up)
+    let wheel = if (u32::from(btn_flags) & RI_MOUSE_WHEEL) != 0 {
+        // SAFETY: with `RI_MOUSE_WHEEL` set, `usButtonData` holds the signed wheel movement.
+        i32::from(unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonData }.cast_signed())
+    } else {
+        0
+    };
+    RawMouse {
+        left_down,
+        left_up,
+        wheel,
+    }
 }
 
 #[cfg(windows)]
