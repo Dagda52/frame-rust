@@ -25,8 +25,8 @@ use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
 use smithay_client_toolkit::{delegate_compositor, delegate_xdg_shell, delegate_xdg_window};
-use wayland_client::protocol::wl_output;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::{wl_output, wl_shm::WlShm};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
@@ -217,6 +217,7 @@ impl WindowRole {
 pub struct WallpaperWindow {
     window: WindowRole,
     connection: Connection,
+    plasma_shm: Option<WlShm>,
     shared: Arc<WindowShared>,
     fractional_scale: Option<WpFractionalScaleV1>,
     monitor: MonitorInfo,
@@ -236,7 +237,7 @@ impl WallpaperWindow {
         let shared = Arc::new(WindowShared::default());
         let surface = state.compositor_state.create_surface(qh).into();
         let window = match kind {
-            BackendKind::GnomeShell => {
+            BackendKind::GnomeShell | BackendKind::Plasma => {
                 let shell = state.xdg_shell.as_ref().ok_or_else(|| {
                     DesktopHostError::Wayland("compositor lacks xdg_wm_base".to_owned())
                 })?;
@@ -282,6 +283,11 @@ impl WallpaperWindow {
         Ok(Self {
             window,
             connection: connection.clone(),
+            plasma_shm: if kind == BackendKind::Plasma && !state.gpu_buffers {
+                state.shm.as_ref().map(|shm| shm.wl_shm().clone())
+            } else {
+                None
+            },
             shared,
             fractional_scale,
             monitor,
@@ -322,6 +328,13 @@ impl WallpaperWindow {
     #[must_use]
     pub const fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    /// The nested Plasma compositor's target when it cannot import GPU buffers.
+    /// The renderer must stop presenting before this window is dropped.
+    #[must_use]
+    pub fn plasma_shm_target(&self) -> Option<(WlSurface, WlShm)> {
+        Some((self.window.wl_surface().clone(), self.plasma_shm.clone()?))
     }
 
     pub(crate) fn enable_pointer_input(&self) {

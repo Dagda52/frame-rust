@@ -59,6 +59,7 @@ fn view(root: &Path, allow_web_redirects: bool) -> WebWallpaperView {
     let target = LinuxMonitorTarget {
         connector: "Meta-0".to_string(),
         logical_origin: (0, 0),
+        private_display: None,
         layer_shell: false,
         interactive: false,
         allow_web_redirects,
@@ -319,6 +320,7 @@ addEventListener("mouseup", e => { if (!e.isTrusted) ++window.syntheticClicks; }
         let target = LinuxMonitorTarget {
             connector: "test".to_string(),
             logical_origin: (geometry.x(), geometry.y()),
+            private_display: None,
             layer_shell: true,
             interactive,
             allow_web_redirects: false,

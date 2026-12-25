@@ -2,8 +2,8 @@
 //!
 //! `libEGL` is loaded at runtime through `khronos-egl` (`dynamic` feature) and
 //! `libwayland-egl.so.1` through `libloading`, so no EGL or `wayland-egl` development package
-//! is needed to build. An [`EglWindow`] owns a `wl_egl_window`, an EGL window surface and an
-//! OpenGL context; it is created, made current, used and dropped on the render thread only.
+//! is needed to build. An [`EglWindow`] owns an OpenGL context and either a Wayland
+//! window or an offscreen pixel buffer. It lives entirely on the render thread.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use khronos_egl as egl;
 use libloading::Library;
 
+use super::shm::{Presenter, Target};
 use crate::error::{Result, VideoError};
 
 /// `EGL_PLATFORM_WAYLAND_KHR` from `EGL_KHR_platform_wayland` / EGL 1.5.
@@ -86,6 +87,7 @@ pub(crate) enum SwapError {
     DisplayLost,
     /// Any other `eglGetError` code.
     Egl(c_int),
+    Readback(VideoError),
 }
 
 impl SwapError {
@@ -172,7 +174,7 @@ impl SharedDisplay {
     ///
     /// # Safety
     ///
-    /// `wl_display` must be a live `wl_display*`.
+    /// `wl_display` must be a live `wl_display*` or null for surfaceless EGL.
     unsafe fn acquire(wl_display: *mut c_void) -> Result<Arc<Self>> {
         let key = wl_display as usize;
         let mut registry = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -189,11 +191,23 @@ impl SharedDisplay {
         // SAFETY: Loads the system libEGL; the instance is stored in the returned value.
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
             .map_err(|e| render_err("libEGL could not be loaded", &e))?;
-        // SAFETY: Caller guarantees `wl_display` is a live `wl_display*`.
-        let display = unsafe {
-            egl.get_platform_display(EGL_PLATFORM_WAYLAND_KHR, wl_display, &[egl::ATTRIB_NONE])
-        }
-        .map_err(|e| render_err("eglGetPlatformDisplay(wayland)", &e))?;
+        let platform = if wl_display.is_null() {
+            const EGL_PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
+            if !egl.query_string(None, egl::EXTENSIONS).is_ok_and(|s| {
+                s.to_bytes()
+                    .split(|b| *b == b' ')
+                    .any(|e| e == b"EGL_MESA_platform_surfaceless")
+            }) {
+                return Err(VideoError::Unsupported("surfaceless EGL"));
+            }
+            EGL_PLATFORM_SURFACELESS_MESA
+        } else {
+            EGL_PLATFORM_WAYLAND_KHR
+        };
+        // SAFETY: A null default display for surfaceless EGL, otherwise the caller's live display.
+        let display =
+            unsafe { egl.get_platform_display(platform, wl_display, &[egl::ATTRIB_NONE]) }
+                .map_err(|e| render_err("eglGetPlatformDisplay", &e))?;
         let late = LateCalls::load()?;
         egl.initialize(display)
             .map_err(|e| render_err("eglInitialize", &e))?;
@@ -225,14 +239,24 @@ impl Drop for SharedDisplay {
     }
 }
 
-/// An EGL window surface plus OpenGL context on a Wayland `wl_surface`.
+enum Presentation {
+    Wayland {
+        window: NonNull<c_void>,
+        lib: WaylandEglLib,
+    },
+    Offscreen {
+        config: egl::Config,
+        presenter: Box<Presenter>,
+    },
+}
+
+/// A render-thread EGL context and its native or offscreen presentation target.
 ///
 /// Not `Send`: it must stay on the thread that creates and uses it.
 pub(crate) struct EglWindow {
     context: egl::Context,
     surface: egl::Surface,
-    wl_window: NonNull<c_void>,
-    wl_egl: WaylandEglLib,
+    presentation: Presentation,
     // Last field: dropped after the explicit teardown in `Drop::drop`.
     shared: Arc<SharedDisplay>,
 }
@@ -249,7 +273,16 @@ impl EglWindow {
         wl_surface: *mut c_void,
         width: u32,
         height: u32,
+        target: Option<Target>,
     ) -> Result<Self> {
+        if let Some(target) = target {
+            match Self::offscreen(target, width.max(1), height.max(1)) {
+                Ok(window) => return Ok(window),
+                Err(err) => {
+                    tracing::warn!(%err, "offscreen GPU rendering unavailable, falling back to Wayland EGL")
+                }
+            }
+        }
         let render_err =
             |what: &str, err: &dyn std::fmt::Display| VideoError::Render(format!("{what}: {err}"));
         // SAFETY: Caller guarantees `wl_display` is a live `wl_display*`.
@@ -312,13 +345,83 @@ impl EglWindow {
             destroy_context();
             render_err("eglCreatePlatformWindowSurface", &e)
         })?;
-        Ok(Self {
+        let result = Self {
             context,
             surface,
-            wl_window,
-            wl_egl,
+            presentation: Presentation::Wayland {
+                window: wl_window,
+                lib: wl_egl,
+            },
             shared,
-        })
+        };
+        result.make_current()?;
+        Ok(result)
+    }
+
+    // Qt's nested display only exposes wl_shm on some drivers. Creating
+    // Wayland EGL on it would force the entire mpv renderer onto llvmpipe.
+    fn offscreen(target: Target, width: u32, height: u32) -> Result<Self> {
+        // SAFETY: Null selects the surfaceless platform's default device.
+        let shared = unsafe { SharedDisplay::acquire(std::ptr::null_mut()) }?;
+        let egl = &shared.egl;
+        let display = shared.display;
+        egl.bind_api(egl::OPENGL_API).map_err(egl_error)?;
+        let config = egl
+            .choose_first_config(
+                display,
+                &[
+                    egl::SURFACE_TYPE,
+                    egl::PBUFFER_BIT,
+                    egl::RENDERABLE_TYPE,
+                    egl::OPENGL_BIT,
+                    egl::RED_SIZE,
+                    8,
+                    egl::GREEN_SIZE,
+                    8,
+                    egl::BLUE_SIZE,
+                    8,
+                    egl::ALPHA_SIZE,
+                    8,
+                    egl::NONE,
+                ],
+            )
+            .map_err(egl_error)?
+            .ok_or(VideoError::Unsupported("EGL pbuffer"))?;
+        let presenter = Box::new(Presenter::new(target, width, height, egl)?);
+        let surface = pbuffer(&shared, config, width, height)?;
+        let context = egl
+            .create_context(
+                display,
+                config,
+                None,
+                &[
+                    egl::CONTEXT_MAJOR_VERSION,
+                    4,
+                    egl::CONTEXT_MINOR_VERSION,
+                    5,
+                    egl::NONE,
+                ],
+            )
+            .map_err(|err| {
+                let _ = egl.destroy_surface(display, surface);
+                egl_error(err)
+            })?;
+        let window = Self {
+            context,
+            surface,
+            presentation: Presentation::Offscreen { config, presenter },
+            shared,
+        };
+        let node = window
+            .render_node()
+            .ok_or(VideoError::Unsupported("hardware EGL render node"))?;
+        window.make_current()?;
+        tracing::info!(gpu = %node.display(), "rendering Plasma video on GPU with wl_shm presentation");
+        Ok(window)
+    }
+
+    pub(crate) fn readback(&self) -> bool {
+        matches!(self.presentation, Presentation::Offscreen { .. })
     }
 
     /// Makes the context current on the calling thread and sets swap interval 0.
@@ -327,7 +430,7 @@ impl EglWindow {
     /// sending them while the surface is not shown (for example in the Activities overview), so
     /// the swap would block the render thread and make shutdown hang. mpv already schedules a
     /// frame only when one is due, so an unthrottled swap costs one commit per video frame.
-    pub(crate) fn make_current(&self) -> Result<()> {
+    fn make_current(&self) -> Result<()> {
         self.shared
             .egl
             .make_current(
@@ -337,36 +440,58 @@ impl EglWindow {
                 Some(self.context),
             )
             .map_err(|e| VideoError::Render(format!("eglMakeCurrent: {e}")))?;
-        if let Err(err) = self.shared.egl.swap_interval(self.shared.display, 0) {
+        if !self.readback()
+            && let Err(err) = self.shared.egl.swap_interval(self.shared.display, 0)
+        {
             tracing::warn!(error = %err, "eglSwapInterval(0) failed; swaps may block while hidden");
         }
         Ok(())
     }
 
     /// Presents the back buffer (does not wait for the compositor with swap interval 0).
-    pub(crate) fn swap(&self) -> std::result::Result<(), SwapError> {
+    pub(crate) fn swap(&mut self) -> std::result::Result<bool, SwapError> {
+        if let Presentation::Offscreen { presenter, .. } = &mut self.presentation {
+            return presenter.present().map_err(SwapError::Readback);
+        }
         let late = &self.shared.late;
         // SAFETY: `display` and `surface` are live handles owned by `self`.
         if unsafe { (late.swap_buffers)(self.shared.display.as_ptr(), self.surface.as_ptr()) } != 0
         {
-            return Ok(());
+            return Ok(true);
         }
         // SAFETY: `eglGetError` takes no arguments and reads this thread's error state.
         Err(SwapError::from_code(unsafe { (late.get_error)() }))
     }
 
-    /// Resizes the native window; EGL picks the new size up on the next swap.
-    pub(crate) fn resize(&self, width: u32, height: u32) {
-        // SAFETY: `wl_window` is the live `wl_egl_window*` owned by `self`.
-        unsafe {
-            (self.wl_egl.resize)(
-                self.wl_window.as_ptr(),
-                width.max(1) as c_int,
-                height.max(1) as c_int,
-                0,
-                0,
-            );
+    /// Keep the GL context (and mpv's textures) when the output changes size.
+    pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        match &mut self.presentation {
+            Presentation::Wayland { window, lib } => {
+                // SAFETY: This window is owned by self and both dimensions are positive.
+                unsafe { (lib.resize)(window.as_ptr(), width as c_int, height as c_int, 0, 0) };
+            }
+            Presentation::Offscreen { config, presenter } => {
+                let shared = &self.shared;
+                let next = Presenter::new(presenter.target(), width, height, &shared.egl)?;
+                let surface = pbuffer(shared, *config, width, height)?;
+                shared
+                    .egl
+                    .make_current(
+                        shared.display,
+                        Some(surface),
+                        Some(surface),
+                        Some(self.context),
+                    )
+                    .map_err(|err| {
+                        let _ = shared.egl.destroy_surface(shared.display, surface);
+                        egl_error(err)
+                    })?;
+                let _ = shared.egl.destroy_surface(shared.display, self.surface);
+                self.surface = surface;
+                **presenter = next;
+            }
         }
+        Ok(())
     }
 
     /// The DRM render node of the GPU this context draws on, from `EGL_EXT_device_query` and
@@ -405,13 +530,37 @@ impl EglWindow {
         Some(PathBuf::from(node.to_str().ok()?))
     }
 
-    /// Resolves an OpenGL function through `eglGetProcAddress`; null when unknown.
-    pub(crate) fn proc_address(&self, name: &str) -> *mut c_void {
-        self.shared
-            .egl
-            .get_proc_address(name)
-            .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+    /// The table lives in the shared Arc, so resizing the window cannot
+    /// invalidate the address stored in mpv's GL resolver callback.
+    pub(super) fn functions(&self) -> &egl::DynamicInstance<egl::EGL1_5> {
+        &self.shared.egl
     }
+}
+
+fn egl_error(err: egl::Error) -> VideoError {
+    VideoError::Render(format!("offscreen EGL: {err}"))
+}
+
+fn pbuffer(
+    shared: &SharedDisplay,
+    config: egl::Config,
+    width: u32,
+    height: u32,
+) -> Result<egl::Surface> {
+    shared
+        .egl
+        .create_pbuffer_surface(
+            shared.display,
+            config,
+            &[
+                egl::WIDTH,
+                width as i32,
+                egl::HEIGHT,
+                height as i32,
+                egl::NONE,
+            ],
+        )
+        .map_err(egl_error)
 }
 
 impl Drop for EglWindow {
@@ -428,7 +577,10 @@ impl Drop for EglWindow {
             (late.destroy_context)(display, self.context.as_ptr());
         }
         // SAFETY: The EGL surface is gone, so nothing references the `wl_egl_window` anymore.
-        unsafe { (self.wl_egl.destroy)(self.wl_window.as_ptr()) };
+        if let Presentation::Wayland { window, lib } = &self.presentation {
+            // SAFETY: The native window is owned by self and its EGL surface is gone.
+            unsafe { (lib.destroy)(window.as_ptr()) };
+        }
         // The display itself is terminated by `SharedDisplay::drop` when the last window is gone.
     }
 }

@@ -12,6 +12,8 @@ use crate::{DesktopHostError, Result};
 /// The compositor mechanism that places wallpaper windows behind everything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackendKind {
+    /// An xdg toplevel inside the Plasma wallpaper plugin.
+    Plasma,
     /// A GNOME Shell extension adopts ordinary toplevels and talks D-Bus.
     GnomeShell,
     /// A `zwlr_layer_shell_v1` background-layer surface (wlroots-style compositors).
@@ -81,12 +83,26 @@ pub(crate) trait ShellBackend: Send {
     }
 }
 
-/// Chooses the backend: layer shell if advertised, else GNOME when `xdg_current_desktop`
-/// (a `:`-separated list) contains a `GNOME` token (case-insensitive), else `Unsupported`.
+/// KWin can stack a background layer above the Plasma desktop, including its icons.
+/// Only create Plasma toplevels on the wallpaper plugin's private display.
+pub(crate) fn is_plasma(desktop: Option<&str>) -> bool {
+    desktop.is_some_and(|list| {
+        list.split(':').any(|token| {
+            ["KDE", "Plasma"]
+                .iter()
+                .any(|name| token.trim().eq_ignore_ascii_case(name))
+        })
+    })
+}
+
+/// Prefer the Plasma plugin on KDE, then layer shell, then the GNOME extension.
 pub(crate) fn select_backend(
     has_layer_shell: bool,
     xdg_current_desktop: Option<&str>,
 ) -> Result<BackendKind> {
+    if is_plasma(xdg_current_desktop) {
+        return Ok(BackendKind::Plasma);
+    }
     if has_layer_shell {
         return Ok(BackendKind::WlrLayerShell);
     }
@@ -109,8 +125,26 @@ pub(crate) fn select_backend(
 /// different protocol version.
 pub(crate) fn create_backend(kind: BackendKind) -> Result<Box<dyn ShellBackend>> {
     match kind {
+        BackendKind::Plasma => Ok(Box::new(PlasmaBackend)),
         BackendKind::GnomeShell => Ok(Box::new(gnome::connect_gnome_backend()?)),
         BackendKind::WlrLayerShell => Ok(Box::new(LayerShellBackend::new())),
+    }
+}
+
+struct PlasmaBackend;
+
+impl ShellBackend for PlasmaBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Plasma
+    }
+    fn monitor_layout(&self) -> Result<Vec<BackendMonitor>> {
+        Ok(Vec::new())
+    }
+    fn take_layout_changed(&self) -> bool {
+        false
+    }
+    fn latest_cursor(&self) -> Option<(i32, i32, i32)> {
+        None
     }
 }
 
@@ -143,8 +177,20 @@ mod tests {
     }
 
     #[test]
+    fn plasma_never_uses_kwin_layer_shell() {
+        for desktop in ["KDE", "plasma", "other:kDe", "KDE:GNOME"] {
+            for layers in [true, false] {
+                assert_eq!(
+                    select_backend(layers, Some(desktop)).unwrap(),
+                    BackendKind::Plasma
+                );
+            }
+        }
+    }
+
+    #[test]
     fn other_compositors_are_unsupported() {
-        for desktop in [Some("KDE"), Some("GNOME-Flashback"), Some(""), None] {
+        for desktop in [Some("NotKDE"), Some("GNOME-Flashback"), Some(""), None] {
             assert!(matches!(
                 select_backend(false, desktop),
                 Err(DesktopHostError::Unsupported("this Wayland compositor"))

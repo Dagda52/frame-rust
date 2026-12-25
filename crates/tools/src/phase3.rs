@@ -462,6 +462,7 @@ fn build_view(
     let target = frame_web::LinuxMonitorTarget {
         connector: monitor.device_name.clone(),
         logical_origin: (logical(monitor.bounds.left), logical(monitor.bounds.top)),
+        private_display: host.embed_target().private_display.clone(),
         layer_shell: host.embed_target().mode == frame_desktop_host::EmbeddingMode::WlrLayerShell,
         interactive,
         allow_web_redirects: settings.allow_web_redirects,

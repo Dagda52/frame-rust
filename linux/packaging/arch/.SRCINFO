@@ -32,6 +32,7 @@ pkgbase = frame-rust-git
 	depends = xdg-dbus-proxy
 	depends = xdg-utils
 	optdepends = ffmpeg: merge YouTube video and audio tracks
+	optdepends = qt6-wayland: Plasma wallpaper compositor
 	optdepends = yt-dlp: YouTube wallpapers
 	optdepends = gst-plugins-good: media playback in web wallpapers
 	optdepends = gst-plugins-bad: additional web wallpaper codecs

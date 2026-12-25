@@ -113,10 +113,14 @@ fn monitor_from_info(info: &OutputInfo, is_primary: bool) -> Option<MonitorInfo>
         return None;
     }
     let scale_120 = scale_120_for_output(mode_size, info.logical_size, integer_scale);
-    let connector = info
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("output-{}", info.id));
+    // Qt WaylandOutput advertises wl_output v2, so the plugin puts the connector in model.
+    let connector = if info.make == wayland::PLASMA_DISPLAY {
+        info.model.clone()
+    } else {
+        info.name
+            .clone()
+            .unwrap_or_else(|| format!("output-{}", info.id))
+    };
     Some(monitor_info_from_output(
         &connector, info.id, logical_x, logical_y, logical_w, logical_h, scale_120, is_primary,
     ))
