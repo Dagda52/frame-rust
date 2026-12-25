@@ -27,14 +27,16 @@ use crate::embed::{
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
 use crate::monitor::{MonitorInfo, PixelRect};
-use crate::raii::{OwnedBrush, OwnedHwnd, OwnedWindowDc, WindowClassGuard, to_wide_null};
+use crate::raii::{
+    OwnedBrush, OwnedHwnd, OwnedWindowDc, WindowClassGuard, WindowThread, to_wide_null,
+};
 
 static CLASS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 /// A single per-monitor wallpaper window embedded behind Windows desktop icons.
 #[derive(Debug)]
 pub struct WallpaperWindow {
-    hwnd: OwnedHwnd,
+    hwnd: WindowThread,
     _class_guard: WindowClassGuard,
     hinstance: HINSTANCE,
     monitor: MonitorInfo,
@@ -102,33 +104,41 @@ impl WallpaperWindow {
         }
 
         let title_wide = to_wide_null(&format!("frame-rust ({})", monitor.device_name));
-        // SAFETY: `class_guard.as_pcwstr()` and `title_wide` are valid NUL-terminated UTF-16.
-        let raw_hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_guard.as_pcwstr(),
-                PCWSTR::from_raw(title_wide.as_ptr()),
-                base_style,
-                monitor.bounds.left,
-                monitor.bounds.top,
-                monitor.bounds.width() as i32,
-                monitor.bounds.height() as i32,
-                None,
-                None,
-                Some(hinstance),
-                None,
-            )
-        }
-        .map_err(|e| win32_err("CreateWindowExW", e))?;
+        let class_name_wide = to_wide_null(&class_name);
+        let bounds = monitor.bounds;
+        let hwnd = WindowThread::spawn(move || {
+            // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
+            let hmodule =
+                unsafe { GetModuleHandleW(None) }.map_err(|e| win32_err("GetModuleHandleW", e))?;
+            // SAFETY: `class_name_wide` and `title_wide` are valid NUL-terminated UTF-16, and the
+            // class stays registered for longer than the window.
+            let raw_hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    PCWSTR::from_raw(class_name_wide.as_ptr()),
+                    PCWSTR::from_raw(title_wide.as_ptr()),
+                    base_style,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width() as i32,
+                    bounds.height() as i32,
+                    None,
+                    None,
+                    Some(HINSTANCE(hmodule.0)),
+                    None,
+                )
+            }
+            .map_err(|e| win32_err("CreateWindowExW", e))?;
 
-        if raw_hwnd.0.is_null() {
-            return Err(DesktopHostError::InvalidWindowHandle(
-                "CreateWindowExW returned null",
-            ));
-        }
+            if raw_hwnd.0.is_null() {
+                return Err(DesktopHostError::InvalidWindowHandle(
+                    "CreateWindowExW returned null",
+                ));
+            }
 
-        // SAFETY: `raw_hwnd` was freshly created on this thread and is exclusively owned here.
-        let hwnd = unsafe { OwnedHwnd::from_raw(raw_hwnd) };
+            // SAFETY: `raw_hwnd` was freshly created on this thread and is exclusively owned here.
+            Ok(unsafe { OwnedHwnd::from_raw(raw_hwnd) })
+        })?;
         let local_rect = attach_window_to_desktop_with_visibility(
             hwnd.raw(),
             target,
@@ -478,9 +488,54 @@ unsafe extern "system" fn wallpaper_wnd_proc(
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SMTO_NORMAL, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, WM_NULL,
+    };
 
     use super::*;
+
+    #[test]
+    fn a_window_answers_while_the_thread_that_made_it_is_busy() {
+        let bounds = PixelRect::new(0, 0, 64, 36);
+        let host = Synthetic24h2Host::create(bounds).expect("synthetic host");
+        let monitor = MonitorInfo {
+            device_name: "SYNTHETIC_DISPLAY1".to_string(),
+            handle: 1,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let window = WallpaperWindow::create_embedded(
+            monitor,
+            &host.as_embed_target(),
+            SurfaceCompositionHint::LayeredChild,
+        )
+        .expect("embedded window");
+
+        let hwnd = window.hwnd_isize();
+        let ask = move || {
+            // SAFETY: Only waits for the window to answer a message that does nothing.
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND(hwnd as *mut _),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    2000,
+                    None,
+                )
+            }
+            .0
+        };
+        // This thread does nothing but wait for the other one.
+        assert_ne!(std::thread::spawn(ask).join().expect("an answer"), 0);
+        drop(window);
+        // SAFETY: Only asks whether the window is still there.
+        assert!(!unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool());
+    }
 
     #[test]
     fn realign_keeps_window_on_its_monitor_when_the_desktop_origin_moves() {
