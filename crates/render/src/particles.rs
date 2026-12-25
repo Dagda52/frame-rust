@@ -958,6 +958,10 @@ struct LiveParticle {
     lifetime: f32,
     seed: f32,
     frame_seed: usize,
+    /// Center and distance that a vortex keeps it at while it moves.
+    orbit: Option<([f32; 3], f32)>,
+    /// Part of the next step that it lives: it is born at some point of its first one.
+    share: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -967,6 +971,8 @@ enum EmitterKind {
         directions: [f32; 3],
         dist_min: [f32; 3],
         dist_max: [f32; 3],
+        /// Per axis: only the positive side, only the negative one, or 0 for both.
+        sign: [f32; 3],
         rate: f32,
         instantaneous: u32,
     },
@@ -975,6 +981,8 @@ enum EmitterKind {
         directions: [f32; 3],
         dist_min: [f32; 3],
         dist_max: [f32; 3],
+        /// Per axis: only the positive side, only the negative one, or 0 for both.
+        sign: [f32; 3],
         rate: f32,
         instantaneous: u32,
     },
@@ -1003,6 +1011,8 @@ struct ParticleSimState {
     particles: Vec<LiveParticle>,
     emit_accum: Vec<f32>,
     did_burst: bool,
+    /// Particles emitted so far, for initializers that place them in order.
+    emitted: u64,
     sim_time: f32,
     last_render_time: Option<f32>,
     rng: FastRng,
@@ -1051,6 +1061,11 @@ pub struct ParticleLayer {
     rate_mult: f32,
     tex_aspect: f32,
     perspective: bool,
+    /// The system is in world space: the scale of its object moves the particles apart, but does
+    /// not make them larger nor faster to leave the emitter.
+    world_space: bool,
+    /// Scale of the object in the last frame, for `world_space`.
+    object_scale: Cell<f32>,
     camera_z: f32,
     color_override: Option<[f32; 3]>,
     /// Optional `USERCOLORBLEND` two-color palette `(color1, color2)` from `mat_pass.usershadervalues`.
@@ -1189,10 +1204,8 @@ impl ParticleLayer {
         let json = assets.read_text(particle_path)?;
         let def = ParticleDefinition::parse_str(&json).ok()?;
         let mut ov = ParticleInstanceOverride::from_json(instance_override, user_props);
-        let raw_ov_count = ov.count;
         let density = density_scale.clamp(0.25, 1.0);
         ov.count *= density;
-        ov.rate *= density;
 
         // Load material & texture (including optional TEXS spritesheet UV frames).
         let mat_pass = def
@@ -1285,7 +1298,8 @@ impl ParticleLayer {
         let tex_aspect = first_frame_aspect.unwrap_or_else(|| {
             (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
         });
-        let perspective = (def.flags.unwrap_or(0) & 4) != 0;
+        let def_flags = def.flags.unwrap_or(0);
+        let perspective = (def_flags & 4) != 0;
         // Perspective camera distance from the scene's `perspectiveoverridefov` (or `fov`, default 50°):
         // `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
         let half_fov_rad = (perspective_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians();
@@ -1297,11 +1311,9 @@ impl ParticleLayer {
         let base_max = child_maxcount_cap
             .map_or(raw_base_max, |cap| raw_base_max.min(cap.clamp(1, 4096)))
             as f32;
-        // Match WE's C++ integer truncation (`int(maxcount * count)`): when an explicit
-        // `instanceoverride.count` scales a system below 1 (e.g. `magic_charge_rays` `8 * 0.07 = 0.56`),
-        // it emits 0 particles instead of rounding up to 1. Quality `density_scale` alone never
-        // zeroes out a `>= 1` emitter.
-        let max_count = effective_particle_max_count(base_max, raw_ov_count, ov.count);
+        // The count override of the object changes how many come out, not how many fit: counted in
+        // Wallpaper Engine with overrides of 0.5 and 3. Only the density setting changes both.
+        let max_count = effective_particle_max_count(base_max, density);
         let avg_lifetime = def
             .initializer
             .iter()
@@ -1331,6 +1343,7 @@ impl ParticleLayer {
             })
             .collect();
         let cp_angles = parse_control_point_angles(instance_override);
+        let cp_positions = parse_control_point_positions(instance_override);
         if emitters.is_empty() {
             return None;
         }
@@ -1694,6 +1707,8 @@ impl ParticleLayer {
             rate_mult: ov.rate,
             tex_aspect,
             perspective,
+            world_space: (def_flags & 1) != 0,
+            object_scale: Cell::new(1.0),
             camera_z,
             color_override: ov.color_override,
             user_color_blend,
@@ -1717,7 +1732,8 @@ impl ParticleLayer {
                         .as_deref()
                         .and_then(parse_vec3_str)
                         .unwrap_or([0.0; 3]);
-                    (cp.id, (cp.flags & 1) != 0, off)
+                    let moved = cp_positions.iter().find(|(id, _)| *id == cp.id);
+                    (cp.id, (cp.flags & 1) != 0, moved.map_or(off, |(_, at)| *at))
                 })
                 .collect(),
             renderer_kind,
@@ -1732,6 +1748,7 @@ impl ParticleLayer {
                 particles: Vec::with_capacity(max_count),
                 emit_accum: vec![0.0; emit_len],
                 did_burst: false,
+                emitted: 0,
                 sim_time: 0.0,
                 last_render_time: None,
                 rng: FastRng::new(seed),
@@ -1878,6 +1895,8 @@ impl ParticleLayer {
             rate_mult: self.rate_mult,
             tex_aspect: self.tex_aspect,
             perspective: self.perspective,
+            world_space: self.world_space,
+            object_scale: self.object_scale.clone(),
             camera_z: self.camera_z,
             color_override: self.color_override,
             user_color_blend: self.user_color_blend,
@@ -1902,6 +1921,7 @@ impl ParticleLayer {
                 particles: Vec::with_capacity(self.max_count.min(64)),
                 emit_accum: vec![0.0; self.emitters.len()],
                 did_burst: false,
+                emitted: 0,
                 sim_time: 0.0,
                 last_render_time: Some(spawn_time),
                 rng: FastRng::new(seed),
@@ -2008,6 +2028,12 @@ impl ParticleLayer {
             dt
         };
 
+        if self.world_space {
+            let [m0, m1, m2, _, m4, m5, m6, ..] = frame.model;
+            let scale = (length3([m0, m1, m2]) * length3([m4, m5, m6])).sqrt();
+            self.object_scale.set(scale.max(1e-3));
+        }
+
         if dt_total > 0.0 {
             // Particle positions live in the layer's local space, so undo its full transform
             // (origin, rotation, scale and any parent) rather than just origin and scale.
@@ -2017,7 +2043,10 @@ impl ParticleLayer {
                     inv[i] * c[0] + inv[4 + i] * c[1] + inv[8 + i] * c[2] + inv[12 + i]
                 })
             });
-            self.advance_by(dt_total, cursor_local);
+            // The rate override is how fast the whole system runs, not how many particles come out:
+            // in Wallpaper Engine 0.1 keeps as many alive, ten times slower. `starttime` is in the
+            // time of the system, so the warm-up does not use it.
+            self.advance_by(dt_total * self.rate_mult.max(0.0), cursor_local);
         }
 
         if let Some(ref custom) = self.custom_shader {
@@ -2192,6 +2221,16 @@ impl ParticleLayer {
                 });
             }
         } else {
+            // Only a perspective projection divides by the depth.
+            let trail_eye = if frame.vp[11] == 0.0 {
+                [
+                    frame.eye_position[0],
+                    frame.eye_position[1],
+                    TRAIL_ORTHO_EYE_Z,
+                ]
+            } else {
+                frame.eye_position
+            };
             for p in particles.iter() {
                 if p.alpha <= 0.001 || p.size <= 1e-5 {
                     continue;
@@ -2199,7 +2238,7 @@ impl ParticleLayer {
                 // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
                 // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
                 // and raindrops with real WE proportions.
-                let half_size = p.size * 0.5;
+                let half_size = p.size * 0.5 / self.object_scale.get();
                 let (dir_x, dir_y, mut width, mut height, is_trail_flag) = match self.renderer_kind
                 {
                     RendererKind::Sprite | RendererKind::Rope => {
@@ -2214,17 +2253,24 @@ impl ParticleLayer {
                         let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
                         // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
                         // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
-                        // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
-                        let eff_speed = raw_speed * self.speed_mult.max(0.0);
-                        let Some(up_scale) =
+                        // along the effective velocity (`speed * speed_mult * length * tex_aspect`).
+                        // It is stretched in 3D, so one that goes into the scene looks shorter.
+                        let speed = length3(p.vel);
+                        let eff_speed = speed * self.speed_mult.max(0.0);
+                        let Some(stretch) =
                             trail_stretch(eff_speed, length, min_length, max_length)
                         else {
                             continue;
                         };
+                        if raw_speed <= 1e-6 {
+                            continue;
+                        }
+                        let up_scale = stretch * raw_speed / speed;
+                        let turned = trail_width(&frame.model, trail_eye, p.pos, p.vel);
                         (
                             p.vel[0] / raw_speed,
                             p.vel[1] / raw_speed,
-                            half_size,
+                            half_size * turned,
                             half_size * up_scale * self.tex_aspect,
                             1.0f32,
                         )
@@ -2407,6 +2453,28 @@ impl ParticleLayer {
         self.resolve_control_point(cp_id, cursor_local)
     }
 
+    /// Where `mapsequencebetweencontrolpoints` puts the particle number `index`, or `None` without
+    /// that initializer.
+    fn place_in_line(&self, index: u64, cursor_local: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        let line = self
+            .initializers
+            .iter()
+            .find(|i| i.name == "mapsequencebetweencontrolpoints")?;
+        let end = |key: &str, default: f32| {
+            let id = line.get_f32(key).unwrap_or(default).max(0.0) as u32;
+            self.resolve_control_point(id, cursor_local)
+        };
+        let from = end("controlpointstart", 0.0)?;
+        let to = end("controlpointend", 1.0)?;
+        let mirror = line
+            .get_str("limitbehavior")
+            .is_some_and(|b| b.eq_ignore_ascii_case("mirror"));
+        let count = line.get_f32("count").unwrap_or(32.0).max(1.0) as u64;
+        let bounds = line.get_pair("bounds").unwrap_or([0.0, 1.0]);
+        let t = bounds[0] + (bounds[1] - bounds[0]) * sequence_position(index, count, mirror);
+        Some(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t))
+    }
+
     fn step_once(&self, dt: f32, cursor_local: Option<[f32; 3]>) {
         if self.max_count == 0 {
             return;
@@ -2439,7 +2507,7 @@ impl ParticleLayer {
                     // As in Wallpaper Engine, the emitter runs at its full rate until the system is
                     // full and then waits for particles to die. A system that fills faster than they
                     // die sends them in waves: the flock of birds in Workshop 3597772384.
-                    let desired = *rate * self.rate_mult * self.count_mult;
+                    let desired = *rate * self.count_mult;
                     (desired, if do_burst { *instantaneous } else { 0 })
                 }
             };
@@ -2469,11 +2537,16 @@ impl ParticleLayer {
                     let speed = st
                         .rng
                         .range(speed_min.min(speed_max), speed_min.max(speed_max))
-                        / length3(away);
+                        / length3(away)
+                        / self.object_scale.get();
                     for (vel, dir) in p.vel.iter_mut().zip(away) {
                         *vel += dir * speed;
                     }
                 }
+                let anchor = self
+                    .place_in_line(st.emitted, cursor_local)
+                    .unwrap_or(anchor);
+                st.emitted += 1;
                 for (pos, offset) in p.pos.iter_mut().zip(anchor) {
                     *pos += offset;
                 }
@@ -2483,6 +2556,9 @@ impl ParticleLayer {
 
         // 2. Integrate operators & age particles.
         for p in &mut st.particles {
+            // Born all at once, those of a step moved together and drew lines in a dense system.
+            let share = std::mem::replace(&mut p.share, 1.0);
+            let (dt, motion_dt) = (dt * share, motion_dt * share);
             p.age += dt;
             let u = (p.age / p.lifetime.max(1e-4)).clamp(0.0, 1.0);
             p.alpha = p.base_alpha;
@@ -2500,6 +2576,9 @@ impl ParticleLayer {
                             p.vel[i] = (p.vel[i] + grav[i] * motion_dt) * damp;
                             p.pos[i] += p.vel[i] * motion_dt;
                         }
+                        if let Some((center, distance)) = p.orbit {
+                            keep_distance(&mut p.pos, center, distance);
+                        }
                     }
                     "angularmovement" => {
                         let force = op.get_vec3("force").unwrap_or([0.0; 3]);
@@ -2511,14 +2590,7 @@ impl ParticleLayer {
                     "alphafade" => {
                         let fade_in = op.get_f32("fadeintime").unwrap_or(0.5);
                         let fade_out = op.get_f32("fadeouttime").unwrap_or(0.5);
-                        let mut mult = 1.0f32;
-                        if fade_in > 1e-4 && u < fade_in {
-                            mult *= (u / fade_in).clamp(0.0, 1.0);
-                        }
-                        if fade_out < 1.0 - 1e-4 && u > fade_out {
-                            mult *= ((1.0 - u) / (1.0 - fade_out)).clamp(0.0, 1.0);
-                        }
-                        p.alpha *= mult;
+                        p.alpha *= fade(u, fade_in, fade_out);
                     }
                     "sizechange" => {
                         let t0 = op.get_f32("starttime").unwrap_or(0.0);
@@ -2558,35 +2630,44 @@ impl ParticleLayer {
                         }
                     }
                     "oscillatealpha" => {
-                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
-                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let fmin = op.get_f32("frequencymin").unwrap_or(0.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(10.0).max(fmin);
                         let smin = op.get_f32("scalemin").unwrap_or(0.0);
                         let smax = op.get_f32("scalemax").unwrap_or(1.0);
                         let freq = fmin + (fmax - fmin) * (p.seed * 7.13).fract();
                         let wave = 0.5 + 0.5 * (p.age * freq + p.seed * TAU).sin();
-                        p.alpha *= smin + (smax - smin) * wave;
+                        // The top of the wave is another one for each particle, between both scales:
+                        // on average half of the way up, not all of it.
+                        let top = smin + (smax - smin) * (p.seed * 17.77).fract();
+                        p.alpha *= smin + (top - smin) * wave;
                     }
                     "oscillatesize" => {
-                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
-                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let fmin = op.get_f32("frequencymin").unwrap_or(0.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(10.0).max(fmin);
                         let smin = op.get_f32("scalemin").unwrap_or(0.8);
-                        let smax = op.get_f32("scalemax").unwrap_or(1.0);
+                        let smax = op.get_f32("scalemax").unwrap_or(1.2);
                         let freq = fmin + (fmax - fmin) * (p.seed * 11.37).fract();
                         let wave = 0.5 + 0.5 * (p.age * freq + p.seed * TAU).sin();
-                        p.size *= smin + (smax - smin) * wave;
+                        let top = smin + (smax - smin) * (p.seed * 23.91).fract();
+                        p.size *= smin + (top - smin) * wave;
                     }
                     "oscillateposition" => {
-                        let fmin = op.get_f32("frequencymin").unwrap_or(0.5);
-                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
-                        let smin = op.get_f32("scalemin").unwrap_or(10.0);
-                        let smax = op.get_f32("scalemax").unwrap_or(smin).max(smin);
+                        // A particle swings `scale` units to each side of where it would be, with
+                        // one frequency and another phase on each axis.
+                        let fmin = op.get_f32("frequencymin").unwrap_or(0.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(5.0).max(fmin);
+                        let smin = op.get_f32("scalemin").unwrap_or(0.0);
+                        let smax = op.get_f32("scalemax").unwrap_or(10.0).max(smin);
                         let mask = op.get_vec3("mask").unwrap_or([1.0, 1.0, 0.0]);
                         let freq = fmin + (fmax - fmin) * (p.seed * 5.71).fract();
                         let scale = smin + (smax - smin) * (p.seed * 13.19).fract();
-                        let t = sim_time * freq + p.seed * TAU;
-                        p.pos[0] += t.cos() * scale * mask[0] * motion_dt;
-                        p.pos[1] += (t * 0.7).sin() * scale * mask[1] * motion_dt;
-                        p.pos[2] += (t * 0.5).cos() * scale * mask[2] * motion_dt;
+                        for (axis, turns) in [1.0f32, 3.37, 7.91].into_iter().enumerate() {
+                            let phase = (p.seed * turns).fract() * TAU;
+                            let swing = |time: f32| (time * freq + phase).sin();
+                            p.pos[axis] += (swing(sim_time) - swing(sim_time - motion_dt))
+                                * scale
+                                * mask[axis];
+                        }
                     }
                     "turbulence" => {
                         let speed = op.get_f32("speedmin").unwrap_or(50.0);
@@ -2616,11 +2697,7 @@ impl ParticleLayer {
                         let flags = op.get_f32("flags").unwrap_or(0.0) as u32;
                         let to_particle: [f32; 3] =
                             std::array::from_fn(|i| p.pos[i] - center[i] - offset[i]);
-                        let along = dot3(to_particle, axis);
-                        let radial: [f32; 3] =
-                            std::array::from_fn(|i| to_particle[i] - axis[i] * along);
-                        // Flag 1 ("infinite axis") measures from the axis instead of the center.
-                        let distance = length3(if flags & 1 != 0 { radial } else { to_particle });
+                        let (push, distance) = vortex_push(to_particle, axis, flags & 1 != 0);
 
                         let inner = op.get_f32("speedinner").unwrap_or(50.0);
                         let bounds = (op.get_f32("distanceinner"), op.get_f32("distanceouter"));
@@ -2633,23 +2710,34 @@ impl ParticleLayer {
                             }
                             _ => inner,
                         };
-                        let tangent = cross3(axis, radial);
-                        let radius = length3(radial).max(1.0);
                         for i in 0..3 {
-                            p.vel[i] += tangent[i] / radius * speed * motion_dt;
+                            p.vel[i] += push[i] * speed * motion_dt;
                         }
 
-                        // Flag 2 ("maintain distance to center"): turn the motion into an orbit.
+                        // Flag 2 ("maintain distance to center"): it only goes around. In Wallpaper
+                        // Engine it stays at the distance where it was born, also when it is fast
+                        // or leaves the emitter with a speed of its own.
                         let reach = length3(to_particle);
                         if flags & 2 != 0 && reach > 1e-3 {
                             let outward = to_particle.map(|c| c / reach);
+                            let speed_before = length3(p.vel);
                             let escaping = dot3(p.vel, outward);
                             for i in 0..3 {
                                 p.vel[i] -= outward[i] * escaping;
                             }
-                            let pull = dot3(p.vel, p.vel) / reach * motion_dt;
-                            for i in 0..3 {
-                                p.vel[i] -= outward[i] * pull;
+                            // Each step ends along the circle: that turns the speed, not lowers it.
+                            let around = length3(p.vel);
+                            if p.orbit.is_some() && around > 1e-3 {
+                                p.vel = p.vel.map(|c| c * speed_before / around);
+                            }
+                            let center = std::array::from_fn(|i| center[i] + offset[i]);
+                            if p.orbit.is_none() {
+                                // It has already moved once since it was born.
+                                let born = (reach - escaping * motion_dt).max(0.0);
+                                keep_distance(&mut p.pos, center, born);
+                                p.orbit = Some((center, born));
+                            } else {
+                                p.orbit = Some((center, reach));
                             }
                         }
                     }
@@ -2658,7 +2746,7 @@ impl ParticleLayer {
                         let Some(center) = self.emitter_anchor(cp_id, cursor_local) else {
                             continue;
                         };
-                        let target = op.get_f32("distance").unwrap_or(256.0).max(0.0);
+                        let target = op.get_f32("distance").unwrap_or(200.0).max(0.0);
                         // `0` keeps the exact distance; higher values drift toward it faster.
                         let strength = op.get_f32("variablestrength").unwrap_or(0.0).max(0.0);
                         let k = if strength > 0.0 {
@@ -2789,6 +2877,7 @@ impl ParticleLayer {
                 directions,
                 dist_min,
                 dist_max,
+                sign,
                 ..
             } => {
                 let theta = rng.range(0.0, TAU);
@@ -2807,6 +2896,7 @@ impl ParticleLayer {
                 } else {
                     ([theta.cos(), theta.sin(), 0.0], rng.f01().sqrt())
                 };
+                let dir: [f32; 3] = std::array::from_fn(|i| on_side(dir[i], sign[i]));
                 [
                     origin[0]
                         + dir[0]
@@ -2827,13 +2917,14 @@ impl ParticleLayer {
                 directions,
                 dist_min,
                 dist_max,
+                sign,
                 ..
             } => {
                 let mut out = *origin;
                 for i in 0..3 {
-                    let sign = if rng.f01() < 0.5 { -1.0 } else { 1.0 };
+                    let side = if rng.f01() < 0.5 { -1.0 } else { 1.0 };
                     let mag = rng.range(dist_min[i], dist_max[i]);
-                    out[i] += sign * mag * directions[i];
+                    out[i] += on_side(side, sign[i]) * mag * directions[i];
                 }
                 out
             }
@@ -2954,6 +3045,8 @@ impl ParticleLayer {
         lifetime = (lifetime * self.lifetime_mult).max(0.05);
         size = (size * self.size_mult).max(1e-4);
 
+        let seed = rng.f01();
+        let frame_seed = rng.next_u64() as usize;
         LiveParticle {
             pos,
             vel,
@@ -2967,9 +3060,74 @@ impl ParticleLayer {
             color,
             age: 0.0,
             lifetime,
-            seed: rng.f01(),
-            frame_seed: rng.next_u64() as usize,
+            seed,
+            frame_seed,
+            orbit: None,
+            share: (frame_seed % 1009) as f32 / 1009.0,
         }
+    }
+}
+
+/// Where a vortex pushes a particle, and the distance that its speed depends on. `axis` has length 1.
+///
+/// Seen in Wallpaper Engine: it goes clockwise when the axis points at the viewer. With an infinite
+/// axis everything is measured from the axis. Without it, from the center, and what is close to the
+/// axis gets less push.
+fn vortex_push(to_particle: [f32; 3], axis: [f32; 3], infinite_axis: bool) -> ([f32; 3], f32) {
+    let along = dot3(to_particle, axis);
+    let radial: [f32; 3] = std::array::from_fn(|i| to_particle[i] - axis[i] * along);
+    let distance = length3(if infinite_axis { radial } else { to_particle });
+    (
+        cross3(radial, axis).map(|c| c / distance.max(1.0)),
+        distance,
+    )
+}
+
+/// Opacity that `alphafade` gives at `u`, from 0 when the particle is born to 1 when it dies.
+fn fade(u: f32, fade_in: f32, fade_out: f32) -> f32 {
+    // If it starts to go before it has come in, Wallpaper Engine flickers in between, around 1.25.
+    // Fading both ways at once made it a third as bright.
+    if fade_in > fade_out && u >= fade_out && u <= fade_in {
+        return 1.25;
+    }
+    let mut opacity = 1.0;
+    if fade_in > 1e-4 && u < fade_in {
+        opacity *= (u / fade_in).clamp(0.0, 1.0);
+    }
+    if fade_out < 1.0 - 1e-4 && u > fade_out {
+        opacity *= ((1.0 - u) / (1.0 - fade_out)).clamp(0.0, 1.0);
+    }
+    opacity
+}
+
+/// Position from 0 to 1 of the particle number `index` in a line of `count` places. Mirrored it goes
+/// there and back; repeated, the last place is the first of the next round.
+fn sequence_position(index: u64, count: u64, mirror: bool) -> f32 {
+    let last = count.saturating_sub(1).max(1);
+    let place = if mirror {
+        let step = index % (2 * last);
+        step.min(2 * last - step)
+    } else {
+        index % last
+    };
+    place as f32 / last as f32
+}
+
+/// `value` on the side that the `sign` of an emitter asks for; 0 leaves it as it is.
+fn on_side(value: f32, sign: f32) -> f32 {
+    if sign == 0.0 {
+        value
+    } else {
+        value.abs() * sign.signum()
+    }
+}
+
+/// Puts `pos` back at `distance` from `center`, in the direction it has now.
+fn keep_distance(pos: &mut [f32; 3], center: [f32; 3], distance: f32) {
+    let from_center: [f32; 3] = std::array::from_fn(|i| pos[i] - center[i]);
+    let now = length3(from_center);
+    if now > 1e-3 {
+        *pos = std::array::from_fn(|i| center[i] + from_center[i] * distance / now);
     }
 }
 
@@ -2983,6 +3141,26 @@ fn trail_stretch(speed: f32, length: f32, min_length: f32, max_length: f32) -> O
     Some((speed * length).min(max_length).max(min_length))
 }
 
+/// How far in front of the middle of an orthographic scene is the eye that strokes turn to: in
+/// Wallpaper Engine one that is 1000 units away from the middle keeps 89 % of its width.
+const TRAIL_ORTHO_EYE_Z: f32 = 2000.0;
+
+/// Part of its width that a stroke shows on screen, as it turns its flat side to the eye. Those away
+/// from the middle look thinner, and more so the ones that go into the scene.
+fn trail_width(model: &[f32; 16], eye: [f32; 3], pos: [f32; 3], vel: [f32; 3]) -> f32 {
+    let turn = |v: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|i| model[i] * v[0] + model[4 + i] * v[1] + model[8 + i] * v[2])
+    };
+    let (place, vel) = (turn(pos), turn(vel));
+    let to_particle: [f32; 3] = std::array::from_fn(|i| place[i] + model[12 + i] - eye[i]);
+    let right = cross3(to_particle, vel);
+    let sizes = length3(right) * vel[0].hypot(vel[1]);
+    if sizes <= 1e-6 {
+        return 1.0;
+    }
+    ((right[0] * vel[1] - right[1] * vel[0]) / sizes).abs()
+}
+
 fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
     let mut out = Vec::new();
     for e in entries {
@@ -2990,6 +3168,7 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
         let directions = e.get_vec3("directions").unwrap_or([1.0, 1.0, 0.0]);
         let dist_min = e.get_vec3("distancemin").unwrap_or([0.0; 3]);
         let dist_max = e.get_vec3("distancemax").unwrap_or([256.0, 256.0, 0.0]);
+        let sign = e.get_vec3("sign").unwrap_or([0.0; 3]);
         let rate = e.get_f32("rate").unwrap_or(10.0).max(0.0);
         let instantaneous = e.get_f32("instantaneous").unwrap_or(0.0).max(0.0) as u32;
         if e.name.eq_ignore_ascii_case("boxrandom") {
@@ -2998,6 +3177,7 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
                 directions,
                 dist_min,
                 dist_max,
+                sign,
                 rate,
                 instantaneous,
             });
@@ -3007,6 +3187,7 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
                 directions,
                 dist_min,
                 dist_max,
+                sign,
                 rate,
                 instantaneous,
             });
@@ -3018,7 +3199,7 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
 fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
         if r.name.eq_ignore_ascii_case("spritetrail") {
-            let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
+            let length = r.get_f32("length").unwrap_or(0.05).max(0.0001);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
             // Wallpaper Engine's defaults, measured with particles of known speed.
             let max_length = r.get_f32("maxlength").unwrap_or(10.0).max(0.0);
@@ -3083,12 +3264,8 @@ fn particle_blend_state(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
-fn effective_particle_max_count(base_max: f32, raw_ov_count: f32, scaled_ov_count: f32) -> usize {
-    if base_max * raw_ov_count < 1.0 {
-        0
-    } else {
-        ((base_max * scaled_ov_count).floor() as usize).clamp(1, 4096)
-    }
+fn effective_particle_max_count(base_max: f32, density: f32) -> usize {
+    ((base_max * density).floor() as usize).clamp(1, 4096)
 }
 
 fn rng_exp_range(rng: &mut FastRng, lo: f32, hi: f32, exponent: f32) -> f32 {
@@ -3144,6 +3321,23 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+/// Reads `controlpoint0..7` from a scene object's `instanceoverride`: where the object moves its
+/// control points, in place of the offsets of the particle system.
+fn parse_control_point_positions(
+    instance_override: Option<&serde_json::Value>,
+) -> Vec<(u32, [f32; 3])> {
+    let Some(map) = instance_override.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    (0..8u32)
+        .filter_map(|id| {
+            let raw = map.get(&format!("controlpoint{id}"))?;
+            let at = raw.get("value").unwrap_or(raw).as_str()?;
+            Some((id, parse_vec3_str(at)?))
+        })
+        .collect()
 }
 
 /// Reads `controlpointangle0..7` from a scene object's `instanceoverride`.
@@ -3208,6 +3402,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn particles_take_their_places_in_line_as_in_wallpaper_engine() {
+        let places = |mirror| -> Vec<f32> {
+            (0..12)
+                .map(|i| (sequence_position(i, 6, mirror) * 10.0).round())
+                .collect()
+        };
+        let there_and_back = [0., 2., 4., 6., 8., 10., 8., 6., 4., 2., 0., 2.];
+        assert_eq!(places(true), there_and_back);
+        assert_eq!(
+            places(false),
+            [0., 2., 4., 6., 8., 0., 2., 4., 6., 8., 0., 2.]
+        );
+        assert_eq!(sequence_position(7, 1, true), 1.0);
+        assert_eq!(sequence_position(7, 0, false), 0.0);
+    }
+
+    #[test]
+    fn a_vortex_turns_clockwise_and_pushes_less_near_its_axis() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        let right = [250.0, 0.0, 0.0];
+        for infinite in [false, true] {
+            let (push, distance) = vortex_push(right, [0.0, 0.0, 1.0], infinite);
+            assert!(near(push, [0.0, -1.0, 0.0]) && (distance - 250.0).abs() < 1e-3);
+        }
+        // Measured with this axis: 60 % of the push, or all of it with an infinite axis.
+        let leaning = [0.8, 0.0, 0.6];
+        assert!(near(vortex_push(right, leaning, false).0, [0.0, -0.6, 0.0]));
+        assert!(near(vortex_push(right, leaning, true).0, [0.0, -1.0, 0.0]));
+    }
+
+    #[test]
+    fn a_stroke_turns_its_flat_side_to_the_eye() {
+        let model = mat4_trs([1920.0, 1080.0, 0.0], [0.0; 3], [5.0; 3]);
+        let eye = [1920.0, 1080.0, TRAIL_ORTHO_EYE_Z];
+        let width = |pos, vel| trail_width(&model, eye, pos, vel);
+        let right = [60.0, 0.0, 0.0];
+        assert!((width([0.0; 3], right) - 1.0).abs() < 1e-4);
+        // Measured: 12.8 pixels in the middle and 11.4 at 1000 units from it.
+        assert!((width([0.0, 200.0, 0.0], right) - 11.4 / 12.8).abs() < 0.01);
+        // Moving away from the middle it is flat, wherever it is.
+        assert!((width([200.0, 0.0, 0.0], right) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_fade_goes_in_and_out() {
+        assert!((fade(0.35, 0.7, 0.7) - 0.5).abs() < 1e-6);
+        assert!((fade(0.85, 0.7, 0.7) - 0.5).abs() < 1e-6);
+        assert_eq!(fade(0.3, 0.1, 0.5), 1.0);
+        assert!((fade(0.05, 0.6, 0.1) - 0.05 / 0.6).abs() < 1e-6);
+        assert!(
+            fade(0.4, 0.6, 0.1) >= 1.0,
+            "both at once is not a dim particle"
+        );
+    }
+
+    #[test]
+    fn an_emitter_can_use_one_side_only() {
+        assert_eq!(on_side(-0.5, 0.0), -0.5);
+        assert_eq!(on_side(-0.5, 1.0), 0.5);
+        assert_eq!(on_side(0.5, -1.0), -0.5);
+    }
+
+    #[test]
+    fn a_fast_orbit_does_not_drift() {
+        let mut pos = [200.0, 0.0, 0.0];
+        let mut speed = [0.0, 2500.0, 0.0];
+        for _ in 0..120 {
+            pos = std::array::from_fn(|i| pos[i] + speed[i] / 30.0);
+            keep_distance(&mut pos, [0.0; 3], 200.0);
+            speed = [-pos[1] * 12.5, pos[0] * 12.5, 0.0];
+        }
+        assert!((length3(pos) - 200.0).abs() < 0.01, "{pos:?}");
+    }
+
+    #[test]
     fn a_trail_is_as_long_as_its_speed_says() {
         assert_eq!(trail_stretch(0.0, 0.007, 1.0, 10.0), None);
         assert_eq!(trail_stretch(10.0, 0.007, 0.0, 10.0), Some(10.0 * 0.007));
@@ -3236,12 +3505,10 @@ mod tests {
             "expected skewed avg ~117, got {avg}"
         );
 
-        // `magic_charge_rays` (`maxcount = 8`) with `instanceoverride.count = 0.07`: `8 * 0.07 = 0.56` -> 0.
-        assert_eq!(effective_particle_max_count(8.0, 0.07, 0.07), 0);
-        // `magic_charge` (`maxcount = 32`) with `instanceoverride.count = 0.07`: `32 * 0.07 = 2.24` -> 2.
-        assert_eq!(effective_particle_max_count(32.0, 0.07, 0.07), 2);
-        // User quality `density_scale` alone must not zero out a 1-particle system.
-        assert_eq!(effective_particle_max_count(1.0, 1.0, 0.5), 1);
+        assert_eq!(effective_particle_max_count(500.0, 1.0), 500);
+        assert_eq!(effective_particle_max_count(500.0, 0.5), 250);
+        // The density setting must not empty a 1-particle system.
+        assert_eq!(effective_particle_max_count(1.0, 0.5), 1);
     }
 
     #[test]

@@ -87,6 +87,19 @@ impl ParticleEntry {
         value_to_vec3(self.params.get(key)?)
     }
 
+    /// Reads a text parameter.
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.params.get(key)?.as_str()
+    }
+
+    /// Reads a pair of numbers (`"min max"`).
+    #[must_use]
+    pub fn get_pair(&self, key: &str) -> Option<[f32; 2]> {
+        let mut numbers = self.get_str(key)?.split_whitespace().map(str::parse);
+        Some([numbers.next()?.ok()?, numbers.next()?.ok()?])
+    }
+
     /// Reads a color parameter (`"r g b"`), normalizing `0..255` WE particle colors to `0.0..1.0`.
     #[must_use]
     pub fn get_color_rgb(&self, key: &str) -> Option<[f32; 3]> {
@@ -149,15 +162,15 @@ pub struct ParticleChild {
 pub struct ParticleInstanceOverride {
     /// Opacity multiplier (default `1.0`).
     pub alpha: f32,
-    /// Max count multiplier (default `1.0`).
+    /// Multiplies how many particles come out (default `1.0`). How many fit does not change.
     pub count: f32,
     /// Lifetime multiplier (default `1.0`).
     pub lifetime: f32,
-    /// Emission rate multiplier (default `1.0`).
+    /// How fast the time of the whole system runs (default `1.0`).
     pub rate: f32,
     /// Particle size multiplier (default `1.0`).
     pub size: f32,
-    /// Simulation speed multiplier (default `1.0`).
+    /// Motion speed multiplier (default `1.0`).
     pub speed: f32,
     /// Optional normalized RGB color override (`colorn` or `color`).
     pub color_override: Option<[f32; 3]>,
