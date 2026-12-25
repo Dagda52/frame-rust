@@ -9317,6 +9317,49 @@ impl SceneRenderer {
                 self.target_format
             )));
         }
+        self.render_and_read_back(gpu, width, height, time_sec, cursor_norm)
+    }
+
+    /// Draws the frame of `time_sec` once more and returns it as opaque BGRA8 pixels.
+    #[cfg(windows)]
+    pub fn capture_frame(
+        &self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        time_sec: f32,
+        cursor_norm: Option<(f32, f32)>,
+    ) -> Result<crate::still_frame::Picture> {
+        let swap = match self.target_format {
+            wgpu::TextureFormat::Rgba8Unorm => true,
+            wgpu::TextureFormat::Bgra8Unorm => false,
+            other => {
+                return Err(RenderError::Io(format!("cannot read back {other:?}")));
+            }
+        };
+        let mut bgra = self.render_and_read_back(gpu, width, height, time_sec, cursor_norm)?;
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            if swap {
+                pixel.swap(0, 2);
+            }
+            pixel[3] = 255;
+        }
+        Ok(crate::still_frame::Picture {
+            width: width.max(1),
+            height: height.max(1),
+            bgra,
+        })
+    }
+
+    /// The pixels are in `target_format`, 4 bytes each.
+    fn render_and_read_back(
+        &self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        time_sec: f32,
+        cursor_norm: Option<(f32, f32)>,
+    ) -> Result<Vec<u8>> {
         let w = width.max(1);
         let h = height.max(1);
         let extent = wgpu::Extent3d {
@@ -9330,7 +9373,7 @@ impl SceneRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,

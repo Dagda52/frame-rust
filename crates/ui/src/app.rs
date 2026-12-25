@@ -2715,6 +2715,7 @@ impl UiApp {
                 pause_on_battery_saver,
                 pause_on_battery,
                 pause_free_memory,
+                wallpaper_cache,
                 mute_on_other_audio,
                 display_mode,
                 default_monitor,
@@ -2783,6 +2784,9 @@ impl UiApp {
                 }
                 if let Some(pfm) = pause_free_memory {
                     self.settings.pause_free_memory = pfm;
+                }
+                if let Some(cache) = wallpaper_cache {
+                    self.settings.wallpaper_cache = cache;
                 }
                 if let Some(mo) = mute_on_other_audio {
                     self.settings.mute_on_other_audio = mo;
