@@ -2529,8 +2529,15 @@ impl ParticleLayer {
                         let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
                         // Wallpaper Engine applies the object's size override once more in this
                         // operator, also while its value is 1: an override of 0.45 draws at 0.2,
-                        // one of 2 at 4. Measured, and wallpapers are tuned to it.
-                        p.size *= (v0 + (v1 - v0) * k) * self.size_mult;
+                        // one of 2 at 4. Measured, and wallpapers are tuned to it. Measured for
+                        // sprites and sprite trails only; ropes are left as they were.
+                        let again = match self.renderer_kind {
+                            RendererKind::Sprite | RendererKind::SpriteTrail { .. } => {
+                                self.size_mult
+                            }
+                            RendererKind::Rope | RendererKind::RopeTrail { .. } => 1.0,
+                        };
+                        p.size *= (v0 + (v1 - v0) * k) * again;
                     }
                     "alphachange" => {
                         let t0 = op.get_f32("starttime").unwrap_or(0.0);
