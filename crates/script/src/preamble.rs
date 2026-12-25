@@ -1454,6 +1454,7 @@ globalThis.engine = {
     openUserShortcut() {},
     vram: 4096,
     get timeOfDay() {
+        if (globalThis.__weLoading) return 0;
         const d = new Date();
         return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds() + d.getMilliseconds() * 0.001) / 86400.0;
     },
