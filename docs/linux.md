@@ -22,7 +22,8 @@ This page is for people who build or change the code. To use the app, read:
 | Renderer, scripts, formats | `crates/render`, `script`, `scene`, `pkg` | Scenes and Live2D through wgpu (Vulkan) |
 | Video, web, audio | `crates/video`, `web`, `audio` | libmpv, WebKitGTK, PulseAudio capture and MPRIS |
 
-GNOME uses the extension. Compositors with `wlr-layer-shell` use a second backend (see the
+KDE Plasma 6 uses the [Frame wallpaper plugin](linux/USER_GUIDE.md#kde-plasma-6).
+GNOME uses the extension. Other compositors with `wlr-layer-shell` use a second backend (see the
 Hyprland section). The manager saves settings, then starts a worker with `--monitor` for each
 display that has its own wallpaper.
 
@@ -325,7 +326,7 @@ does not start on a system without them.
 
 ## Desktop wallpapers on Hyprland (experimental)
 
-The Wayland host selects the background-layer backend when the compositor
+Outside Plasma, the Wayland host selects the background-layer backend when the compositor
 advertises `zwlr_layer_shell_v1`. Otherwise, it uses the GNOME Shell extension
 on GNOME. Hyprland does not require the GNOME extension. Other layer-shell
 compositors are not yet verified.

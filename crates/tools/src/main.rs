@@ -66,6 +66,22 @@ use frame_video::{
     VideoScalingQuality,
 };
 
+/// Bind each player to its own output, including after monitor hotplug.
+#[cfg(any(windows, target_os = "linux"))]
+fn attach_video(
+    lib: &Arc<MpvLibrary>,
+    win: &WallpaperWindow,
+    config: VideoPlayerConfig,
+) -> frame_video::Result<VideoPlayer> {
+    #[cfg(target_os = "linux")]
+    let config = VideoPlayerConfig {
+        plasma_shm: win.plasma_shm_target(),
+        ..config
+    };
+    let bounds = win.monitor().bounds;
+    VideoPlayer::attach_to_window(lib, win, bounds.width(), bounds.height(), config)
+}
+
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|info| {
         let loc = info
@@ -1187,14 +1203,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     }
     // One player per display otherwise.
     for win in host.windows().iter().filter(|_| !single_decode) {
-        let player = VideoPlayer::attach_to_window(
-            &mpv_lib,
-            win,
-            win.monitor().bounds.width(),
-            win.monitor().bounds.height(),
-            player_cfg.clone(),
-        )
-        .map_err(|e| e.to_string())?;
+        let player =
+            crate::attach_video(&mpv_lib, win, player_cfg.clone()).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
             player.fit_to_display(win.monitor().bounds.width(), win.monitor().bounds.height());
@@ -1256,14 +1266,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                 clone_show = None;
                 single_decode = false;
                 for win in host.windows() {
-                    let player = VideoPlayer::attach_to_window(
-                        &mpv_lib,
-                        win,
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                        player_cfg.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let player = crate::attach_video(&mpv_lib, win, player_cfg.clone())
+                        .map_err(|e| e.to_string())?;
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),
@@ -1357,14 +1361,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                     .iter()
                     .find(|w| w.monitor().device_name == added.device_name)
                 {
-                    let player = VideoPlayer::attach_to_window(
-                        &mpv_lib,
-                        win,
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                        player_cfg.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let player = crate::attach_video(&mpv_lib, win, player_cfg.clone())
+                        .map_err(|e| e.to_string())?;
                     #[cfg(windows)]
                     player.fit_to_display(
                         win.monitor().bounds.width(),
@@ -1501,14 +1499,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                 show.compose_player(&mpv_lib, &player_cfg)
                     .and_then(|player| player.load_file(&media_path).map(|()| player))
             } else {
-                VideoPlayer::attach_to_window(
-                    &mpv_lib,
-                    win,
-                    win.monitor().bounds.width(),
-                    win.monitor().bounds.height(),
-                    player_cfg.clone(),
-                )
-                .and_then(|player| {
+                crate::attach_video(&mpv_lib, win, player_cfg.clone()).and_then(|player| {
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),
@@ -1543,14 +1534,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
                 clone_show = None;
                 single_decode = false;
                 for win in host.windows() {
-                    let player = VideoPlayer::attach_to_window(
-                        &mpv_lib,
-                        win,
-                        win.monitor().bounds.width(),
-                        win.monitor().bounds.height(),
-                        player_cfg.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let player = crate::attach_video(&mpv_lib, win, player_cfg.clone())
+                        .map_err(|e| e.to_string())?;
                     player.fit_to_display(
                         win.monitor().bounds.width(),
                         win.monitor().bounds.height(),

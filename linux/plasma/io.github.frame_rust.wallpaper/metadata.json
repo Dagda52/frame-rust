@@ -1,0 +1,11 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Id": "io.github.frame_rust.wallpaper",
+        "Name": "Frame",
+        "Description": "Display a running frame-rust wallpaper",
+        "Icon": "preferences-desktop-wallpaper",
+        "License": "GPL-3.0"
+    },
+    "X-KDE-ParentApp": "org.kde.plasmashell"
+}

@@ -45,6 +45,8 @@ pub use window::WallpaperWindow;
 /// Embedding strategy a Linux desktop host can use to place wallpaper windows behind the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingMode {
+    /// A private Wayland display inside the Plasma wallpaper plugin.
+    Plasma,
     /// A GNOME Shell extension hosts the wallpaper surface inside the compositor.
     GnomeShellExtension,
     /// A `wlr-layer-shell` background-layer surface on wlroots-style compositors.
@@ -63,6 +65,8 @@ pub struct NativeWindowHandle(pub *mut c_void);
 pub struct DesktopEmbedTarget {
     /// Selected strategy.
     pub mode: EmbeddingMode,
+    /// Wayland socket for web views when the shell hosts a private compositor.
+    pub private_display: Option<String>,
     /// Parent surface handle; always null on Linux, kept for source compatibility.
     pub parent_hwnd: NativeWindowHandle,
     /// Optional sibling surface to place the wallpaper behind; unused on Linux.

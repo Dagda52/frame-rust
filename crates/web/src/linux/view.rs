@@ -235,6 +235,8 @@ pub struct LinuxMonitorTarget {
     pub logical_origin: (i32, i32),
     /// `true` places the window with `wlr-layer-shell` instead of as an `xdg_toplevel`.
     pub layer_shell: bool,
+    /// Private Wayland socket for a nested wallpaper compositor.
+    pub private_display: Option<String>,
     /// Allow pointer input on the exposed layer-shell wallpaper.
     pub interactive: bool,
     /// Lets the wallpaper navigate itself to an `https://` website
@@ -443,6 +445,20 @@ impl WebWallpaperView {
         }
         require_isolated_audio()?;
         init_gtk()?;
+        // GTK uses a separate connection from the host. A toplevel on the session
+        // display here would cover Plasma's icons even with the native host embedded.
+        if let Some(name) = target.private_display.as_deref() {
+            let display = gtk::gdk::DisplayManager::get()
+                .list_displays()
+                .into_iter()
+                .find(|d| !d.is_closed() && d.name() == name)
+                .or_else(|| gtk::gdk::Display::open(name))
+                .ok_or_else(|| {
+                    WebError::WebView(format!("cannot open wallpaper display {name}"))
+                })?;
+            // Set the worker display before WebKit creates its shared context.
+            gtk::gdk::DisplayManager::get().set_default_display(&display);
+        }
 
         let user_props = config
             .project

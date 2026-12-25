@@ -2,7 +2,7 @@
 //!
 //! One thread per player owns the EGL context (design V2): it waits on a condvar that mpv's update
 //! callback signals, calls `mpv_render_context_update` / `mpv_render_context_render` into the
-//! default framebuffer, then `eglSwapBuffers`. All EGL and render-context calls happen on that
+//! default framebuffer, then presents via EGL or wl_shm. All EGL and render-context calls happen on that
 //! thread; the update callback only sets a flag and notifies. Shutdown order: stop flag, wake,
 //! join, then the caller destroys the mpv core (after the render context was freed here).
 
@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::egl::{EglWindow, SwapError};
+use super::shm::Target;
 use crate::error::{Result, VideoError};
 use crate::mpv_ffi::{
     MPV_RENDER_UPDATE_FRAME, MpvLibrary, MpvOpenglFbo, MpvOpenglInitParams, MpvRenderParam,
@@ -119,11 +120,12 @@ unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const c_char) -> 
     if name == c"glFenceSync" {
         return no_fence as *mut c_void;
     }
-    // SAFETY: `ctx` is the `EglWindow` the render context was created with; it outlives the
-    // render context.
-    let egl = unsafe { &*(ctx as *const EglWindow) };
+    // SAFETY: The shared EGL function table outlives the render context.
+    let egl = unsafe { &*ctx.cast::<khronos_egl::DynamicInstance<khronos_egl::EGL1_5>>() };
     name.to_str()
-        .map_or(std::ptr::null_mut(), |name| egl.proc_address(name))
+        .ok()
+        .and_then(|name| egl.get_proc_address(name))
+        .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
 }
 
 /// The `glFenceSync` given to libmpv: creates nothing and returns 0, as GL does on an error.
@@ -159,7 +161,7 @@ impl RenderContext {
             .ok_or(VideoError::Unsupported("libmpv render API"))?;
         let mut init = MpvOpenglInitParams {
             get_proc_address,
-            get_proc_address_ctx: std::ptr::from_ref(egl).cast_mut().cast(),
+            get_proc_address_ctx: std::ptr::from_ref(egl.functions()).cast_mut().cast(),
         };
         let mut params = [
             MpvRenderParam {
@@ -224,14 +226,14 @@ impl RenderContext {
     }
 
     /// Renders the current frame into the default framebuffer of size `(width, height)`.
-    fn render(&self, width: u32, height: u32) -> Result<()> {
+    fn render(&self, width: u32, height: u32, flip: bool) -> Result<()> {
         let mut fbo = MpvOpenglFbo {
             fbo: 0,
             w: width as c_int,
             h: height as c_int,
             internal_format: 0,
         };
-        let mut flip_y: c_int = 1;
+        let mut flip_y: c_int = flip.into();
         let mut params = [
             MpvRenderParam {
                 kind: render_param::OPENGL_FBO,
@@ -275,8 +277,8 @@ struct ThreadInput {
     mpv: usize,
     wl_display: usize,
     wl_surface: usize,
-    width: u32,
-    height: u32,
+    size: (u32, u32),
+    target: Option<Target>,
     prepare: Prepare,
 }
 
@@ -310,8 +312,8 @@ impl RenderThread {
         mpv: *mut RawMpvHandle,
         wl_display: *mut c_void,
         wl_surface: *mut c_void,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
+        target: Option<Target>,
         prepare: Prepare,
     ) -> Result<Self> {
         let shared = Arc::new(RenderShared {
@@ -324,8 +326,8 @@ impl RenderThread {
             mpv: mpv as usize,
             wl_display: wl_display as usize,
             wl_surface: wl_surface as usize,
-            width,
-            height,
+            size,
+            target,
             prepare,
         };
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -405,27 +407,24 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
     let wl_display = input.wl_display as *mut c_void;
     // SAFETY: `RenderThread::start` documents that the display and surface pointers stay valid
     // until the thread has finished.
-    let egl = match unsafe {
+    let mut egl = match unsafe {
         EglWindow::create(
             wl_display,
             input.wl_surface as *mut c_void,
-            input.width,
-            input.height,
+            input.size.0,
+            input.size.1,
+            input.target,
         )
     } {
-        Ok(egl) => Box::new(egl),
+        Ok(egl) => egl,
         Err(err) => {
             let _ = ready.send(Err(err));
             return;
         }
     };
-    if let Err(err) = egl.make_current() {
-        let _ = ready.send(Err(err));
-        return;
-    }
     (input.prepare)(egl.render_node());
     // SAFETY: `mpv` is initialized and outlives the thread (start's contract); `egl` is current
-    // and boxed (stable address), and is declared before `context`, so it drops after it.
+    // and owns the shared function table until after `context` is dropped.
     let context = match unsafe {
         RenderContext::create(&input.lib, input.mpv as *mut RawMpvHandle, &egl, wl_display)
     } {
@@ -438,7 +437,7 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
     context.set_update_callback(&shared);
     let _ = ready.send(Ok(()));
 
-    let mut size = (input.width.max(1), input.height.max(1));
+    let mut size = (input.size.0.max(1), input.size.1.max(1));
     loop {
         let wake = shared.wait();
         if wake.stop {
@@ -447,18 +446,26 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
         let resized = wake.resize.is_some();
         if let Some(new_size) = wake.resize {
             size = (new_size.0.max(1), new_size.1.max(1));
-            egl.resize(size.0, size.1);
+            if let Err(err) = egl.resize(size.0, size.1) {
+                tracing::error!(%err, "video resize failed");
+                break;
+            }
         }
         let flags = context.update();
         if resized || flags & MPV_RENDER_UPDATE_FRAME != 0 {
             // Asked before rendering, which consumes the queued frame.
             let video = !shared.presented.load(Ordering::Relaxed) && context.has_video_frame();
-            if let Err(err) = context.render(size.0, size.1) {
+            if let Err(err) = context.render(size.0, size.1, !egl.readback()) {
                 tracing::error!(error = %err, "video rendering failed; stopping the render thread");
                 break;
             }
             match egl.swap() {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(SwapError::Readback(err)) => {
+                    tracing::error!(%err, "video presentation failed");
+                    break;
+                }
                 // The owner of the Wayland connection reports this and shuts the player down.
                 Err(SwapError::DisplayLost) => {
                     tracing::debug!("the display is gone; stopping the render thread");
