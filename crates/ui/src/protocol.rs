@@ -108,6 +108,9 @@ pub const ES_JSON: &str = include_str!("../assets/i18n/es.json");
 /// Embedded Arabic translation catalog (served only when `ar` is selected).
 pub const AR_JSON: &str = include_str!("../assets/i18n/ar.json");
 
+/// Embedded Russian translation catalog (served only when `ru` is selected).
+pub const RU_JSON: &str = include_str!("../assets/i18n/ru.json");
+
 /// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
@@ -192,6 +195,9 @@ pub fn serve_ui_request(
         }
         "i18n/ar.json" if language == "ar" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", AR_JSON)
+        }
+        "i18n/ru.json" if language == "ru" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", RU_JSON)
         }
         "logo.png" => Response::builder()
             .status(StatusCode::OK)
@@ -1374,6 +1380,24 @@ mod tests {
                 .get("tray.exit")
                 .and_then(serde_json::Value::as_str),
             Some("Çıkış")
+        );
+
+        let ru_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/ru.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "en", &ru_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let ru_resp = serve_ui_request(&registry, "ru", &ru_req);
+        assert_eq!(ru_resp.status(), StatusCode::OK);
+        let ru_value: serde_json::Value = serde_json::from_slice(ru_resp.body()).unwrap();
+        assert_eq!(
+            ru_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Выход")
         );
 
         let es_req = Request::builder()
