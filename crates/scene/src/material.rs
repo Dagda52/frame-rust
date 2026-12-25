@@ -217,6 +217,15 @@ pub struct EffectFboSpec {
     /// Optional target maximum dimension in pixels (e.g. `512` for `cursorripple` simulation buffers).
     #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub fit: Option<u32>,
+    /// Exact width in pixels, whatever the size of the layer (e.g. `256` for the tile of `glitter`).
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
+    pub width: Option<u32>,
+    /// Exact height in pixels.
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
+    pub height: Option<u32>,
+    /// `"repeat"` for a tile that is sampled past its edges.
+    #[serde(default)]
+    pub uvs: Option<String>,
     /// Pixel format hint (e.g. `"rgba_backbuffer"`, `"rgba8888"`, `"rgba16161616f"`).
     #[serde(default)]
     pub format: Option<String>,
@@ -266,6 +275,21 @@ mod tests {
         assert_eq!(eff.passes[1].bind[1].index, 1);
         assert_eq!(eff.fbos.len(), 1);
         assert_eq!(eff.fbos[0].scale, Some(2.0));
+    }
+
+    #[test]
+    fn parses_the_repeating_tile_of_an_effect() {
+        let json = r#"{ "passes": [], "fbos": [
+            { "name": "_rt_Tiles", "width": 256, "height": 256, "format": "r8", "uvs": "repeat" },
+            { "name": "_rt_Whole", "scale": 1 }
+        ] }"#;
+        let eff: EffectDefinition = serde_json::from_str(json).unwrap();
+        let [tile, whole] = eff.fbos.as_slice() else {
+            panic!("two targets")
+        };
+        assert_eq!((tile.width, tile.height), (Some(256), Some(256)));
+        assert_eq!(tile.uvs.as_deref(), Some("repeat"));
+        assert_eq!((whole.width, whole.height, &whole.uvs), (None, None, &None));
     }
 
     #[test]

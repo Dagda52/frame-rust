@@ -519,6 +519,21 @@ impl GpuTexture {
         ))
     }
 
+    /// A render target that repeats past its edges, such as the tile of the `glitter` effect.
+    #[must_use]
+    pub fn tile_target(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> Self {
+        Self {
+            sampler: create_sampler(gpu.device(), 0, label),
+            ..Self::render_target(gpu, width, height, format, label)
+        }
+    }
+
     /// Allocates an off-screen 2D GPU render target usable both as a color attachment
     /// and as a sampled texture in subsequent effect passes (`ClampToEdge` + `Linear`).
     #[must_use]

@@ -11091,7 +11091,9 @@ fn build_layer_effect_passes(
             if fbo.name.is_empty() {
                 continue;
             }
-            let (fw, fh) = if let Some(fit) = fbo.fit
+            let (fw, fh) = if let (Some(width), Some(height)) = (fbo.width, fbo.height) {
+                (width.clamp(1, rt_max_dim), height.clamp(1, rt_max_dim))
+            } else if let Some(fit) = fbo.fit
                 && fit > 0
             {
                 let max_side = layer_rt_size.0.max(layer_rt_size.1).max(1) as f32;
@@ -11109,7 +11111,19 @@ fn build_layer_effect_passes(
                 )
             };
             let is_persistent = fbo.unique == Some(true) || stateful_fbos.contains(&fbo.name);
-            let rt = if is_persistent {
+            let repeats = fbo
+                .uvs
+                .as_deref()
+                .is_some_and(|uvs| uvs.eq_ignore_ascii_case("repeat"));
+            let rt = if repeats {
+                Arc::new(GpuTexture::tile_target(
+                    gpu,
+                    fw,
+                    fh,
+                    OFFSCREEN_FORMAT,
+                    &format!("rt-tile-{}-{}", layer_name, fbo.name),
+                ))
+            } else if is_persistent {
                 Arc::new(GpuTexture::render_target(
                     gpu,
                     fw,
