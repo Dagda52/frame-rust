@@ -3,8 +3,8 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
-    IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice, IDCompositionDevice,
+    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::core::{IUnknown, Interface};
 
@@ -73,6 +73,8 @@ impl SharedPresenter {
                 transform.SetScaleX2(scale)?;
                 transform.SetScaleY2(scale)?;
                 visual.SetContent(content)?;
+                // The picture is often smaller or larger than the window.
+                visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
                 visual.SetTransform(&transform)?;
                 visual.SetOffsetX2(x)?;
                 visual.SetOffsetY2(y)?;

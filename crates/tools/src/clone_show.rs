@@ -10,7 +10,8 @@ use frame_video::{MpvLibrary, VideoPlayer, VideoPlayerConfig};
 /// Keeps the windows showing the player's current swapchain.
 pub(crate) struct CloneShow {
     size: (u32, u32),
-    shown: Option<(isize, SharedPresenter)>,
+    /// The swapchain the windows show, and the size it had.
+    shown: Option<(isize, (u32, u32), SharedPresenter)>,
     /// The swapchain Windows refused, so it is reported once and not tried again.
     refused: Option<isize>,
 }
@@ -45,7 +46,8 @@ pub(crate) fn display_sizes(host: &DesktopHost) -> Vec<(u32, u32)> {
 }
 
 impl CloneShow {
-    /// The picture is as large as the largest display, so that one is shown unscaled.
+    /// The picture is at most as large as the largest display. A smaller video is drawn at its own
+    /// size and enlarged by Windows, see [`frame_video::player::picture_size`].
     pub(crate) fn new(host: &DesktopHost) -> Self {
         let size = display_sizes(host)
             .into_iter()
@@ -58,7 +60,7 @@ impl CloneShow {
         }
     }
 
-    /// The size of the one picture all displays show.
+    /// The largest size of the one picture all displays show.
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
     }
@@ -99,7 +101,12 @@ impl CloneShow {
         let Some(swapchain) = player.display_swapchain() else {
             return self.shown.is_some();
         };
-        if self.shown.as_ref().is_some_and(|(at, _)| *at == swapchain) {
+        let size = player.composed_size().unwrap_or(self.size);
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(at, shown_size, _)| (*at, *shown_size) == (swapchain, size))
+        {
             return true;
         }
         if self.refused == Some(swapchain) {
@@ -118,8 +125,8 @@ impl CloneShow {
         self.shown = None;
         // SAFETY: mpv keeps the swapchain alive while its video output runs, which it does for
         // as long as `player` is alive and reports it.
-        match unsafe { SharedPresenter::new(swapchain, self.size, &windows) } {
-            Ok(presenter) => self.shown = Some((swapchain, presenter)),
+        match unsafe { SharedPresenter::new(swapchain, size, &windows) } {
+            Ok(presenter) => self.shown = Some((swapchain, size, presenter)),
             Err(err) => {
                 eprintln!("could not show the cloned video: {err}");
                 self.refused = Some(swapchain);
