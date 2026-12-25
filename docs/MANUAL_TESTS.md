@@ -444,3 +444,7 @@ Needs two displays of the same aspect ratio.
 - [ ] "Free GPU memory when paused" and "Create wallpaper cache" both on: minimize a maximized window and the last picture shows at once, then the scene goes on (`#172`, not checked on screen yet).
 - [ ] Right-click the desktop while a heavy scene loads; the menu opens at once (`#168`).
 - [ ] A web wallpaper with sound and "mute when another app plays audio" keeps playing (`#157`).
+- [ ] `3597772384`: the two moons beside the day name are drawn; a large drop on the glass shows the view upside down (compare with Wallpaper Engine).
+- [ ] With a release newer than the running build and the window closed, one Windows notification appears; clicking it opens the window (`#165`).
+- [ ] On a machine with an old graphics driver the window says so, videos still play and no "entry point not found" box appears (`#167`).
+- [ ] With a maximized window, `worker-last.log` names it in a "paused on" line (`#155`).
