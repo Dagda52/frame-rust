@@ -264,6 +264,8 @@
   - The answer to GNOME's global shortcut question is kept either way.
 
 ## Next Up
+- **Keyboard input for web wallpapers** (#111): keys such as `S` do not reach a wallpaper on the desktop, only the mouse does. The owner wants it later. It needs a keyboard listener, so limit it to when the desktop has the focus and weigh antivirus suspicion (#148).
+- **Scene music of `3861480883`** (#157): only the sound effects were reported to play; not tested here (not installed). The issue is closed until the reporter says it persists.
 1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.
 2. Gather real-world user feedback on `v2.3.1` across diverse hardware and Workshop wallpapers.
 3. Package & publish next release when requested by the owner.
