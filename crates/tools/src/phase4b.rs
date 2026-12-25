@@ -451,6 +451,11 @@ pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// How often a paused wallpaper looks whether it can be seen again. Only measured on Windows, where
+/// 100 ms costs 0.5% of one core.
+#[cfg(any(windows, target_os = "linux"))]
+const RESUME_POLL_MS: u32 = if cfg!(windows) { 100 } else { 500 };
+
 #[cfg(any(windows, target_os = "linux"))]
 struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
@@ -468,6 +473,7 @@ impl SceneRenderBundle {
         we_assets: Option<&Path>,
         preset_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        let started = Instant::now();
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
             .windows()
@@ -510,6 +516,7 @@ impl SceneRenderBundle {
                 .map_err(|e| e.to_string())?;
             (gpu, ms)
         };
+        let _awake = gpu.keep_awake();
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
 
@@ -574,6 +581,7 @@ impl SceneRenderBundle {
         drop(assets);
         renderer.run_script_gc();
         trim_process_working_set();
+        println!("Scene loaded in {} ms", started.elapsed().as_millis());
 
         Ok(Self {
             surfaces,
@@ -939,7 +947,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
 
             let now = Instant::now();
-            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            // Coming back is what someone is waiting for.
+            let check_pause = (cfg!(windows) && was_all_paused)
+                || last_pause_check.elapsed() >= pause_poll_interval;
             if check_pause {
                 last_pause_check = now;
             }
@@ -1059,7 +1069,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
                 last_sim_tick = None;
                 paused_ticks += 1;
-                host.wait_for_events(500);
+                host.wait_for_events(RESUME_POLL_MS);
                 next_frame = Instant::now();
                 continue;
             }

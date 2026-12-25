@@ -102,6 +102,21 @@ pub struct GpuContext {
     upload_flush_lock: Mutex<()>,
 }
 
+/// Guard of [`GpuContext::keep_awake`].
+pub struct KeepAwake {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl GpuContext {
     /// Creates a `wgpu::Instance` configured for Windows efficiency and DX12 presentation mode.
     #[must_use]
@@ -306,6 +321,47 @@ impl GpuContext {
             );
         }
         Some(text)
+    }
+
+    /// Keeps an integrated GPU busy with next to nothing until the guard is dropped.
+    ///
+    /// The Intel driver waits for the GPU inside some allocations. With the GPU idle, nobody tells
+    /// it that the work is done until the next tick of a slow timer, so loading a scene stopped for
+    /// up to 500 ms several times, at a different allocation each time (seen with a UHD 770 and
+    /// driver 32.0.101.7095). With other work going through, the wait ends at once.
+    #[must_use]
+    pub fn keep_awake(&self) -> Option<KeepAwake> {
+        let idles = cfg!(windows)
+            && self.summary.backend == wgpu::Backend::Dx12
+            && self.summary.device_type == wgpu::DeviceType::IntegratedGpu;
+        if !idles {
+            return None;
+        }
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("keep-awake"),
+            size: 64 * 1024,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let lost = Arc::clone(&self.device_lost);
+        let thread = std::thread::Builder::new()
+            .name("gpu-keep-awake".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::Acquire) && !lost.load(Ordering::Acquire) {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    encoder.clear_buffer(&buffer, 0, None);
+                    queue.submit([encoder.finish()]);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+            .ok()?;
+        Some(KeepAwake {
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// Returns the active `wgpu::Queue`.
