@@ -21,8 +21,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -353,6 +353,26 @@ impl SystemTrayIcon {
         self.state.borrow_mut().has_playlists = has_playlists;
     }
 
+    /// Shows a Windows notification from the tray icon. Clicking it opens the window.
+    pub fn notify(&self, title: &str, body: &str) {
+        if !self.icon_added {
+            return;
+        }
+        let icon_override = self.custom_icon.as_ref().map(|i| i.0);
+        let tooltip = self.state.borrow().tooltip.clone();
+        let Ok(mut nid) = build_notify_icon_data(self.hwnd.raw(), &tooltip, icon_override) else {
+            return;
+        };
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        copy_wide(title, &mut nid.szInfoTitle);
+        copy_wide(body, &mut nid.szInfo);
+        // SAFETY: `nid` is properly sized and references our live tray icon.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     /// Updates menu checkmarks (`paused`, `muted`) and refreshes the tray tooltip text.
     pub fn update_status(&mut self, paused: bool, muted: bool, tooltip: &str) {
         {
@@ -449,10 +469,21 @@ fn build_notify_icon_data(
         hIcon: icon,
         ..Default::default()
     };
-    let tip_wide: Vec<u16> = tooltip.encode_utf16().take(nid.szTip.len() - 1).collect();
-    nid.szTip[..tip_wide.len()].copy_from_slice(&tip_wide);
-    nid.szTip[tip_wide.len()] = 0;
+    copy_wide(tooltip, &mut nid.szTip);
     Ok(nid)
+}
+
+/// Copies `text` into a fixed wide-string field, cut short if need be and always terminated.
+fn copy_wide(text: &str, field: &mut [u16]) {
+    let mut len = 0;
+    for (slot, unit) in field.iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+        len += 1;
+    }
+    let end = len.min(field.len().saturating_sub(1));
+    if let Some(slot) = field.get_mut(end) {
+        *slot = 0;
+    }
 }
 
 fn scale_px(px_at_96: i32, dpi: u32) -> i32 {
@@ -639,7 +670,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let has_ui = state_cell.borrow().has_ui;
             // With a window to open, a left click opens it and the menu stays on the right
             // button (#93). A double click arrives as two releases; one request is enough.
-            if has_ui && event == WM_LBUTTONUP {
+            if has_ui && (event == WM_LBUTTONUP || event == NIN_BALLOONUSERCLICK) {
                 let mut st = state_cell.borrow_mut();
                 if st.queue.back() != Some(&TrayCommand::OpenUi) {
                     st.queue.push_back(TrayCommand::OpenUi);

@@ -77,6 +77,8 @@ use crate::youtube::{
 mod picker;
 #[path = "app_trial.rs"]
 mod trying;
+#[path = "app_upkeep.rs"]
+mod upkeep;
 
 /// Longest time between two looks at the rotation timers; listing the monitors has a cost.
 const ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -596,6 +598,7 @@ pub struct UiApp {
     update_download_in_flight: bool,
     pending_update_msi: Option<PathBuf>,
     latest_update: Option<UpdateCheckResult>,
+    upkeep: upkeep::Upkeep,
     we_installed: bool,
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
@@ -743,9 +746,9 @@ impl UiApp {
         let we_installed = ws_dir.is_some()
             || frame_scene::resolve_we_assets_dir(settings.we_assets_override.as_deref()).is_some();
         let watcher = WorkshopFolderWatcher::new(ws_dir);
+        // A run that ends by itself is a test run.
+        let check_updates_online = config.max_seconds.is_none();
         let accent = read_windows_accent_palette();
-
-        let auto_check_updates = settings.check_for_updates && config.max_seconds.is_none();
 
         let hotkeys = if settings.global_hotkeys_enabled {
             GlobalHotkeys::register_default().ok()
@@ -805,6 +808,7 @@ impl UiApp {
             update_download_in_flight: false,
             pending_update_msi: None,
             latest_update: None,
+            upkeep: upkeep::Upkeep::new(check_updates_online),
             we_installed,
             watcher,
             accent,
@@ -826,14 +830,6 @@ impl UiApp {
         };
         app.sync_global_hotkeys();
         app.sync_tray_playlists();
-
-        if auto_check_updates {
-            let tx = app.update_tx.clone();
-            std::thread::spawn(move || {
-                let res = check_for_updates();
-                let _ = tx.send(res);
-            });
-        }
 
         if let Some(backup) = recovered_from {
             tracing::warn!("settings were unreadable; kept as {}", backup.display());
@@ -1213,27 +1209,9 @@ impl UiApp {
                 self.push_state_to_ui(Some(toast));
             }
             while let Ok(upd) = self.update_rx.try_recv() {
-                let notify_toast = if let Some(ref err) = upd.error {
-                    tracing::warn!("update check failed: {err}");
-                    None
-                } else if upd.update_available {
-                    let version = upd.latest_version.as_deref().unwrap_or("new").to_string();
-                    Some(UiToast {
-                        kind: "info".into(),
-                        message: self.tr_ui_fmt(
-                            "toast.updateAvailable",
-                            "Update {version} is available",
-                            &[("version", version.as_str())],
-                        ),
-                    })
-                } else {
-                    None
-                };
-                self.latest_update = Some(upd);
-                if self.session.is_some() {
-                    self.push_state_to_ui(notify_toast);
-                }
+                self.receive_update_check(upd);
             }
+            self.tick_upkeep();
             let mut latest_prog: Option<UpdateDownloadProgress> = None;
             while let Ok(p) = self.update_progress_rx.try_recv() {
                 latest_prog = Some(p);
@@ -3637,6 +3615,7 @@ impl UiApp {
                 }
             },
             UiRequest::CheckForUpdates => {
+                self.upkeep.forget_announced();
                 let tx = self.update_tx.clone();
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
